@@ -19,7 +19,9 @@ use gateway_core::engine::provider::{
     ProviderRequestObservation, ProviderSelectionObservation, ProviderStream,
 };
 use gateway_core::engine::upstream_adapter::UpstreamAdapterSelection;
-use gateway_core::engine::{AttemptContext, AttemptTransport, ContinuationAttempt};
+use gateway_core::engine::{
+    AttemptContext, AttemptTransport, ClientReplayTrigger, ContinuationAttempt,
+};
 use gateway_core::error::{
     ClientVisibleUpstreamError, ClientVisibleUpstreamResponse, ContinuationFailure,
     ContinuationRecoveryDisposition, OpaqueUpstreamValue, ProviderConnectionObservation,
@@ -851,12 +853,13 @@ impl Provider for CodexProvider {
             &context.session_namespace(),
         );
         let selection_session_affinity = selection_session_affinity.or(messages_affinity);
-        if context.continuation_attempt() == ContinuationAttempt::RotateForClientReplay
+        if let ContinuationAttempt::RotateForClientReplay(trigger) = context.continuation_attempt()
             && (selection_session_affinity.is_none()
-                || context.account_selection_policy().openai_account_affinity()
-                    == AccountAffinity::Relaxed)
+                || (trigger == ClientReplayTrigger::UpstreamCapacity
+                    && context.account_selection_policy().openai_account_affinity()
+                        == AccountAffinity::Relaxed))
         {
-            // 没有可持续的会话绑定就无法保证完整历史使用替代账号，交回原始容量错误
+            // 容量拒绝依赖会话绑定迁移，宽松模式只能对本地排队超时检查即时空位
             return Err(provider_error(
                 ProviderErrorKind::NoEligibleAccount,
                 UpstreamSendState::NotSent,
@@ -878,9 +881,42 @@ impl Provider for CodexProvider {
                     selection_session_affinity.as_ref(),
                     requires_websocket,
                     guardian,
+                    direct_model,
                 )
                 .await
-                .map_err(map_selection_error)
+                .map_err(|error| {
+                    if context.continuation_attempt()
+                        == ContinuationAttempt::RotateForClientReplay(
+                            ClientReplayTrigger::AccountQueueTimeout,
+                        )
+                    {
+                        return if matches!(error, CredentialSelectionError::ClientReplayAvailable) {
+                            continuation_replay_required_error("account_rotated")
+                        } else {
+                            provider_error(
+                                ProviderErrorKind::NoEligibleAccount,
+                                UpstreamSendState::NotSent,
+                            )
+                        };
+                    }
+                    let can_request_replay = matches!(
+                        error,
+                        CredentialSelectionError::QueueRejected(
+                            gateway_core::concurrency::QueueRejection::Timeout
+                        )
+                    ) && context.continuation_attempt()
+                        == ContinuationAttempt::Native
+                        && !adapted
+                        && selection_session_affinity.is_some();
+                    let error = map_selection_error(error);
+                    if can_request_replay {
+                        error.with_continuation_recovery_disposition(
+                            ContinuationRecoveryDisposition::ClientReplayRequired,
+                        )
+                    } else {
+                        error
+                    }
+                })
         };
         // 恢复期间排队也消耗启动窗口；只包住选账号，不限制业务响应时长
         let lease = if let Some(remaining) = context.connection_budget().startup_remaining() {
@@ -903,7 +939,10 @@ impl Provider for CodexProvider {
                 CredentialSelectionError::NoEligibleCredential,
             ));
         }
-        if context.continuation_attempt() == ContinuationAttempt::RotateForClientReplay {
+        if matches!(
+            context.continuation_attempt(),
+            ContinuationAttempt::RotateForClientReplay(_)
+        ) {
             // Core 已确认允许换号；选号器迁移共享绑定后，完整历史仍须由客户端提供
             // 不将旧账号的 previous_response_id 或增量输入发送给替代账号
             return Err(continuation_replay_required_error("account_rotated"));
@@ -1153,7 +1192,8 @@ impl CodexProvider {
                         ContinuationAttempt::ReplayOwner | ContinuationAttempt::ReplayAny => {
                             PreviousResponseScope::ExternalUnknown
                         }
-                        ContinuationAttempt::None | ContinuationAttempt::RotateForClientReplay => {
+                        ContinuationAttempt::None
+                        | ContinuationAttempt::RotateForClientReplay(_) => {
                             PreviousResponseScope::ExternalUnknown
                         }
                     };

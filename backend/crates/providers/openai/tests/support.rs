@@ -960,7 +960,52 @@ pub(crate) struct TestLeaseCoordinator {
     round_robin_cursor: Mutex<u64>,
 }
 
+impl TestLeaseCoordinator {
+    pub(crate) fn scheduling_cursor(&self) -> u64 {
+        *self.round_robin_cursor.lock().unwrap()
+    }
+}
+
 impl ProviderLeasePort for TestLeaseCoordinator {
+    fn load_state_for_replay<'a>(
+        &'a self,
+        accounts: &'a [ProviderAccountId],
+        pool: gateway_core::provider_ports::ProviderConcurrencyPool,
+    ) -> BoxFuture<'a, Result<ProviderSchedulingState, ProviderStoreError>> {
+        Box::pin(async move {
+            let overrides = match pool {
+                gateway_core::provider_ports::ProviderConcurrencyPool::Shared => &self.signals,
+                gateway_core::provider_ports::ProviderConcurrencyPool::Reserved => {
+                    &self.reserved_signals
+                }
+            }
+            .lock()
+            .expect("scheduling signals lock");
+            let signals = accounts
+                .iter()
+                .map(|account| {
+                    (
+                        account.clone(),
+                        overrides
+                            .get(account)
+                            .cloned()
+                            .unwrap_or(AccountRuntimeSignals {
+                                in_flight: 0,
+                                last_started_at: None,
+                                quota_reset_at: None,
+                                quota_reset_windows: None,
+                                quota_remaining_rank: None,
+                                cooldown: None,
+                                failure_rate_basis_points: None,
+                                first_output_latency_ms: None,
+                            }),
+                    )
+                })
+                .collect();
+            Ok(ProviderSchedulingState::new(signals, 0))
+        })
+    }
+
     fn load_state<'a>(
         &'a self,
         _client_api_key_id: &'a ClientApiKeyId,
@@ -1045,6 +1090,9 @@ pub(crate) struct MemorySessionAffinity {
     assignment_cursors: Mutex<BTreeMap<(String, String), u64>>,
     token_counts: Mutex<BTreeMap<(String, String), (u32, bool)>>,
     token_requests: Mutex<BTreeMap<(String, String, String), bool>>,
+    token_rounds:
+        Mutex<BTreeMap<(String, String), gateway_core::provider_ports::ProviderTokenRequestState>>,
+    token_request_rounds: Mutex<BTreeMap<(String, String, String), String>>,
     bindings:
         Mutex<BTreeMap<(String, String), gateway_core::provider_ports::ProviderSessionBinding>>,
     lookups: Mutex<Vec<String>>,
@@ -1122,6 +1170,8 @@ impl MemorySessionAffinity {
         self.bindings.lock().unwrap().clear();
         self.token_counts.lock().unwrap().clear();
         self.token_requests.lock().unwrap().clear();
+        self.token_rounds.lock().unwrap().clear();
+        self.token_request_rounds.lock().unwrap().clear();
     }
 
     pub(crate) fn bindings_snapshot(
@@ -1143,8 +1193,30 @@ impl MemorySessionAffinity {
         key: &(String, String),
         directive: gateway_core::provider_ports::SessionBindingDirective,
     ) {
+        let is_token = self
+            .observations
+            .lock()
+            .unwrap()
+            .get(&key.1)
+            .is_some_and(|observation| {
+                observation.binding_scope
+                    == gateway_core::provider_ports::ProviderAffinityScope::Token
+                    && matches!(
+                        observation.caller,
+                        gateway_core::policy::CallerIdentity::NewApi { .. }
+                    )
+            });
         let mut bindings = self.bindings.lock().unwrap();
         let current = bindings.get(key).unwrap();
+        if is_token {
+            let mut rounds = self.token_rounds.lock().unwrap();
+            let state = rounds.entry(key.clone()).or_default();
+            state.paused = true;
+            state.eligible = None;
+            if state.round.is_none() {
+                state.round = Some(current.revision().to_owned());
+            }
+        }
         let pending = gateway_core::provider_ports::ProviderSessionBinding::new(
             current.account_id().clone(),
             uuid::Uuid::new_v4().simple().to_string(),
@@ -1188,6 +1260,60 @@ impl MemorySessionAffinity {
         ProviderSessionAffinityPort::load(self, provider, key)
             .await
             .map(|binding| binding.map(|binding| binding.account_id().clone()))
+    }
+    fn compare_binding<'a>(
+        &'a self,
+        provider: &'a ProviderKind,
+        key: &'a ProviderSessionAffinityKey,
+        expected: Option<&'a gateway_core::provider_ports::ProviderSessionBinding>,
+        account: &'a ProviderAccountId,
+        ttl: Duration,
+        token: bool,
+    ) -> BoxFuture<
+        'a,
+        Result<Option<gateway_core::provider_ports::ProviderSessionBinding>, ProviderStoreError>,
+    > {
+        Box::pin(async move {
+            self.delay_operation().await;
+            // 让并发首请求都读到空绑定，再验证发送前的原子认领冲突
+            if expected.is_none()
+                && let Some(barrier) = &self.initial_claim_barrier
+            {
+                barrier.wait().await;
+            }
+            let key = (
+                provider.as_str().to_owned(),
+                key.expose_to_store().to_owned(),
+            );
+            let mut bindings = self.bindings.lock().expect("bindings");
+            if bindings.get(&key) != expected {
+                return Ok(None);
+            }
+            let binding = expected
+                .filter(|binding| binding.account_id() == account && binding.directive().is_none())
+                .cloned()
+                .unwrap_or_else(|| {
+                    gateway_core::provider_ports::ProviderSessionBinding::new(
+                        account.clone(),
+                        uuid::Uuid::new_v4().simple().to_string(),
+                    )
+                    .expect("binding")
+                });
+            if token && expected.is_none() {
+                self.token_counts.lock().unwrap().remove(&key);
+                self.token_rounds.lock().unwrap().insert(
+                    key.clone(),
+                    gateway_core::provider_ports::ProviderTokenRequestState {
+                        initial_account: Some(account.clone()),
+                        round: Some(binding.revision().to_owned()),
+                        ..Default::default()
+                    },
+                );
+            }
+            bindings.insert(key, binding.clone());
+            self.renewal_ttls.lock().expect("TTLs").push(ttl);
+            Ok(Some(binding))
+        })
     }
 }
 
@@ -1245,37 +1371,23 @@ impl ProviderSessionAffinityPort for MemorySessionAffinity {
         'a,
         Result<Option<gateway_core::provider_ports::ProviderSessionBinding>, ProviderStoreError>,
     > {
-        Box::pin(async move {
-            self.delay_operation().await;
-            // 让并发首请求都读到空绑定，再验证发送前的原子认领冲突
-            if expected.is_none()
-                && let Some(barrier) = &self.initial_claim_barrier
-            {
-                barrier.wait().await;
-            }
-            let key = (
-                provider.as_str().to_owned(),
-                key.expose_to_store().to_owned(),
-            );
-            let mut bindings = self.bindings.lock().expect("bindings");
-            if bindings.get(&key) != expected {
-                return Ok(None);
-            }
-            let binding = expected
-                .filter(|binding| binding.account_id() == account && binding.directive().is_none())
-                .cloned()
-                .unwrap_or_else(|| {
-                    gateway_core::provider_ports::ProviderSessionBinding::new(
-                        account.clone(),
-                        uuid::Uuid::new_v4().simple().to_string(),
-                    )
-                    .expect("binding")
-                });
-            bindings.insert(key, binding.clone());
-            self.renewal_ttls.lock().expect("TTLs").push(ttl);
-            Ok(Some(binding))
-        })
+        self.compare_binding(provider, key, expected, account, ttl, false)
     }
+
+    fn compare_and_bind_token<'a>(
+        &'a self,
+        provider: &'a ProviderKind,
+        key: &'a ProviderSessionAffinityKey,
+        expected: Option<&'a gateway_core::provider_ports::ProviderSessionBinding>,
+        account: &'a ProviderAccountId,
+        ttl: Duration,
+    ) -> BoxFuture<
+        'a,
+        Result<Option<gateway_core::provider_ports::ProviderSessionBinding>, ProviderStoreError>,
+    > {
+        self.compare_binding(provider, key, expected, account, ttl, true)
+    }
+
     fn round_robin_cursor<'a>(
         &'a self,
         provider: &'a ProviderKind,
@@ -1338,13 +1450,22 @@ impl ProviderSessionAffinityPort for MemorySessionAffinity {
                         )
                         .unwrap()
                     });
-                bindings.insert(
-                    (
-                        provider.as_str().to_owned(),
-                        claim.key.expose_to_store().to_owned(),
-                    ),
-                    binding,
+                let binding_key = (
+                    provider.as_str().to_owned(),
+                    claim.key.expose_to_store().to_owned(),
                 );
+                if admission.token_key == Some(claim.key) && claim.expected.is_none() {
+                    self.token_counts.lock().unwrap().remove(&binding_key);
+                    self.token_rounds.lock().unwrap().insert(
+                        binding_key.clone(),
+                        gateway_core::provider_ports::ProviderTokenRequestState {
+                            initial_account: Some(claim.account.clone()),
+                            round: Some(binding.revision().to_owned()),
+                            ..Default::default()
+                        },
+                    );
+                }
+                bindings.insert(binding_key, binding);
                 self.renewal_ttls.lock().unwrap().push(claim.ttl);
             }
             cursors.insert(cursor_key, admission.cursor.wrapping_add(1));
@@ -1370,16 +1491,47 @@ impl ProviderSessionAffinityPort for MemorySessionAffinity {
                 .unwrap()
                 .get(&(provider.clone(), token.clone()))
                 .copied();
-            Ok(gateway_core::provider_ports::ProviderTokenRequestState {
-                count: count.map(|value| value.0),
-                latched: count.is_some_and(|value| value.1),
-                switched: self
-                    .token_requests
-                    .lock()
-                    .unwrap()
-                    .get(&(provider, token, request_id.to_owned()))
-                    .copied(),
-            })
+            let request = (provider.clone(), token.clone(), request_id.to_owned());
+            let mut state = self
+                .token_rounds
+                .lock()
+                .unwrap()
+                .get(&(provider, token))
+                .cloned()
+                .unwrap_or_default();
+            state.count = count.map(|value| value.0);
+            state.latched = count.is_some_and(|value| value.1);
+            state.switched = self.token_requests.lock().unwrap().get(&request).copied();
+            state.request_round = self
+                .token_request_rounds
+                .lock()
+                .unwrap()
+                .get(&request)
+                .cloned();
+            Ok(state)
+        })
+    }
+
+    fn token_rule_active<'a>(
+        &'a self,
+        provider: &'a ProviderKind,
+        key: &'a ProviderSessionAffinityKey,
+        binding: &'a gateway_core::provider_ports::ProviderSessionBinding,
+        round: &'a str,
+    ) -> BoxFuture<'a, Result<bool, ProviderStoreError>> {
+        Box::pin(async move {
+            let key = (
+                provider.as_str().to_owned(),
+                key.expose_to_store().to_owned(),
+            );
+            let bindings = self.bindings.lock().unwrap();
+            let rounds = self.token_rounds.lock().unwrap();
+            Ok(bindings.get(&key) == Some(binding)
+                && rounds.get(&key).is_some_and(|state| {
+                    !state.paused
+                        && state.eligible == Some(true)
+                        && state.round.as_deref() == Some(round)
+                }))
         })
     }
 
@@ -1389,9 +1541,31 @@ impl ProviderSessionAffinityPort for MemorySessionAffinity {
         admission: gateway_core::provider_ports::ProviderTokenRequestAdmission<'a>,
     ) -> BoxFuture<'a, Result<bool, ProviderStoreError>> {
         Box::pin(async move {
+            let token_claim = admission
+                .claims
+                .first()
+                .filter(|claim| claim.key == admission.token_key)
+                .unwrap();
+            if token_claim.expected.is_some()
+                && (admission.expected.paused
+                    || admission
+                        .expected
+                        .eligible
+                        .is_some_and(|eligible| eligible != admission.eligible)
+                    || admission
+                        .expected
+                        .round
+                        .as_deref()
+                        .is_some_and(|round| round != admission.round))
+            {
+                return Ok(false);
+            }
+            assert!(admission.eligible || admission.next_count.is_none());
             let mut bindings = self.bindings.lock().unwrap();
             let mut counts = self.token_counts.lock().unwrap();
             let mut requests = self.token_requests.lock().unwrap();
+            let mut rounds = self.token_rounds.lock().unwrap();
+            let mut request_rounds = self.token_request_rounds.lock().unwrap();
             let mut cursors = self.assignment_cursors.lock().unwrap();
             let token = (
                 provider.as_str().to_owned(),
@@ -1408,6 +1582,14 @@ impl ProviderSessionAffinityPort for MemorySessionAffinity {
                     .count
                     .map(|count| (count, admission.expected.latched))
                 || requests.get(&request).copied() != admission.expected.switched
+                || request_rounds.get(&request).cloned() != admission.expected.request_round
+                || {
+                    let round = rounds.get(&token).cloned().unwrap_or_default();
+                    round.initial_account != admission.expected.initial_account
+                        || round.eligible != admission.expected.eligible
+                        || round.paused != admission.expected.paused
+                        || round.round != admission.expected.round
+                }
                 || admission.claims.iter().any(|claim| {
                     bindings.get(&(token.0.clone(), claim.key.expose_to_store().to_owned()))
                         != claim.expected
@@ -1421,6 +1603,15 @@ impl ProviderSessionAffinityPort for MemorySessionAffinity {
             {
                 return Ok(false);
             }
+            let initial = if admission
+                .claims
+                .first()
+                .is_some_and(|claim| claim.expected.is_none())
+            {
+                admission.claims.first().map(|claim| claim.account.clone())
+            } else {
+                admission.expected.initial_account.clone()
+            };
             for claim in admission.claims {
                 let binding = if admission.preserve_token_directive
                     && claim.key == admission.token_key
@@ -1452,8 +1643,27 @@ impl ProviderSessionAffinityPort for MemorySessionAffinity {
                     cursor.wrapping_add(1),
                 );
             }
-            counts.insert(token, (admission.next_count, admission.latched));
-            requests.insert(request, admission.switched);
+            if let Some(count) = admission.next_count {
+                counts.insert(token.clone(), (count, admission.latched));
+            } else if admission
+                .claims
+                .first()
+                .is_some_and(|claim| claim.expected.is_none())
+            {
+                counts.remove(&token);
+            }
+            rounds.insert(
+                token,
+                gateway_core::provider_ports::ProviderTokenRequestState {
+                    initial_account: initial,
+                    eligible: Some(admission.eligible),
+                    paused: false,
+                    round: Some(admission.round.to_owned()),
+                    ..Default::default()
+                },
+            );
+            requests.insert(request.clone(), admission.switched);
+            request_rounds.insert(request, admission.round.to_owned());
             Ok(true)
         })
     }

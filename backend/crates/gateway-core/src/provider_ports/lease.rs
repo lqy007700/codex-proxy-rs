@@ -69,6 +69,7 @@ pub struct ProviderSchedulingLeaseRequest {
     concurrency_pool: ProviderConcurrencyPool,
     deadline: crate::lifecycle::Deadline,
     cancellation: crate::lifecycle::CancellationToken,
+    record_start: bool,
 }
 
 impl ProviderSchedulingLeaseRequest {
@@ -89,6 +90,7 @@ impl ProviderSchedulingLeaseRequest {
             concurrency_pool: ProviderConcurrencyPool::Shared,
             deadline: deadline.into(),
             cancellation: crate::lifecycle::CancellationToken::new(),
+            record_start: true,
         }
     }
 
@@ -104,6 +106,18 @@ impl ProviderSchedulingLeaseRequest {
     #[must_use]
     pub fn metadata(&self) -> Option<&ProviderLeaseMetadata> {
         self.metadata.as_deref()
+    }
+
+    /// 即时探测只占用容量，不记录业务调度开始
+    #[must_use]
+    pub const fn without_recorded_start(mut self) -> Self {
+        self.record_start = false;
+        self
+    }
+
+    #[must_use]
+    pub const fn records_start(&self) -> bool {
+        self.record_start
     }
 
     #[must_use]
@@ -199,6 +213,20 @@ pub trait ProviderLeasePort: Send + Sync {
         accounts: &'a [ProviderAccountId],
         pool: ProviderConcurrencyPool,
     ) -> BoxFuture<'a, Result<ProviderSchedulingState, ProviderStoreError>>;
+
+    /// 只检查即时容量，不推进跨请求调度游标
+    fn load_state_for_replay<'a>(
+        &'a self,
+        _accounts: &'a [ProviderAccountId],
+        _pool: ProviderConcurrencyPool,
+    ) -> BoxFuture<'a, Result<ProviderSchedulingState, ProviderStoreError>> {
+        Box::pin(async {
+            Err(ProviderStoreError::new(
+                super::ProviderStoreErrorKind::Unavailable,
+                "read replay scheduling state",
+            ))
+        })
+    }
 
     fn try_acquire(
         &self,

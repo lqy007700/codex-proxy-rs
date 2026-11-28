@@ -211,8 +211,10 @@ async fn token_request_count_claims_and_cursor_are_atomic_and_expire() {
     let make = || ProviderTokenRequestAdmission {
         token_key: &token,
         request_id: "request-1",
-        expected: initial,
-        next_count: 1,
+        expected: initial.clone(),
+        next_count: Some(1),
+        eligible: true,
+        round: "test-round",
         latched: false,
         switched: false,
         preserve_token_directive: false,
@@ -236,6 +238,11 @@ async fn token_request_count_claims_and_cursor_are_atomic_and_expire() {
     assert_eq!((state.count, state.switched), (Some(1), Some(false)));
     let token_binding = repo.load(&provider, &token).await.unwrap().unwrap();
     let session_binding = repo.load(&provider, &session).await.unwrap().unwrap();
+    assert!(
+        repo.token_rule_active(&provider, &token, &token_binding, "test-round")
+            .await
+            .unwrap()
+    );
     let retry_claims = [
         ProviderSessionClaim {
             key: &token,
@@ -256,8 +263,10 @@ async fn token_request_count_claims_and_cursor_are_atomic_and_expire() {
             ProviderTokenRequestAdmission {
                 token_key: &token,
                 request_id: "request-1",
-                expected: state,
-                next_count: 1,
+                expected: state.clone(),
+                next_count: Some(1),
+                eligible: true,
+                round: "test-round",
                 latched: false,
                 switched: false,
                 preserve_token_directive: false,
@@ -292,8 +301,10 @@ async fn token_request_count_claims_and_cursor_are_atomic_and_expire() {
                 ProviderTokenRequestAdmission {
                     token_key: &token,
                     request_id: "request-2",
-                    expected: next_state,
-                    next_count: 2,
+                    expected: next_state.clone(),
+                    next_count: Some(2),
+                    eligible: true,
+                    round: "test-round",
                     latched: true,
                     switched: true,
                     preserve_token_directive: false,
@@ -1063,6 +1074,7 @@ async fn round_robin_cursor_and_both_primary_claims_commit_atomically() {
                 client_key: &client,
                 cursor: 0,
                 claims: &claims,
+                token_key: None,
             }
         )
         .await
@@ -1097,6 +1109,7 @@ async fn round_robin_cursor_and_both_primary_claims_commit_atomically() {
                     client_key: &client,
                     cursor: 0,
                     claims: &lost_claims,
+                    token_key: None,
                 }
             )
             .await
@@ -1111,6 +1124,7 @@ async fn round_robin_cursor_and_both_primary_claims_commit_atomically() {
                     client_key: &client,
                     cursor: 1,
                     claims: &claims,
+                    token_key: None,
                 }
             )
             .await
@@ -1166,6 +1180,7 @@ async fn concurrent_round_robin_claims_do_not_leave_losing_session_bindings() {
                     client_key: client,
                     cursor: 0,
                     claims: &claims,
+                    token_key: None,
                 },
             )
             .await
@@ -1181,4 +1196,355 @@ async fn concurrent_round_robin_claims_do_not_leave_losing_session_bindings() {
         repo.round_robin_cursor(&provider, &client).await.unwrap(),
         1
     );
+}
+
+#[tokio::test]
+async fn token_first_claim_records_winner_and_round_robin_preserves_it() {
+    use gateway_core::{
+        policy::ClientApiKeyId,
+        provider_ports::{ProviderRoundRobinAdmission, ProviderSessionClaim},
+    };
+    let Some((repo, _, _)) = affinity_repository().await else {
+        return;
+    };
+    let provider = ProviderKind::new("openai").unwrap();
+    let token = ProviderSessionAffinityKey::try_new("token-first-claim").unwrap();
+    let a = ProviderAccountId::new("acct_a").unwrap();
+    let b = ProviderAccountId::new("acct_b").unwrap();
+    let ttl = Duration::from_secs(60);
+    let (first, second) = tokio::join!(
+        repo.compare_and_bind_token(&provider, &token, None, &a, ttl),
+        repo.compare_and_bind_token(&provider, &token, None, &b, ttl),
+    );
+    let winner = [first.unwrap(), second.unwrap()]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    assert_eq!(winner.len(), 1);
+    let state = repo
+        .load_token_request_state(&provider, &token, "first")
+        .await
+        .unwrap();
+    assert_eq!(state.initial_account.as_ref(), Some(winner[0].account_id()));
+    assert_eq!(state.round.as_deref(), Some(winner[0].revision()));
+    let claims = [ProviderSessionClaim {
+        key: &token,
+        expected: Some(&winner[0]),
+        account: &b,
+        ttl,
+    }];
+    let client = ClientApiKeyId::new("round-token").unwrap();
+    assert!(
+        repo.admit_round_robin(
+            &provider,
+            ProviderRoundRobinAdmission {
+                client_key: &client,
+                cursor: 0,
+                claims: &claims,
+                token_key: Some(&token),
+            }
+        )
+        .await
+        .unwrap()
+    );
+    let after = repo
+        .load_token_request_state(&provider, &token, "after")
+        .await
+        .unwrap();
+    assert_eq!(after.initial_account, state.initial_account);
+    assert_eq!(after.round, state.round);
+    let fresh = ProviderSessionAffinityKey::try_new("token-round-robin-first").unwrap();
+    let fresh_claims = [ProviderSessionClaim {
+        key: &fresh,
+        expected: None,
+        account: &a,
+        ttl,
+    }];
+    assert!(
+        repo.admit_round_robin(
+            &provider,
+            ProviderRoundRobinAdmission {
+                client_key: &client,
+                cursor: 1,
+                claims: &fresh_claims,
+                token_key: Some(&fresh),
+            }
+        )
+        .await
+        .unwrap()
+    );
+    let state = repo
+        .load_token_request_state(&provider, &fresh, "fresh")
+        .await
+        .unwrap();
+    assert_eq!(state.initial_account, Some(a));
+}
+
+#[tokio::test]
+async fn token_manual_apply_pauses_only_successful_round_and_fences_stale_admission() {
+    use gateway_admin::{model::affinity::*, ports::affinity::AffinityBindingStore as _};
+    use gateway_core::{
+        policy::CallerIdentity,
+        provider_ports::{
+            ProviderAffinityScope, ProviderSessionClaim, ProviderSessionObservation,
+            ProviderTokenRequestAdmission, SessionBindingDirective,
+        },
+    };
+    let Some((repo, mut connection, namespace)) = affinity_repository().await else {
+        return;
+    };
+    let provider = ProviderKind::new("openai").unwrap();
+    let token = ProviderSessionAffinityKey::try_new("manual-count-token").unwrap();
+    let a = ProviderAccountId::new("acct_a").unwrap();
+    let b = ProviderAccountId::new("acct_b").unwrap();
+    let ttl = Duration::from_secs(60);
+    let old = repo
+        .compare_and_bind_token(&provider, &token, None, &a, ttl)
+        .await
+        .unwrap()
+        .unwrap();
+    repo.observe(
+        &provider,
+        &token,
+        ProviderSessionObservation {
+            token_name: None,
+            binding_scope: ProviderAffinityScope::Token,
+            caller: CallerIdentity::NewApi {
+                source_id: "source".into(),
+                user_id: "user".into(),
+                token_id: "token".into(),
+            },
+            client_key_id: "key_a".into(),
+            request_id: "req_a".into(),
+            actual_account_id: a.as_str().into(),
+        },
+        ttl,
+    )
+    .await
+    .unwrap();
+    let session = repo
+        .session("openai", token.expose_to_store())
+        .await
+        .unwrap()
+        .unwrap();
+    let item = AffinityPlanItem {
+        session,
+        next_revision: Uuid::new_v4().simple().to_string(),
+        rejection: None,
+    };
+    let plan = AffinityPlan {
+        operation_id: Uuid::new_v4().to_string(),
+        directive: SessionBindingDirective::Target {
+            account_id: b.as_str().into(),
+        },
+        items: vec![item.clone()],
+        created_at: chrono::Utc::now(),
+        expires_at: chrono::Utc::now() + chrono::Duration::minutes(15),
+    };
+    let rejected = AffinityPlan {
+        operation_id: Uuid::new_v4().to_string(),
+        ..plan.clone()
+    };
+    assert_eq!(
+        repo.apply(&rejected, &item, Some("no"))
+            .await
+            .unwrap()
+            .status,
+        "rejected"
+    );
+    assert!(
+        !repo
+            .load_token_request_state(&provider, &token, "new")
+            .await
+            .unwrap()
+            .paused
+    );
+    let before = repo
+        .load_token_request_state(&provider, &token, "new")
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.apply(&plan, &item, None).await.unwrap().status,
+        "applied"
+    );
+    let paused = repo
+        .load_token_request_state(&provider, &token, "new")
+        .await
+        .unwrap();
+    assert!(paused.paused);
+    let claims = [ProviderSessionClaim {
+        key: &token,
+        expected: Some(&old),
+        account: &b,
+        ttl,
+    }];
+    assert!(
+        !repo
+            .admit_token_request(
+                &provider,
+                ProviderTokenRequestAdmission {
+                    token_key: &token,
+                    request_id: "new",
+                    expected: before,
+                    next_count: Some(1),
+                    eligible: true,
+                    round: "stale-round",
+                    latched: true,
+                    switched: true,
+                    preserve_token_directive: false,
+                    ttl,
+                    claims: &claims,
+                    cursor: None,
+                }
+            )
+            .await
+            .unwrap()
+    );
+    let pending = repo.load(&provider, &token).await.unwrap().unwrap();
+    let consumed = repo
+        .compare_and_bind_token(&provider, &token, Some(&pending), &b, ttl)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        repo.apply(&plan, &item, None).await.unwrap().status,
+        "applied"
+    );
+    assert!(
+        repo.load_token_request_state(&provider, &token, "later")
+            .await
+            .unwrap()
+            .paused
+    );
+    assert!(
+        !repo
+            .token_rule_active(
+                &provider,
+                &token,
+                &consumed,
+                paused.round.as_deref().unwrap()
+            )
+            .await
+            .unwrap()
+    );
+    let keys: Vec<String> = redis::cmd("KEYS")
+        .arg(format!("{namespace}:*initial-account"))
+        .query_async(&mut connection)
+        .await
+        .unwrap();
+    assert_eq!(keys.len(), 1);
+    // 模拟绑定到期而旧附属键尚未被 Redis 回收
+    let initial_key = &keys[0];
+    let binding_key = initial_key.strip_suffix(":initial-account").unwrap();
+    let _: usize = redis::cmd("DEL")
+        .arg(binding_key)
+        .query_async(&mut connection)
+        .await
+        .unwrap();
+    repo.compare_and_bind_token(&provider, &token, None, &a, ttl)
+        .await
+        .unwrap()
+        .unwrap();
+    let fresh = repo
+        .load_token_request_state(&provider, &token, "later")
+        .await
+        .unwrap();
+    assert!(!fresh.paused);
+    assert_eq!(fresh.initial_account, Some(a));
+    assert!(fresh.count.is_none());
+    let conflict = AffinityPlan {
+        operation_id: Uuid::new_v4().to_string(),
+        ..plan.clone()
+    };
+    assert_eq!(
+        repo.apply(&conflict, &item, None).await.unwrap().status,
+        "conflict"
+    );
+    assert_eq!(
+        repo.apply(&plan, &item, None).await.unwrap().status,
+        "applied"
+    );
+    assert!(
+        !repo
+            .load_token_request_state(&provider, &token, "later")
+            .await
+            .unwrap()
+            .paused
+    );
+}
+
+#[tokio::test]
+async fn competing_rule_first_claims_decide_initial_account_and_eligibility_together() {
+    use gateway_core::provider_ports::{ProviderSessionClaim, ProviderTokenRequestAdmission};
+    let Some((repo, _, _)) = affinity_repository().await else {
+        return;
+    };
+    let provider = ProviderKind::new("openai").unwrap();
+    let token = ProviderSessionAffinityKey::try_new("competing-rule-first").unwrap();
+    let a = ProviderAccountId::new("acct_a").unwrap();
+    let b = ProviderAccountId::new("acct_b").unwrap();
+    let ttl = Duration::from_secs(60);
+    let expected = repo
+        .load_token_request_state(&provider, &token, "same")
+        .await
+        .unwrap();
+    let claims_a = [ProviderSessionClaim {
+        key: &token,
+        expected: None,
+        account: &a,
+        ttl,
+    }];
+    let claims_b = [ProviderSessionClaim {
+        key: &token,
+        expected: None,
+        account: &b,
+        ttl,
+    }];
+    let (won_a, won_b) = tokio::join!(
+        repo.admit_token_request(
+            &provider,
+            ProviderTokenRequestAdmission {
+                token_key: &token,
+                request_id: "same",
+                expected: expected.clone(),
+                next_count: Some(1),
+                eligible: true,
+                round: "round-a",
+                latched: false,
+                switched: false,
+                preserve_token_directive: false,
+                ttl,
+                claims: &claims_a,
+                cursor: None,
+            }
+        ),
+        repo.admit_token_request(
+            &provider,
+            ProviderTokenRequestAdmission {
+                token_key: &token,
+                request_id: "same",
+                expected,
+                next_count: None,
+                eligible: false,
+                round: "round-b",
+                latched: false,
+                switched: false,
+                preserve_token_directive: false,
+                ttl,
+                claims: &claims_b,
+                cursor: None,
+            }
+        ),
+    );
+    let won_a = won_a.unwrap();
+    assert_ne!(won_a, won_b.unwrap());
+    let binding = repo.load(&provider, &token).await.unwrap().unwrap();
+    let state = repo
+        .load_token_request_state(&provider, &token, "same")
+        .await
+        .unwrap();
+    assert_eq!(binding.account_id(), if won_a { &a } else { &b });
+    assert_eq!(state.initial_account.as_ref(), Some(binding.account_id()));
+    assert_eq!(state.eligible, Some(won_a));
+    assert_eq!(state.count, won_a.then_some(1));
 }

@@ -44,6 +44,7 @@ fn retries_share_admission_but_independent_executions_do_not() {
             NewApiTokenAffinityConfig {
                 enabled: true,
                 request_limit: 1,
+                initial_account: None,
                 target_account: Some("acct_start".to_owned()),
             },
             BTreeMap::new(),
@@ -118,11 +119,11 @@ fn retries_share_admission_but_independent_executions_do_not() {
                 .iter()
                 .all(|context| context.newapi_token_affinity_admission().is_none())
         );
-        contexts[0].record_newapi_token_affinity_admission(true);
+        contexts[0].record_newapi_token_affinity_round(true, "first-round".into());
         assert_eq!(contexts[1].newapi_token_affinity_admission(), Some(true));
         assert_eq!(contexts[2].newapi_token_affinity_admission(), None);
-        contexts[2].record_newapi_token_affinity_admission(false);
-        contexts[3].record_newapi_token_affinity_admission(true);
+        contexts[2].record_newapi_token_affinity_round(false, "other-round".into());
+        contexts[3].record_newapi_token_affinity_round(true, "other-round".into());
         assert_eq!(contexts[3].newapi_token_affinity_admission(), Some(false));
         assert_eq!(contexts[0].newapi_token_affinity_admission(), Some(true));
     });
@@ -191,6 +192,7 @@ fn switched_admission_preserves_same_account_retry_without_provider_fallback() {
                 NewApiTokenAffinityConfig {
                     enabled: true,
                     request_limit: 1,
+                    initial_account: None,
                     target_account: Some("acct_start".to_owned()),
                 },
                 BTreeMap::new(),

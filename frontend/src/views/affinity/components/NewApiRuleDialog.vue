@@ -21,7 +21,12 @@ const identity = reactive<NewApiTokenIdentity>({ sourceId: '', userId: '', token
 const clientKeyId = ref('')
 const result = shallowRef<NewApiAffinityView | null>(null)
 const inherit = ref(false)
-const draft = reactive({ enabled: false, requestLimit: '50', targetAccount: undefined as string | undefined })
+const draft = reactive({
+  enabled: false,
+  requestLimit: '50',
+  targetAccount: undefined as string | undefined,
+  initialAccount: undefined as string | undefined,
+})
 const ruleQuery = useRequestState()
 const accountsQuery = useRequestState()
 const mutation = useAsyncAction()
@@ -30,27 +35,36 @@ const isToken = computed(() => props.mode !== 'default')
 const identityComplete = computed(() => Object.values(identity).every(value => value.trim()))
 const displayedConfig = computed(() => inherit.value ? result.value?.default : null)
 const target = computed(() => displayedConfig.value?.targetAccount ?? (inherit.value ? undefined : draft.targetAccount))
-const accountOptions = computed(() => {
-  const options = accounts.value.map(account => ({
-    label: accountIdentityLabel(account),
-    value: account.id,
-    disabled: affinityTargetDisabled(account),
-  }))
-  if (target.value && !options.some(option => option.value === target.value))
-    options.unshift({ label: target.value, value: target.value, disabled: false })
-  return options
-})
+const initial = computed(() => displayedConfig.value?.initialAccount ?? (inherit.value ? undefined : draft.initialAccount))
+const accountOptions = computed(() => accounts.value.map(account => ({
+  label: accountIdentityLabel(account),
+  value: account.id,
+  disabled: affinityTargetDisabled(account),
+})))
+const targetAccountOptions = computed(() => optionsForAccount(target.value))
+const initialAccountOptions = computed(() => optionsForAccount(initial.value))
 const validLimit = computed(() => /^\d+$/.test(draft.requestLimit)
   && Number(draft.requestLimit) > 0 && Number(draft.requestLimit) <= 0xFFFF_FFFF)
 const canSave = computed(() => !!result.value && !ruleQuery.loading.value && !mutation.loading.value
   && (!isToken.value || identityComplete.value)
   && (inherit.value || (validLimit.value && (!draft.enabled || !!draft.targetAccount)
-    && (!isToken.value || !draft.targetAccount || !!clientKeyId.value.trim()))))
+    && (!isToken.value || (!draft.targetAccount && !draft.initialAccount) || !!clientKeyId.value.trim()))))
+
+function optionsForAccount(selected: string | undefined) {
+  if (selected && !accountOptions.value.some(option => option.value === selected)) {
+    return [
+      { label: selected, value: selected, disabled: false },
+      ...accountOptions.value,
+    ]
+  }
+  return accountOptions.value
+}
 
 function setDraft(config: NewApiAffinityConfig) {
   draft.enabled = config.enabled
   draft.requestLimit = String(config.requestLimit)
   draft.targetAccount = config.targetAccount ?? undefined
+  draft.initialAccount = config.initialAccount ?? undefined
 }
 
 async function loadRule() {
@@ -114,6 +128,7 @@ async function save() {
             enabled: draft.enabled,
             requestLimit: Number(draft.requestLimit),
             targetAccount: draft.targetAccount || null,
+            initialAccount: draft.initialAccount || null,
           },
     })
     open.value = false
@@ -157,7 +172,7 @@ watch(open, (value) => {
       <ZFormItem label="CPR Key ID">
         <ZInput v-model="clientKeyId" aria-label="CPR Key ID" :disabled="mutation.loading.value" />
         <p class="mb-0 mt-1 text-z-xs text-z-text-secondary">
-          保存目标账号时填写关联此来源的当前 CPR Key ID，用于校验账号范围
+          指定首次亲和账号或目标账号时填写关联此来源的当前 CPR Key ID，用于校验账号范围
         </p>
       </ZFormItem>
       <ZButton :loading="ruleQuery.loading.value" :disabled="!identityComplete || mutation.loading.value" @click="loadRule">
@@ -182,6 +197,16 @@ watch(open, (value) => {
       <ZFormItem label="启用切换规则">
         <ZSwitch :model-value="displayedConfig?.enabled ?? draft.enabled" aria-label="启用切换规则" :disabled="inherit || mutation.loading.value" @update:model-value="draft.enabled = $event" />
       </ZFormItem>
+      <ZFormItem label="首次亲和账号">
+        <ZSelect :model-value="initial" class="w-full" aria-label="首次亲和账号" placeholder="留空表示任意账号，可搜索名称、邮箱或 ID" filterable remote clearable :loading="accountsQuery.loading.value" :disabled="inherit || mutation.loading.value" :options="initialAccountOptions" @update:model-value="draft.initialAccount = $event" @query-change="loadAccounts">
+          <template #option="{ option }">
+            <span :title="String(option.value)">{{ option.label }}</span>
+          </template>
+        </ZSelect>
+        <p class="mb-0 mt-1 text-z-xs text-z-text-secondary">
+          按首次实际主绑定判定，手动改绑后本轮规则停用
+        </p>
+      </ZFormItem>
       <ZFormItem label="前 N 次请求" required>
         <ZInput :model-value="displayedConfig ? String(displayedConfig.requestLimit) : draft.requestLimit" aria-label="前 N 次请求" inputmode="numeric" :disabled="inherit || mutation.loading.value" @update:model-value="draft.requestLimit = $event" />
         <p class="mb-0 mt-1 text-z-xs text-z-text-secondary">
@@ -192,7 +217,7 @@ watch(open, (value) => {
         </p>
       </ZFormItem>
       <ZFormItem label="切换目标账号" :required="!inherit && draft.enabled">
-        <ZSelect :model-value="target" class="w-full" aria-label="切换目标账号" placeholder="搜索账号名称、邮箱或 ID" filterable remote clearable :loading="accountsQuery.loading.value" :disabled="inherit || mutation.loading.value" :options="accountOptions" @update:model-value="draft.targetAccount = $event" @query-change="loadAccounts">
+        <ZSelect :model-value="target" class="w-full" aria-label="切换目标账号" placeholder="搜索账号名称、邮箱或 ID" filterable remote clearable :loading="accountsQuery.loading.value" :disabled="inherit || mutation.loading.value" :options="targetAccountOptions" @update:model-value="draft.targetAccount = $event" @query-change="loadAccounts">
           <template #option="{ option }">
             <span :title="String(option.value)">{{ option.label }}</span>
           </template>

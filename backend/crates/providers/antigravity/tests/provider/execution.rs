@@ -391,6 +391,7 @@ async fn model_group_menu_routes_responses_and_native_generation_to_declared_mem
     let group_name = group.upstream_model().as_str();
     let explicit = "gemini-4-hydrogen-medium";
     for (requested, target, search) in [
+        ("gemini-3.1-flash-lite-preview", "search-only", true),
         (group_name, "search-only", true),
         (explicit, explicit, false),
     ] {
@@ -401,11 +402,11 @@ async fn model_group_menu_routes_responses_and_native_generation_to_declared_mem
         };
         assert_eq!(candidate.uses_dedicated_web_search(), search);
         assert_eq!(candidate.upstream_model().unwrap().as_str(), target);
-        Mock::given(path("/v1internal:generateContent"))
+        let _mock = Mock::given(path("/v1internal:generateContent"))
             .and(body_partial_json(json!({"model":target,"request":body})))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"response":grounded})))
             .expect(1)
-            .mount(&upstream)
+            .mount_as_scoped(&upstream)
             .await;
         let events = fixture
             .provider
@@ -451,8 +452,38 @@ async fn model_group_menu_routes_responses_and_native_generation_to_declared_mem
             route(group_name, &operation),
             Err(gateway_core::validation::RoutingError::InvalidReasoningVariant)
         ));
+        assert!(matches!(
+            route("gemini-3.1-flash-lite-preview", &operation),
+            Err(gateway_core::validation::RoutingError::ModelNotFound { .. })
+        ));
     }
     let operation = native(&body, false);
+    let helper = PublicModelId::new("gemini-3.1-flash-lite-preview").unwrap();
+    for target in [explicit, "missing-mapped-model"] {
+        let settings = snapshot
+            .settings()
+            .clone()
+            .with_model_mappings([(helper.as_str().to_owned(), target.to_owned())].into());
+        let result = snapshot.with_settings(&settings).unwrap().plan(
+            &helper,
+            &operation,
+            fixture.store.account_scope(),
+            &RoutingContext::default(),
+        );
+        if target == explicit {
+            let plan = result.unwrap();
+            assert_eq!(
+                plan.candidates()[0].upstream_model().unwrap().as_str(),
+                target
+            );
+            assert!(!plan.candidates()[0].uses_dedicated_web_search());
+        } else {
+            assert!(matches!(
+                result,
+                Err(gateway_core::validation::RoutingError::ModelNotFound { .. })
+            ));
+        }
+    }
     let plan = route(group_name, &operation).unwrap();
     assert_search_middleware_cannot_remove_tool(
         &fixture,

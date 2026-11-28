@@ -164,6 +164,7 @@ pub struct ProviderRoundRobinAdmission<'a> {
     pub client_key: &'a crate::policy::ClientApiKeyId,
     pub cursor: u64,
     pub claims: &'a [ProviderSessionClaim<'a>],
+    pub token_key: Option<&'a ProviderSessionAffinityKey>,
 }
 
 /// 账号选择后的原子认领请求，按是否推进轮询游标分派
@@ -188,11 +189,16 @@ impl<'a> ProviderAccountAdmission<'a> {
 }
 
 /// Token 次数和本次逻辑请求的准入结果，空计数兼容旧绑定
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProviderTokenRequestState {
     pub count: Option<u32>,
     pub latched: bool,
     pub switched: Option<bool>,
+    pub initial_account: Option<ProviderAccountId>,
+    pub eligible: Option<bool>,
+    pub paused: bool,
+    pub round: Option<String>,
+    pub request_round: Option<String>,
 }
 
 /// 同时认领 Token、会话、计数和可选轮询位置
@@ -200,7 +206,9 @@ pub struct ProviderTokenRequestAdmission<'a> {
     pub token_key: &'a ProviderSessionAffinityKey,
     pub request_id: &'a str,
     pub expected: ProviderTokenRequestState,
-    pub next_count: u32,
+    pub next_count: Option<u32>,
+    pub eligible: bool,
+    pub round: &'a str,
     pub latched: bool,
     pub switched: bool,
     pub preserve_token_directive: bool,
@@ -237,6 +245,18 @@ pub trait ProviderSessionAffinityPort: Send + Sync {
         account_id: &'a ProviderAccountId,
         ttl: Duration,
     ) -> BoxFuture<'a, Result<Option<ProviderSessionBinding>, ProviderStoreError>>;
+
+    /// Token 主绑定首次认领时原子记录首账号，续期时保留本轮状态
+    fn compare_and_bind_token<'a>(
+        &'a self,
+        provider: &'a ProviderKind,
+        key: &'a ProviderSessionAffinityKey,
+        expected: Option<&'a ProviderSessionBinding>,
+        account: &'a ProviderAccountId,
+        ttl: Duration,
+    ) -> BoxFuture<'a, Result<Option<ProviderSessionBinding>, ProviderStoreError>> {
+        self.compare_and_bind(provider, key, expected, account, ttl)
+    }
 
     /// 读取下一次成功分配的位置，不因亲和命中、等待或失败读取而推进
     fn round_robin_cursor<'a>(
@@ -282,6 +302,7 @@ pub trait ProviderSessionAffinityPort: Send + Sync {
                             client_key,
                             cursor,
                             claims: &claims,
+                            token_key: None,
                         },
                     )
                     .await
@@ -301,6 +322,22 @@ pub trait ProviderSessionAffinityPort: Send + Sync {
             Err(ProviderStoreError::new(
                 ProviderStoreErrorKind::Unavailable,
                 "load token request state",
+            ))
+        })
+    }
+
+    /// 重试发送前复核已准入轮次，管理操作或绑定重建后不能继续强制旧目标
+    fn token_rule_active<'a>(
+        &'a self,
+        _provider: &'a ProviderKind,
+        _key: &'a ProviderSessionAffinityKey,
+        _binding: &'a ProviderSessionBinding,
+        _round: &'a str,
+    ) -> BoxFuture<'a, Result<bool, ProviderStoreError>> {
+        Box::pin(async {
+            Err(ProviderStoreError::new(
+                ProviderStoreErrorKind::Unavailable,
+                "validate token rule",
             ))
         })
     }

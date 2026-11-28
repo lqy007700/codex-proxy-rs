@@ -29,6 +29,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::net::IpAddr;
 use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -275,6 +276,13 @@ impl ProviderAccountStateOwner {
     }
 }
 
+/// 客户端完整历史重放前检查替代账号的原因
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientReplayTrigger {
+    UpstreamCapacity,
+    AccountQueueTimeout,
+}
+
 /// 当前 attempt 对 previous-response 的唯一处理方式
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContinuationAttempt {
@@ -292,7 +300,7 @@ pub enum ContinuationAttempt {
     /// 该枚举本身不证明客户端 input 完整，也不授权 Provider 清除 previous-response
     ReplayAny,
     /// 仅迁移账号绑定，随后要求客户端携带完整历史重放；不得发送当前增量输入
-    RotateForClientReplay,
+    RotateForClientReplay(ClientReplayTrigger),
 }
 
 impl ContinuationAttempt {
@@ -303,7 +311,7 @@ impl ContinuationAttempt {
             Self::Native => "native",
             Self::ReplayOwner => "replay_owner",
             Self::ReplayAny => "replay_any",
-            Self::RotateForClientReplay => "rotate_for_client_replay",
+            Self::RotateForClientReplay(_) => "rotate_for_client_replay",
         }
     }
 }
@@ -320,7 +328,14 @@ pub struct ModelRouteScope<'a> {
 #[derive(Debug, Clone)]
 struct NewApiTokenAffinity {
     rule: crate::policy::NewApiTokenAffinityRule,
-    admission: Arc<OnceLock<bool>>,
+    admission: Arc<OnceLock<NewApiTokenAdmission>>,
+}
+
+#[derive(Debug)]
+struct NewApiTokenAdmission {
+    switched: bool,
+    round: String,
+    target_active: AtomicBool,
 }
 
 impl NewApiTokenAffinity {
@@ -329,6 +344,12 @@ impl NewApiTokenAffinity {
             rule,
             admission: Arc::new(OnceLock::new()),
         }
+    }
+
+    fn target_active(&self) -> bool {
+        self.admission
+            .get()
+            .is_some_and(|admission| admission.target_active.load(Ordering::Acquire))
     }
 }
 
@@ -682,14 +703,52 @@ impl AttemptContext {
         self.request
             .newapi_token_affinity
             .as_ref()
-            .and_then(|state| state.admission.get().copied())
+            .and_then(|state| state.admission.get().map(|admission| admission.switched))
     }
 
-    /// 跨 attempt 保留首次成功准入结果，后续记录不能覆盖
-    pub fn record_newapi_token_affinity_admission(&self, switched: bool) {
+    /// 关联请求首次准入的绑定轮次，防止重试影响后续轮次
+    #[must_use]
+    pub fn newapi_token_affinity_admission_round(&self) -> Option<&str> {
+        self.request
+            .newapi_token_affinity
+            .as_ref()
+            .and_then(|state| {
+                state
+                    .admission
+                    .get()
+                    .map(|admission| admission.round.as_str())
+            })
+    }
+
+    /// 跨 attempt 保留首次成功准入的轮次与切换结果
+    pub fn record_newapi_token_affinity_round(&self, switched: bool, round: String) {
         if let Some(state) = &self.request.newapi_token_affinity {
-            let _ = state.admission.set(switched);
+            let _ = state.admission.set(NewApiTokenAdmission {
+                switched,
+                round,
+                target_active: AtomicBool::new(switched),
+            });
         }
+    }
+
+    /// 暂停或过期后，旧请求仍保持已准入标记，但不能继续约束目标恢复
+    pub fn deactivate_newapi_token_affinity_target(&self) {
+        if let Some(admission) = self
+            .request
+            .newapi_token_affinity
+            .as_ref()
+            .and_then(|state| state.admission.get())
+        {
+            admission.target_active.store(false, Ordering::Release);
+        }
+    }
+
+    #[must_use]
+    pub fn newapi_token_affinity_target_active(&self) -> bool {
+        self.request
+            .newapi_token_affinity
+            .as_ref()
+            .is_some_and(NewApiTokenAffinity::target_active)
     }
 
     #[must_use]
@@ -779,7 +838,7 @@ impl AttemptContext {
                     .map(|owner| owner.account()),
                 ContinuationAttempt::None
                 | ContinuationAttempt::ReplayAny
-                | ContinuationAttempt::RotateForClientReplay => None,
+                | ContinuationAttempt::RotateForClientReplay(_) => None,
             });
         let model = account
             .and_then(|account| {
@@ -1248,7 +1307,7 @@ impl AttemptContext {
                     .map(|owner| owner.account()),
                 ContinuationAttempt::None
                 | ContinuationAttempt::ReplayAny
-                | ContinuationAttempt::RotateForClientReplay => None,
+                | ContinuationAttempt::RotateForClientReplay(_) => None,
             };
             self.recovery_stage()
                 .prepare_selection(candidates, context, native_owner);

@@ -4,9 +4,15 @@ import { ZPopover, ZScrollbar } from '@codex-proxy/ui'
 import { useEventListener } from '@vueuse/core'
 import { computed, shallowRef, useId, useTemplateRef, watch } from 'vue'
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   notes: string
-}>()
+  summary?: string
+  label?: string
+  textClass?: string
+}>(), {
+  label: '账号备注',
+  textClass: 'text-z-xs leading-4 text-z-text-tertiary',
+})
 
 const detailId = `account-notes-${useId()}`
 const notesTextRef = useTemplateRef<HTMLSpanElement>('notesText')
@@ -15,8 +21,9 @@ const viewportTarget = computed(() => open.value ? window : null)
 
 function updateOpen(nextOpen: boolean) {
   const text = notesTextRef.value
-  // 在实际打开前按需测量，悬停、点击和键盘入口共用同一道溢出检查。
-  open.value = nextOpen && Boolean(text && text.scrollWidth > text.clientWidth)
+  // 紧凑账号标题省略邮箱域名时也允许查看完整内容。
+  const shortened = props.summary !== undefined && props.summary !== props.notes
+  open.value = nextOpen && Boolean(text && (shortened || text.scrollWidth > text.clientWidth))
 }
 
 function recheckOpen() {
@@ -25,7 +32,7 @@ function recheckOpen() {
 }
 
 useEventListener(viewportTarget, 'resize', recheckOpen)
-watch(() => props.notes, recheckOpen, { flush: 'post' })
+watch(() => [props.notes, props.summary], recheckOpen, { flush: 'post' })
 </script>
 
 <template>
@@ -41,18 +48,18 @@ watch(() => props.notes, recheckOpen, { flush: 'post' })
     <template #reference>
       <button
         type="button"
-        class="inline-flex min-w-0 max-w-full touch-manipulation items-center rounded-z-sm border-0 bg-transparent p-0 text-left text-z-xs leading-4 text-z-text-tertiary outline-none transition-colors hover:text-z-primary-text focus-visible:ring-2 focus-visible:ring-z-control-outline motion-reduce:transition-none"
-        :class="open ? 'text-z-primary-text' : ''"
-        aria-label="查看账号备注"
+        class="inline-flex min-w-0 max-w-full touch-manipulation items-center rounded-z-sm border-0 bg-transparent p-0 text-left outline-none transition-colors hover:text-z-primary-text focus-visible:ring-2 focus-visible:ring-z-control-outline motion-reduce:transition-none"
+        :class="[textClass, open ? 'text-z-primary-text' : '']"
+        :aria-label="`查看${label}`"
         aria-haspopup="dialog"
         :aria-expanded="open"
         :aria-controls="open ? detailId : undefined"
       >
-        <span ref="notesText" class="min-w-0 truncate">{{ notes }}</span>
+        <span ref="notesText" class="min-w-0 truncate">{{ summary ?? notes }}</span>
       </button>
     </template>
 
-    <section :id="detailId" class="w-max max-w-[min(20rem,calc(100vw-1rem))] overflow-hidden rounded-z-lg" role="dialog" aria-label="账号备注">
+    <section :id="detailId" class="w-max max-w-[min(20rem,calc(100vw-1rem))] overflow-hidden rounded-z-lg" role="dialog" :aria-label="label">
       <ZScrollbar max-height="min(240px, calc(100dvh - 2rem))">
         <div class="px-3 py-2.5 text-z-sm leading-5 whitespace-pre-wrap text-z-text select-text wrap-anywhere">
           {{ notes }}

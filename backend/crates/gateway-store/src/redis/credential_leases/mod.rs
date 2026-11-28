@@ -69,7 +69,9 @@ local active_ttl = redis.call('PTTL', KEYS[1])
 if active_ttl < tonumber(ARGV[3]) then
   redis.call('PEXPIRE', KEYS[1], ARGV[3])
 end
-redis.call('SET', KEYS[3], tostring(now_ms), 'PX', ARGV[5])
+if ARGV[7] == '1' then
+  redis.call('SET', KEYS[3], tostring(now_ms), 'PX', ARGV[5])
+end
 local fence_ttl = redis.call('PTTL', KEYS[2])
 if fence_ttl < tonumber(ARGV[5]) then
   redis.call('PEXPIRE', KEYS[2], ARGV[5])
@@ -411,10 +413,25 @@ impl RedisCredentialLeaseRepository {
         request: &CredentialBoundedLeaseRequest,
         metadata: Option<&gateway_core::provider_ports::ProviderLeaseMetadata>,
     ) -> StoreResult<CredentialBoundedLeaseAcquisition> {
+        self.try_acquire_bounded_lease_with_start(request, metadata, true)
+            .await
+    }
+
+    async fn try_acquire_bounded_lease_with_start(
+        &self,
+        request: &CredentialBoundedLeaseRequest,
+        metadata: Option<&gateway_core::provider_ports::ProviderLeaseMetadata>,
+        record_start: bool,
+    ) -> StoreResult<CredentialBoundedLeaseAcquisition> {
         request.validate()?;
         let lease_request = request.lease_request();
         let attempt = self
-            .acquire_with_limits(&lease_request, request.max_concurrent, metadata)
+            .acquire_with_limits(
+                &lease_request,
+                request.max_concurrent,
+                metadata,
+                record_start,
+            )
             .await?;
         match attempt.grant {
             Some(grant) => Ok(CredentialBoundedLeaseAcquisition::Acquired(
@@ -509,6 +526,7 @@ impl RedisCredentialLeaseRepository {
         request: &CredentialLeaseRequest,
         max_concurrent: u32,
         metadata: Option<&gateway_core::provider_ports::ProviderLeaseMetadata>,
+        record_start: bool,
     ) -> StoreResult<LeaseAttempt> {
         request.validate()?;
         if max_concurrent == 0 && request.scope != CredentialLeaseScope::ProviderAccount {
@@ -533,6 +551,7 @@ impl RedisCredentialLeaseRepository {
                 .arg(max_concurrent)
                 .arg(signal_ttl)
                 .arg(detail)
+                .arg(if record_start { "1" } else { "0" })
                 .invoke_async(&mut connection)
                 .await
                 .map_err(|source| redis_unavailable("acquire credential lease", source))?;
@@ -708,7 +727,7 @@ impl RedisProviderLeaseCoordinator {
         }
         let acquisition = self
             .repository
-            .try_acquire_bounded_lease_with_metadata(
+            .try_acquire_bounded_lease_with_start(
                 &CredentialBoundedLeaseRequest {
                     scope: CredentialLeaseScope::scheduling(request.concurrency_pool()),
                     resource_id: request.account_id().as_str().to_owned(),
@@ -717,6 +736,7 @@ impl RedisProviderLeaseCoordinator {
                     ttl,
                 },
                 request.metadata(),
+                request.records_start(),
             )
             .await
             .map_err(|source| crate::provider_unavailable("acquire scheduling lease", source))?;
@@ -768,6 +788,20 @@ impl RedisProviderLeaseCoordinator {
 }
 
 impl ProviderLeasePort for RedisProviderLeaseCoordinator {
+    fn load_state_for_replay<'a>(
+        &'a self,
+        accounts: &'a [ProviderAccountId],
+        pool: ProviderConcurrencyPool,
+    ) -> futures::future::BoxFuture<'a, Result<ProviderSchedulingState, ProviderStoreError>> {
+        Box::pin(async move {
+            // 探测不提交轮询分配，固定游标仅用于寻找即时可用账号
+            Ok(ProviderSchedulingState::new(
+                self.load_signals(accounts, pool).await?,
+                0,
+            ))
+        })
+    }
+
     fn load_state<'a>(
         &'a self,
         client_api_key_id: &'a ClientApiKeyId,
@@ -857,7 +891,7 @@ impl CredentialLeaseRepository for RedisCredentialLeaseRepository {
         &self,
         request: &CredentialLeaseRequest,
     ) -> StoreResult<Option<CredentialLeaseGrant>> {
-        self.acquire_with_limits(request, 1, None)
+        self.acquire_with_limits(request, 1, None, true)
             .await
             .map(|attempt| attempt.grant)
     }

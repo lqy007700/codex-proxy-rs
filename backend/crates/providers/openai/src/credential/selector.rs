@@ -15,7 +15,9 @@ use gateway_core::account::{
     ProviderAccountId, QuotaEvidence, QuotaState,
 };
 use gateway_core::concurrency::{CapacityWait, ConcurrencyWaitQueue, QueueRejection, WaitPriority};
-use gateway_core::engine::{AttemptContext, ContinuationAttempt, policy::AccountPolicyError};
+use gateway_core::engine::{
+    AttemptContext, ClientReplayTrigger, ContinuationAttempt, policy::AccountPolicyError,
+};
 use gateway_core::provider_ports::{
     ProviderAffinityScope, ProviderConcurrencyPool, ProviderCooldownPort, ProviderCooldownScope,
     ProviderLeaseAcquisition, ProviderLeaseGuard, ProviderLeasePort, ProviderLeaseRequest,
@@ -120,6 +122,7 @@ pub(crate) struct SelectCodexProviderEndpointCredential<'a> {
 }
 
 struct CredentialSelectionInput<'a> {
+    requires_direct_authentication: bool,
     managed_upstream: bool,
     requires_websocket: bool,
     request_url: &'a Url,
@@ -318,6 +321,7 @@ impl CodexCredentialSelector {
         request: &SelectCodexCredential<'_>,
     ) -> Result<CodexCredentialLease, CredentialSelectionError> {
         let input = CredentialSelectionInput {
+            requires_direct_authentication: false,
             managed_upstream: false,
             requires_websocket: false,
             request_url: request.request_url,
@@ -349,8 +353,10 @@ impl CodexCredentialSelector {
         session_affinity_observation: Option<&CodexSessionAffinity>,
         requires_websocket: bool,
         guardian: bool,
+        requires_direct_authentication: bool,
     ) -> Result<CodexCredentialLease, CredentialSelectionError> {
         let input = CredentialSelectionInput {
+            requires_direct_authentication,
             managed_upstream: true,
             requires_websocket,
             request_url: request.request_url,
@@ -474,6 +480,7 @@ impl CodexCredentialSelector {
         request: &SelectCodexProviderEndpointCredential<'_>,
     ) -> Result<CodexCredentialLease, CredentialSelectionError> {
         let input = CredentialSelectionInput {
+            requires_direct_authentication: false,
             managed_upstream: false,
             requires_websocket: false,
             request_url: request.request_url,
@@ -572,6 +579,11 @@ impl CodexCredentialSelector {
                 queue_policy.timeout = Duration::from_secs(30);
             }
         }
+        let queue_replay_probe = request.attempt.continuation_attempt()
+            == ContinuationAttempt::RotateForClientReplay(ClientReplayTrigger::AccountQueueTimeout);
+        if queue_replay_probe {
+            queue_policy.max_waiting = 0;
+        }
         // 审批使用独立容量与等待队列，任一池饱和都不能阻塞另一池取得空闲名额
         let reserve = request
             .attempt
@@ -613,7 +625,7 @@ impl CodexCredentialSelector {
                 .map(|owner| owner.account().clone()),
             ContinuationAttempt::None
             | ContinuationAttempt::ReplayAny
-            | ContinuationAttempt::RotateForClientReplay => None,
+            | ContinuationAttempt::RotateForClientReplay(_) => None,
         };
         let required_account = request.attempt.required_account().cloned();
         if required_account
@@ -670,9 +682,8 @@ impl CodexCredentialSelector {
             } else {
                 None
             };
-            // 挂起的管理指令保留优先级，成功放行的请求仍计数
-            let rule = token_rule;
-            let token_request_state = if let (Some(key), Some(_)) = (token_key.as_ref(), rule) {
+            let token_request_state = if let (Some(key), Some(_)) = (token_key.as_ref(), token_rule)
+            {
                 Some(
                     tokio::time::timeout(
                         SESSION_AFFINITY_TIMEOUT,
@@ -689,22 +700,59 @@ impl CodexCredentialSelector {
             } else {
                 None
             };
-            let switched = prior_rule_admission.unwrap_or_else(|| {
-                rule.zip(token_request_state).is_some_and(|(rule, state)| {
-                    if token_snapshot.is_none()
-                        || token_snapshot
-                            .as_ref()
-                            .is_some_and(|binding| binding.directive().is_some())
-                    {
-                        false
-                    } else {
-                        state.switched.unwrap_or_else(|| {
-                            state.latched
-                                || state.count.unwrap_or_default() >= rule.request_limit.get()
-                        })
-                    }
-                })
+            // 手工操作暂停本轮；已有轮次的不匹配结果不能被后续配置变化复活
+            let rule = token_rule.filter(|_| {
+                token_snapshot.is_none()
+                    || token_request_state
+                        .as_ref()
+                        .is_none_or(|state| !state.paused && state.eligible != Some(false))
             });
+            let round_eligible =
+                rule.zip(token_request_state.as_ref())
+                    .and_then(|(rule, state)| {
+                        token_snapshot.as_ref().map(|_| {
+                            state.eligible.unwrap_or_else(|| {
+                                rule.initial_account.as_ref().is_none_or(|initial| {
+                                    state.initial_account.as_ref() == Some(initial)
+                                })
+                            })
+                        })
+                    });
+            let request_switched = token_request_state.as_ref().and_then(|state| {
+                (token_snapshot.is_some() && state.round == state.request_round)
+                    .then_some(state.switched)
+                    .flatten()
+            });
+            let prior_matches_round = token_request_state.as_ref().is_some_and(|state| {
+                token_snapshot.is_some()
+                    && !state.paused
+                    && request
+                        .attempt
+                        .newapi_token_affinity_admission_round()
+                        .is_some()
+                    && request.attempt.newapi_token_affinity_admission_round()
+                        == state.round.as_deref()
+            });
+            if prior_rule_admission == Some(true) && !prior_matches_round {
+                request.attempt.deactivate_newapi_token_affinity_target();
+            }
+            let switched = if let Some(prior) = prior_rule_admission {
+                prior
+                    && prior_matches_round
+                    && request.attempt.newapi_token_affinity_target_active()
+            } else {
+                rule.zip(token_request_state.as_ref())
+                    .is_some_and(|(rule, state)| {
+                        token_snapshot
+                            .as_ref()
+                            .is_some_and(|binding| binding.directive().is_none())
+                            && round_eligible == Some(true)
+                            && request_switched.unwrap_or_else(|| {
+                                state.latched
+                                    || state.count.unwrap_or_default() >= rule.request_limit.get()
+                            })
+                    })
+            };
             let rule_target = rule.filter(|_| switched).map(|rule| &rule.target_account);
             *rule_target_selected = rule_target.is_some();
             if let Some(target) = rule_target
@@ -719,6 +767,20 @@ impl CodexCredentialSelector {
             } else {
                 None
             };
+            if queue_replay_probe
+                && (rule_target.is_some()
+                    || request
+                        .session_affinity_observation
+                        .is_some_and(CodexSessionAffinity::follow_only)
+                    || token_snapshot
+                        .iter()
+                        .chain(binding_snapshot.iter())
+                        .any(|binding| binding.directive().is_some()))
+            {
+                return Err(CredentialSelectionError::SessionBound(Box::new(
+                    CredentialSelectionError::NoEligibleCredential,
+                )));
+            }
             if binding_snapshot
                 .as_ref()
                 .is_some_and(|binding| binding.directive().is_some())
@@ -1152,15 +1214,20 @@ impl CodexCredentialSelector {
                 && queued_account.is_none()
                 && binding_snapshot.is_none()
                 && token_snapshot.is_none();
-            let scheduling = self
-                .leases
-                .load_state(
-                    request.attempt.client_api_key_ref(),
-                    &self.provider_kind,
-                    &account_ids,
-                    concurrency_pool,
-                )
-                .await?;
+            let scheduling = if queue_replay_probe {
+                self.leases
+                    .load_state_for_replay(&account_ids, concurrency_pool)
+                    .await?
+            } else {
+                self.leases
+                    .load_state(
+                        request.attempt.client_api_key_ref(),
+                        &self.provider_kind,
+                        &account_ids,
+                        concurrency_pool,
+                    )
+                    .await?
+            };
             let assignment_cursor = if use_assignment_cursor {
                 Some(
                     tokio::time::timeout(
@@ -1249,6 +1316,17 @@ impl CodexCredentialSelector {
                 .prepare_cyber_policy_scope(cyber_policy_session_key)
                 .await;
             let mut excluded = request.attempt.excluded_accounts().clone();
+            if queue_replay_probe && request.requires_direct_authentication {
+                excluded.extend(
+                    candidates
+                        .iter()
+                        .filter(|candidate| {
+                            candidate.account.authentication_kind()
+                                != CODEX_AUTHENTICATION_KIND_OAUTH
+                        })
+                        .map(|candidate| candidate.account.id().clone()),
+                );
+            }
             if !diagnostic {
                 excluded.extend(
                     candidates
@@ -1645,6 +1723,13 @@ impl CodexCredentialSelector {
                     refresh_candidates = true;
                     continue 'capacity;
                 }
+                if queue_replay_probe
+                    && request.requires_direct_authentication
+                    && account.authentication_kind() != CODEX_AUTHENTICATION_KIND_OAUTH
+                {
+                    excluded.insert(account.id().clone());
+                    continue;
+                }
                 // 凭据重读和插件选号都可能挂起，取得租约前再次让位于新队首
                 if !waiting.can_try(account.id()) {
                     busy_accounts.insert(account.id().clone());
@@ -1652,20 +1737,24 @@ impl CodexCredentialSelector {
                 }
                 let allows_account_state_mutation =
                     eligibility.allows_account_state_mutation(account.enabled());
+                let lease_request = ProviderSchedulingLeaseRequest::new(
+                    self.provider_kind.clone(),
+                    account.id().clone(),
+                    account.revision(),
+                    context.concurrency_limit(&account),
+                    request.attempt.deadline(),
+                )
+                .with_metadata(request.attempt.lease_metadata())
+                .with_concurrency_pool(concurrency_pool)
+                .with_cancellation(request.attempt.cancellation().clone());
+                let lease_request = if queue_replay_probe {
+                    lease_request.without_recorded_start().with_metadata(None)
+                } else {
+                    lease_request
+                };
                 match self
                     .leases
-                    .try_acquire(ProviderLeaseRequest::Scheduling(
-                        ProviderSchedulingLeaseRequest::new(
-                            self.provider_kind.clone(),
-                            account.id().clone(),
-                            account.revision(),
-                            context.concurrency_limit(&account),
-                            request.attempt.deadline(),
-                        )
-                        .with_metadata(request.attempt.lease_metadata())
-                        .with_concurrency_pool(concurrency_pool)
-                        .with_cancellation(request.attempt.cancellation().clone()),
-                    ))
+                    .try_acquire(ProviderLeaseRequest::Scheduling(lease_request))
                     .await?
                 {
                     ProviderLeaseAcquisition::Busy { retry_after } => {
@@ -1683,17 +1772,48 @@ impl CodexCredentialSelector {
                         busy_accounts.insert(account.id().clone());
                     }
                     ProviderLeaseAcquisition::Acquired(guard) => {
+                        if queue_replay_probe {
+                            // 探测没有发送请求，不认领绑定、游标或 Token 请求计数
+                            guard.release().await?;
+                            return Err(CredentialSelectionError::ClientReplayAvailable);
+                        }
                         let regular_account = request
                             .attempt
                             .account_scope()
                             .and_then(|scope| scope.scheduling_role(account.id()))
                             .unwrap_or_else(|| account.scheduling_role())
                             == gateway_core::account::AccountSchedulingRole::Regular;
-                        let rule_admitted = if rule.is_some() && prior_rule_admission.is_some() {
+                        if switched && prior_rule_admission.is_some() {
+                            let active = tokio::time::timeout(
+                                SESSION_AFFINITY_TIMEOUT,
+                                self.session_affinity.token_rule_active(
+                                    &self.provider_kind,
+                                    token_key.as_ref().expect("rule token key"),
+                                    token_snapshot.as_ref().expect("rule binding"),
+                                    request
+                                        .attempt
+                                        .newapi_token_affinity_admission_round()
+                                        .expect("rule round"),
+                                ),
+                            )
+                            .await
+                            .map_err(binding_store_error)?
+                            .map_err(binding_store_error)?;
+                            if !active {
+                                guard.release().await?;
+                                if request.attempt.deadline().is_elapsed() {
+                                    return Err(CredentialSelectionError::AccountSnapshotChanged);
+                                }
+                                continue 'capacity;
+                            }
+                        }
+                        let rule_admitted = if token_rule.is_some()
+                            && prior_rule_admission.is_some()
+                        {
                             // 已准入的逻辑请求不再认领或续期当前绑定，过期后也不能创建新一轮
                             true
                         } else if let (Some(rule), Some(state), Some(key)) =
-                            (rule, token_request_state, token_key.as_ref())
+                            (rule, token_request_state.as_ref(), token_key.as_ref())
                         {
                             // 过期重建从零开始，重试复用标记，计数饱和于 u32::MAX
                             let count = if token_snapshot.is_some() {
@@ -1701,12 +1821,12 @@ impl CodexCredentialSelector {
                             } else {
                                 0
                             };
-                            let next_count = if token_snapshot.is_some() && state.switched.is_some()
-                            {
-                                count
-                            } else {
-                                count.saturating_add(1)
-                            };
+                            let next_count =
+                                if token_snapshot.is_some() && request_switched.is_some() {
+                                    count
+                                } else {
+                                    count.saturating_add(1)
+                                };
                             let cursor = assignment_cursor
                                 .filter(|_| {
                                     !selection.is_policy_choice()
@@ -1719,7 +1839,7 @@ impl CodexCredentialSelector {
                                 .is_some_and(|binding| binding.directive().is_some())
                                 && (!token_selection
                                     || defer_token_directive
-                                    || state.switched.is_some());
+                                    || request_switched.is_some());
                             // 已准入的旧请求只能续期当前绑定，不能把新主账号改回去
                             let primary = if token_snapshot
                                 .as_ref()
@@ -1733,7 +1853,7 @@ impl CodexCredentialSelector {
                             } else if switched {
                                 &rule.target_account
                             } else if let Some(primary) = token_snapshot.as_ref() {
-                                if state.switched.is_none()
+                                if request_switched.is_none()
                                     && token_selection
                                     && primary.account_id() != account.id()
                                     && self
@@ -1748,6 +1868,19 @@ impl CodexCredentialSelector {
                             } else {
                                 image_primary_to_keep.unwrap_or_else(|| account.id())
                             };
+                            let eligible = round_eligible.unwrap_or_else(|| {
+                                rule.initial_account
+                                    .as_ref()
+                                    .is_none_or(|initial| initial == primary)
+                            });
+                            let round = if token_snapshot.is_some() {
+                                state
+                                    .round
+                                    .clone()
+                                    .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string())
+                            } else {
+                                uuid::Uuid::new_v4().simple().to_string()
+                            };
                             let mut claims = vec![ProviderSessionClaim {
                                 key,
                                 expected: token_snapshot.as_ref(),
@@ -1757,13 +1890,13 @@ impl CodexCredentialSelector {
                             if let Some(session_key) = binding_key.filter(|_| {
                                 regular_account
                                     && normal_admission
-                                    && !(state.latched && state.switched == Some(false))
+                                    && !(state.latched && request_switched == Some(false))
                             }) {
                                 let session_account = if switched {
                                     account.id()
                                 } else if let Some(primary) = image_primary_to_keep {
                                     primary
-                                } else if state.switched.is_some() {
+                                } else if request_switched.is_some() {
                                     binding
                                         .as_ref()
                                         .map_or(account.id(), ProviderSessionBinding::account_id)
@@ -1802,11 +1935,13 @@ impl CodexCredentialSelector {
                                     ProviderTokenRequestAdmission {
                                         token_key: key,
                                         request_id: request.attempt.request_id().as_str(),
-                                        expected: state,
-                                        next_count,
+                                        expected: state.clone(),
+                                        next_count: eligible.then_some(next_count),
+                                        eligible,
+                                        round: &round,
                                         latched: (token_snapshot.is_some() && state.latched)
                                             || switched,
-                                        switched: state.switched.unwrap_or(switched),
+                                        switched: request_switched.unwrap_or(switched),
                                         preserve_token_directive,
                                         ttl: policy.openai_session_affinity_ttl(),
                                         claims: &claims,
@@ -1824,8 +1959,9 @@ impl CodexCredentialSelector {
                                 }
                                 continue 'capacity;
                             }
-                            request.attempt.record_newapi_token_affinity_admission(
-                                state.switched.unwrap_or(switched),
+                            request.attempt.record_newapi_token_affinity_round(
+                                request_switched.unwrap_or(switched),
+                                round,
                             );
                             true
                         } else {
@@ -1863,6 +1999,7 @@ impl CodexCredentialSelector {
                                         client_key: request.attempt.client_api_key_ref(),
                                         cursor,
                                         claims: &claims,
+                                        token_key: token_key.as_ref().filter(|_| token_selection),
                                     },
                                 ),
                             )
@@ -1918,7 +2055,7 @@ impl CodexCredentialSelector {
                                 })
                                 .map_or(account.id(), ProviderSessionBinding::account_id);
                             if !self
-                                .admit_session(
+                                .admit_token(
                                     key,
                                     token_snapshot.as_ref(),
                                     primary,
@@ -2230,6 +2367,29 @@ impl CodexCredentialSelector {
         )
         .await
         .map_err(binding_store_error)?
+        .map_err(binding_store_error)
+    }
+
+    async fn admit_token(
+        &self,
+        key: &ProviderSessionAffinityKey,
+        expected: Option<&ProviderSessionBinding>,
+        account: &ProviderAccountId,
+        session_ttl: Duration,
+    ) -> Result<bool, CredentialSelectionError> {
+        tokio::time::timeout(
+            SESSION_AFFINITY_TIMEOUT,
+            self.session_affinity.compare_and_bind_token(
+                &self.provider_kind,
+                key,
+                expected,
+                account,
+                session_ttl,
+            ),
+        )
+        .await
+        .map_err(binding_store_error)?
+        .map(|binding| binding.is_some())
         .map_err(binding_store_error)
     }
 
@@ -2897,6 +3057,8 @@ pub enum CredentialSelectionError {
     Cancelled,
     #[error("session account changed during native continuation")]
     ContinuationOwnerChanged,
+    #[error("an account is immediately available for client replay")]
+    ClientReplayAvailable,
     #[error("session account binding cannot be bypassed: {0}")]
     SessionBound(#[source] Box<CredentialSelectionError>),
     #[error(transparent)]

@@ -243,6 +243,7 @@ async fn newapi_rules_reject_invalid_identity_limits_and_missing_target_before_s
         config: Some(NewApiTokenAffinityConfig {
             enabled: true,
             request_limit: 50,
+            initial_account: None,
             target_account: None,
         }),
     };
@@ -254,6 +255,18 @@ async fn newapi_rules_reject_invalid_identity_limits_and_missing_target_before_s
             .kind(),
         AdminErrorKind::Invalid
     );
+    update.config.as_mut().unwrap().enabled = false;
+    update.config.as_mut().unwrap().initial_account = Some("acct_a".into());
+    assert_eq!(
+        service
+            .save_newapi_affinity(&context(), update.clone())
+            .await
+            .unwrap_err()
+            .kind(),
+        AdminErrorKind::Invalid
+    );
+    update.config.as_mut().unwrap().initial_account = None;
+    update.config.as_mut().unwrap().enabled = true;
     update.config.as_mut().unwrap().target_account = Some("acct_a".into());
     assert_eq!(
         service

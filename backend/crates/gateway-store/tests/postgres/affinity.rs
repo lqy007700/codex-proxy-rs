@@ -50,6 +50,7 @@ async fn token_configuration_survives_without_redis_and_obeys_scope_revision_and
         config: Some(NewApiTokenAffinityConfig {
             enabled: true,
             request_limit: 50,
+            initial_account: Some("acct_a".into()),
             target_account: Some("acct_b".into()),
         }),
     };
@@ -66,9 +67,20 @@ async fn token_configuration_survives_without_redis_and_obeys_scope_revision_and
         config: Some(NewApiTokenAffinityConfig {
             enabled: true,
             request_limit: 3,
+            initial_account: Some("acct_b".into()),
             target_account: Some("acct_b".into()),
         }),
     };
+    let mut missing_key = update.clone();
+    missing_key.client_key_id = None;
+    missing_key.config.as_mut().unwrap().target_account = None;
+    missing_key.config.as_mut().unwrap().enabled = false;
+    assert!(
+        journal
+            .save_newapi_affinity(&context(), &missing_key)
+            .await
+            .is_err()
+    );
     assert!(
         journal
             .save_newapi_affinity(&context(), &update)
@@ -76,6 +88,13 @@ async fn token_configuration_survives_without_redis_and_obeys_scope_revision_and
             .is_err()
     );
     update.config.as_mut().unwrap().target_account = Some("acct_a".into());
+    assert!(
+        journal
+            .save_newapi_affinity(&context(), &update)
+            .await
+            .is_err()
+    );
+    update.config.as_mut().unwrap().initial_account = Some("acct_a".into());
     let before = PgRuntimeSnapshotRepository::new(database.pool.clone())
         .load_runtime_snapshot()
         .await
@@ -93,6 +112,7 @@ async fn token_configuration_survives_without_redis_and_obeys_scope_revision_and
         .unwrap();
     assert!(snapshot.config_revision.get() > before.config_revision.get());
     assert_eq!(snapshot.config_revision.get(), revision.get());
+    assert_eq!(snapshot.newapi_default, view.default);
     assert_eq!(
         snapshot.newapi_overrides.get(&identity),
         update.config.as_ref()

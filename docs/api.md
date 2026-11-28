@@ -268,7 +268,8 @@ WebSocket message 和 frame 不设置网关私有长度上限；协议可接受�
 GenAI 短路径使用 `Authorization: Bearer <Client Key>` 或 `x-goog-api-key: <Client Key>`。模型名取自 URL，入口只在当前 Key 的账号范围内选择声明 GenAI 协议的原生模型，目前由 Antigravity OAuth 账号承接；Responses、Chat Completions 与 Messages 也可转换到 Antigravity 目录中声明接受转换的模型
 
 - 上游目录声明的模型分组可使用基础模型名，并通过 `generationConfig.thinkingConfig.thinkingLevel` 指定档位。普通生成与计数缺少或不支持的档位时返回 400，完整型号与指向完整型号的模型映射保持原目标
-- 使用基础模型名调用 `generateContent` 时，唯一工具为 `googleSearch`（兼容 `google_search`）且未提供 `thinkingConfig` 的请求可直接使用目录中的专用搜索型号，搜索选项随请求发送。同一个账号和授权该账号的同一个分组均须允许调用至少一个分组成员与专用搜索型号
+- 使用基础模型名调用 `generateContent` 时，唯一工具为 `googleSearch`（兼容 `google_search`）且未提供 `thinkingConfig` 的非流式请求可直接使用目录中的专用搜索型号，搜索选项随请求发送。同一个账号和授权该账号的同一个分组均须允许调用至少一个分组成员与专用搜索型号
+- 客户端以 `gemini-3.1-flash-lite-preview` 发起相同的独立搜索时，优先采用显式映射或已有的 GenAI 原生型号；否则使用账号目录 `webSearchModelIds` 的首个型号，账号和授权分组均须允许实际搜索型号
 - 常规生成与 Token 计数将 Antigravity 画像的系统提示放在客户端指令之前，保留客户端规则、工具说明和系统指令扩展字段。出站统一使用 `systemInstruction`，两种拼写同时出现时优先使用驼峰名称。独立联网搜索使用专用提示
 - GenAI 模型列表按当前 Key 可调用的上游目录顺序展示，目录项可包含可用的上游模型描述与限制。原生 SSE 在两帧之间保持静默，首帧前失败沿用 HTTP 错误状态
 - Responses 显式选择联网搜索时，使用当前 Key 与账号均可调用的搜索模型。正文引用可随 JSON 或 SSE 返回，`include` 可请求完整来源列表
@@ -885,6 +886,8 @@ M 为 0 时直接进入保底；换号后不重新获得 N 次预算。N 与 M �
 具有会话绑定的原生续接在有效输出前遇到可安全重放的容量拒绝且建议等待超限时，在剩余换号预算内迁移到可用替代账号，
 再返回 `previous_response_not_found`，由客户端携带完整历史开启新链；不向替代账号发送当前增量输入。
 没有替代账号、持久会话绑定或换号预算时返回原容量错误，显式固定账号和严格模式后代跟随约束仍生效。
+原生续接在原账号排队超时且尚未发送时，网关可即时检查同 Provider 的其他可用账号；检查成功时返回同一完整历史重发信号。
+检查不额外排队或改写账号绑定，固定目标、手工指令或换号策略禁止时保留原排队错误。
 未提供有效等待建议时，初始账号的业务重试固定间隔 1 秒；进入其他普通账号或保底阶段不继承前一账号的等待。本地等待不受此设置限制。
 该值不是请求总时长，在请求入场时冻结；等待仍受截止时间和取消约束，重试受请求总尝试次数约束。
 已发送的容量失败计入[智能调度健康分](architecture.md#智能调度)，可用账号的会话亲和优先。
@@ -2042,9 +2045,9 @@ New API 已识别 Token 无会话标识时也可建立主绑定；会话绑定�
 | `POST` | `/api/admin/affinity/apply` | 提交 `{ operationId }`，逐项执行或恢复原操作结果 |
 | `GET` | `/api/admin/affinity/operations` | 最近 50 条预览及逐项结果 |
 
-规则查询不带参数时返回全局默认；查询 Token 时同时提供 `sourceId`、`userId`、`tokenId`，响应包含 `default` 和可为空的 `overrideConfig`，不要求存在活动绑定。规则包含 `enabled`、`requestLimit` 和可为空的 `targetAccount`，默认关闭、阈值为 50；阈值须为正整数，启用须指定目标账号
+规则查询不带参数时返回全局默认；查询 Token 时同时提供 `sourceId`、`userId`、`tokenId`，响应包含 `default` 和可为空的 `overrideConfig`，不要求存在活动绑定。规则包含 `enabled`、`requestLimit`、可为空的 `initialAccount` 和 `targetAccount`，默认关闭、阈值为 50、源账号为空；阈值须为正整数，启用须指定目标账号。`initialAccount` 省略或为 `null` 时不限制首次账号
 
-写入使用 `{identity, clientKeyId, config}`：`identity` 为 `{sourceId,userId,tokenId}` 时写入 Token 覆盖，`config: null` 删除覆盖并恢复继承；`identity: null` 时写入全局默认且 `config` 不能为空。Token 指定目标时须提供当前 `clientKeyId`，目标须在该 Key 的启用普通 OpenAI 账号范围内；运行时仍按当前 Key 权限和账号状态选择。Token 覆盖是完整规则，即使显式关闭也优先于全局默认。持久规则随配置修订发布，不随 Redis 绑定过期
+写入使用 `{identity, clientKeyId, config}`：`identity` 为 `{sourceId,userId,tokenId}` 时写入 Token 覆盖，`config: null` 删除覆盖并恢复继承；`identity: null` 时写入全局默认且 `config` 不能为空。源账号和目标账号须为可调度的普通 OpenAI 账号，Token 指定任一账号时须提供当前 `clientKeyId`，账号须在该 Key 的范围内；运行时仍按当前 Key 权限和账号状态选择。Token 覆盖是完整规则，即使显式关闭也优先于全局默认。持久规则随配置修订发布，不随 Redis 绑定过期
 
 绑定查询可组合 `bindingScope`（`token` / `session`）、`mode`（`direct` / `newApi`）、`sourceId`、`clientKeyId`、`userId`、`tokenId`、
 `provider`、`accountId`、`reference`、`requestId`、`status`（`bound` / `pending` / `primary` / `spillover`）及 `cursor`。
@@ -2264,9 +2267,11 @@ Guardian 以 `subagent_kind` 或 `client_metadata.x-openai-subagent` 值 `guardi
 - `strict`（严格）：同一会话共用账号，后代请求等待当前账号并跟随根请求换号
 
 New API 已识别 Token 在 `preferred` 与 `strict` 下额外保留一个主账号偏好，跨窗口及无会话标识请求均可使用。
-启用 [New API Token 切换规则](#账号亲和管理)后，按 Token 主绑定计数成功准入的逻辑请求，同一请求的重试不重复计数；达到阈值后的下一个请求开始指定目标账号，后续请求持续使用该目标。
+启用 [New API Token 切换规则](#账号亲和管理)后，以本轮首次绑定的账号判断是否符合源账号条件，源账号为空时任意首次账号均符合。符合时按 Token 主绑定计数成功准入的逻辑请求，同一请求的重试不重复计数；达到阈值后的下一个请求开始指定目标账号，后续请求持续使用该目标。
 目标不可用时按现有权限、状态与容量检查返回错误，不切换其他账号或 Provider；允许的同账号重试仍按原有规则执行，旧原生续接的 owner 与目标不同时要求客户端以完整历史开始新链。
-计数和切换状态随 Token 绑定 TTL 到期或丢失而重置，规则配置本身保留。规则关闭、切换前及 `relaxed` 模式沿用普通调度，包括允许的临时容量分流；挂起的管理指令仍按其原有优先级处理
+首次资格判定锁定后，修改源账号在下一轮生效。阈值、目标和启停按当前配置生效。
+管理端对 Token 主绑定的手动改绑提交成功后，本轮停止计数和自动切换。Token 绑定到期或丢失时重置本轮状态，下一轮沿用已保存的规则重新判定。缺少首次账号记录的既有活动绑定遇到带源账号条件的规则时等待下一轮。
+规则关闭、切换前及 `relaxed` 模式沿用普通调度，包括允许的临时容量分流。挂起的管理指令仍按其原有优先级处理
 普通调度下，仅首次 attempt、无续接或重放的普通请求可以认领或迁移 Token 主绑定，并优先主账号；主账号不支持模型、繁忙或冷却时，允许在当前 Key 授权范围内临时分流，保留主绑定。
 所有候选均不可用时按原有错误或排队规则结束，不修改主绑定，也不替换请求模型。
 主账号已删除、停用、封禁、凭据明确过期或无效、移出当前范围或不再是普通账号时，下次安全新链可迁移到可用普通账号。

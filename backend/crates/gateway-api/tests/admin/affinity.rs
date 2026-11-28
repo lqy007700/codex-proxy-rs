@@ -132,6 +132,7 @@ impl AffinityJournalStore for NamedBindings {
             override_config: identity.map(|_| gateway_core::policy::NewApiTokenAffinityConfig {
                 enabled: false,
                 request_limit: 7,
+                initial_account: None,
                 target_account: None,
             }),
         })
@@ -203,7 +204,36 @@ async fn newapi_rule_api_reads_by_identity_and_rejects_invalid_configuration() {
         .unwrap();
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(body["data"]["default"]["requestLimit"], 50);
+    assert!(body["data"]["default"]["initialAccount"].is_null());
     assert_eq!(body["data"]["overrideConfig"]["requestLimit"], 7);
+    assert!(body["data"]["overrideConfig"]["initialAccount"].is_null());
+    for config in [
+        r#"{"enabled":false,"requestLimit":50,"targetAccount":null}"#,
+        r#"{"enabled":false,"requestLimit":50,"initialAccount":"acct_a","targetAccount":null}"#,
+    ] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/affinity/newapi-rule")
+                    .header(header::COOKIE, "cpr_session=valid-session")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"identity":null,"clientKeyId":null,"config":{config}}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    let response = router.clone().oneshot(Request::builder().method("POST")
+        .uri("/api/admin/affinity/newapi-rule")
+        .header(header::COOKIE, "cpr_session=valid-session")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"identity":{"sourceId":"b7bb7de9-7b06-4caa-8070-352af86a8a4a","userId":"1","tokenId":"2"},"clientKeyId":null,"config":{"enabled":false,"requestLimit":50,"initialAccount":"acct_a","targetAccount":null}}"#)).unwrap()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let response = router.oneshot(Request::builder().method("POST")
         .uri("/api/admin/affinity/newapi-rule")
         .header(header::COOKIE, "cpr_session=valid-session")

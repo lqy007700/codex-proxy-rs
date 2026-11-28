@@ -50,10 +50,9 @@ impl AffinityService {
                 .is_some_and(|config| !config.is_valid())
             || (update.identity.is_none() && update.config.is_none())
             || (update.identity.is_some()
-                && update
-                    .config
-                    .as_ref()
-                    .is_some_and(|config| config.target_account.is_some())
+                && update.config.as_ref().is_some_and(|config| {
+                    config.initial_account.is_some() || config.target_account.is_some()
+                })
                 && update.client_key_id.as_deref().is_none_or(str::is_empty))
         {
             return Err(AdminError::invalid("New API 规则无效"));

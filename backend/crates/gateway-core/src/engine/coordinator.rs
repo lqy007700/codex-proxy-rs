@@ -22,10 +22,10 @@ use crate::engine::probe::AccountProbeTarget;
 use crate::engine::provider::{Provider, ProviderCallMetadata, ProviderRequest, ProviderStream};
 use crate::engine::{
     AccountAttemptContext, AttemptContext, AttemptRecord, AttemptTransport, AttemptTrigger,
-    CommitRequirement, ContinuationAttempt, CoordinatedEvent, EngineError, ExecutionOutcome,
-    ExecutionStore, GatewayEngine, IntermediateFailure, ModelRequestFailureObservation,
-    ModelRequestFinalization, ModelRequestId, NewApiTokenAffinity, NewModelRequest,
-    ProviderAccountStateOwner, RequestAttemptContext, UpstreamSendState,
+    ClientReplayTrigger, CommitRequirement, ContinuationAttempt, CoordinatedEvent, EngineError,
+    ExecutionOutcome, ExecutionStore, GatewayEngine, IntermediateFailure,
+    ModelRequestFailureObservation, ModelRequestFinalization, ModelRequestId, NewApiTokenAffinity,
+    NewModelRequest, ProviderAccountStateOwner, RequestAttemptContext, UpstreamSendState,
 };
 use crate::error::{
     ContinuationRecoveryDisposition, GatewayError, GatewayErrorKind, ProviderError,
@@ -1353,14 +1353,22 @@ where
                 Ok(stream) => stream,
                 Err(mut error) => {
                     attempt_trace.record_provider_failure(&error);
-                    if self.continuation_attempt == ContinuationAttempt::RotateForClientReplay
-                        && error.continuation_recovery_disposition()
-                            == Some(ContinuationRecoveryDisposition::ClientReplayRequired)
+                    if let ContinuationAttempt::RotateForClientReplay(trigger) =
+                        self.continuation_attempt
                         && let Some(original) = self.last_retryable_failure.take()
                     {
-                        // 迁移只改变客户端恢复指令；失败分类、发送事实与运维正文仍属于原请求
-                        error = original.with_client_recovery_from(error);
-                        self.last_retryable_failure_events.clear();
+                        if error.continuation_recovery_disposition()
+                            == Some(ContinuationRecoveryDisposition::ClientReplayRequired)
+                        {
+                            // 恢复信号不改变原请求的失败分类和发送事实
+                            error = original.with_client_recovery_from(error);
+                            self.last_retryable_failure_events.clear();
+                        } else if trigger == ClientReplayTrigger::AccountQueueTimeout {
+                            // 探测没有成功准入时保留原排队错误
+                            error = original;
+                        } else {
+                            self.last_retryable_failure = Some(original);
+                        }
                     }
                     let target_admitted = self.newapi_token_target_admitted();
                     let connection_fallback = !target_admitted
@@ -1495,6 +1503,16 @@ where
                                 }
                                 self.pending_retry = Some(recovery);
                             }
+                        } else if continuation_retry
+                            && matches!(
+                                self.continuation_attempt,
+                                ContinuationAttempt::RotateForClientReplay(
+                                    ClientReplayTrigger::AccountQueueTimeout
+                                )
+                            )
+                        {
+                            self.last_retryable_failure_events.clear();
+                            self.last_retryable_failure = Some(error);
                         } else if selection_recovery {
                             if let super::recovery::AccountRecoveryStage::OtherAccounts {
                                 initial,
@@ -1755,7 +1773,7 @@ where
     fn newapi_token_target_admitted(&self) -> bool {
         self.newapi_token_affinity
             .as_ref()
-            .is_some_and(|affinity| affinity.admission.get() == Some(&true))
+            .is_some_and(NewApiTokenAffinity::target_active)
     }
 
     fn advance_provider_candidate(&mut self) -> bool {
@@ -2490,7 +2508,9 @@ where
                     && !self.newapi_token_target_admitted()
                     && self.has_account_rotation_budget() =>
             {
-                self.continuation_attempt = ContinuationAttempt::RotateForClientReplay;
+                self.continuation_attempt = ContinuationAttempt::RotateForClientReplay(
+                    ClientReplayTrigger::UpstreamCapacity,
+                );
                 self.excluded_accounts
                     .insert(current.metadata.provider_account_id().clone());
             }
@@ -2530,7 +2550,7 @@ where
                 self.excluded_accounts
                     .insert(current.metadata.provider_account_id().clone());
             }
-            ContinuationAttempt::None | ContinuationAttempt::RotateForClientReplay => return false,
+            ContinuationAttempt::None | ContinuationAttempt::RotateForClientReplay(_) => return false,
         }
         true
     }
@@ -2587,20 +2607,13 @@ where
 
     /// 原生续写的原账号在本地调度阶段已不可用时，交给 Provider 执行跨账号恢复
     ///
-    /// 这不是强制 Smart：下一次 attempt 仍使用请求配置的调度策略
-    /// 只有网关持有
-    /// 对应 Provider 的会话状态时才进入恢复；是否保留 native handle、执行 probe
-    /// 或使用完整 transcript，由 Provider 自己的协议边界决定
+    /// 仅恢复网关持有的状态，沿用冻结的调度策略和换号预算
     fn prepare_unavailable_native_continuation_replay(&mut self, error: &ProviderError) -> bool {
         if self.account_selection.required_account().is_some()
             || self.continuation_attempt != ContinuationAttempt::Native
             || self.current_send_state() != UpstreamSendState::NotSent
-            || !matches!(
-                error.kind(),
-                ProviderErrorKind::NoEligibleAccount
-                    | ProviderErrorKind::AccountCapacityUnavailable
-                    | ProviderErrorKind::QuotaExhausted
-            )
+            || self.replay_barrier_reached
+            || self.delivery_pending
         {
             return false;
         }
@@ -2623,7 +2636,24 @@ where
             return false;
         }
 
-        self.continuation_attempt = ContinuationAttempt::ReplayAny;
+        self.continuation_attempt = match error.kind() {
+            ProviderErrorKind::ConcurrencyQueueTimeout
+                if error.send_state() == UpstreamSendState::NotSent
+                    && error.continuation_recovery_disposition()
+                        == Some(ContinuationRecoveryDisposition::ClientReplayRequired)
+                    && self
+                        .plan
+                        .account_selection_policy()
+                        .recovery_rotation_attempts()
+                        > 0 =>
+            {
+                ContinuationAttempt::RotateForClientReplay(ClientReplayTrigger::AccountQueueTimeout)
+            }
+            ProviderErrorKind::NoEligibleAccount
+            | ProviderErrorKind::AccountCapacityUnavailable
+            | ProviderErrorKind::QuotaExhausted => ContinuationAttempt::ReplayAny,
+            _ => return false,
+        };
         self.excluded_accounts.insert(pin.account().clone());
         true
     }

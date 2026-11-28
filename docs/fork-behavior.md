@@ -11,7 +11,7 @@
 | 本仓库源码 | 当前 `main` 源码，发行版本以 [`release/version.yaml`](../release/version.yaml) 为准 |
 | 最近完整合并的上游基线 | `v3.29.7`，`78bc57c5cf24b01a38e985cdd739bb4ae89ce11f` |
 | 差异依据 | 上述上游基线到当前源码的最终文件差异，结合调用链和现有测试 |
-| 上游主题移植 | 已采用能力与暂缓项分别记录于[上游同步清单](upstream-sync.md)，核对目标为 `v3.56.1` |
+| 上游主题移植 | 已采用能力与暂缓项分别记录于[上游同步清单](upstream-sync.md) |
 
 源码版本、发布完成和运行实例升级是不同事实，本文不代表某个实例已部署该版本。
 这里的“二开”包含主动定制和为保留本发行线而存在的兼容适配，不表示相关基础能力都由本仓库原创
@@ -73,6 +73,11 @@ Core 统一负责退避、阶段推进和安全重放，Provider 负责错误分
 
 角色属于账号配置，通过 Store、配置 revision 和 Core 冻结账号范围传递；OpenAI 与 xAI 选号共用阶段过滤。
 配置入口见[配置保底账号](../deploy/README.md#配置保底账号)，字段见[查询与账号字段](api.md#查询与账号字段)
+
+### New API Token 切换规则
+
+规则可按本轮首次绑定账号判断资格。管理端成功改绑 Token 主绑定后，本轮停止计数和自动切换，下一轮沿用已保存的规则重新判定。
+完整合同见[账号亲和与换号](api.md#账号亲和与换号)，回归入口为 [Token 选号测试](../backend/crates/providers/openai/tests/credential/contract/token_count.rs)和 [Redis 绑定测试](../backend/crates/gateway-store/tests/redis/provider_session_affinity.rs)
 
 ### 点数支出开关
 
@@ -272,6 +277,7 @@ Key 用量页的错误范围仅包含失败与未完成，不能将两类页面�
 | `0042_client_key_portable_history.sql` | Client Key 可移植历史开关，默认关闭 |
 | `0043_cpr_link.sql` | 历史保留列与 8 MiB 账号额度 JSON 上限，兼容约束见 [升级与回退](../backend/migrations/README.md#升级与回退) |
 | `0044_retry_after_wait_limit.sql` | 单次上游建议等待上限，默认 240 秒 |
+| `0065_newapi_token_affinity.sql`、`0066_newapi_token_affinity_initial_account.sql` | New API Token 切换规则与首次账号条件，上游同编号迁移不能覆盖 |
 
 实际文件和冻结摘要见[迁移目录](../backend/migrations/README.md#冻结规则)。
 业务备份沿用当前精简归档合同；下载已有 PostgreSQL custom 归档时保留 `.dump` 扩展，不将其误标为 `.sql.gz`。

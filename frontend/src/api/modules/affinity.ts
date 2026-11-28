@@ -7,7 +7,7 @@ export type AffinityScope = 'session' | 'token'
 export type BindingDirective = { action: 'clear' } | { action: 'reassign' } | { action: 'target', accountId: string }
 export interface IdentitySource { id: string, name: string, enabled: boolean }
 export interface NewApiTokenIdentity { sourceId: string, userId: string, tokenId: string }
-export interface NewApiAffinityConfig { enabled: boolean, requestLimit: number, targetAccount: string | null }
+export interface NewApiAffinityConfig { enabled: boolean, requestLimit: number, targetAccount: string | null, initialAccount?: string | null }
 export interface NewApiAffinityView { default: NewApiAffinityConfig, overrideConfig: NewApiAffinityConfig | null }
 export interface AffinitySession {
   tokenName?: string | null

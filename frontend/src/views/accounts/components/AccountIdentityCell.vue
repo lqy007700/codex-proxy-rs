@@ -56,6 +56,12 @@ const secondaryText = computed(() =>
     : emailText.value,
 )
 
+const compactEmail = computed(() =>
+  props.nameOnly && !props.account.displayName && props.account.authenticationKind !== 'api_key'
+    ? props.account.email?.trim()
+    : undefined,
+)
+
 const initial = computed(() => displayTitle.value.slice(0, 1).toUpperCase())
 
 const avatarSizeClass = computed(() =>
@@ -90,7 +96,8 @@ const avatarToneClass = computed(() => {
     </span>
     <div class="min-w-0 flex-1">
       <div class="flex min-w-0 items-center gap-2">
-        <span class="min-w-0 truncate text-z font-heavy text-z-text" :class="{ 'flex-1': !nameOnly }" :title="displayTitle">
+        <AccountNotesPopover v-if="compactEmail" :notes="compactEmail" :summary="displayTitle" label="账号邮箱" text-class="text-z font-heavy text-z-text" />
+        <span v-else class="min-w-0 truncate text-z font-heavy text-z-text" :class="{ 'flex-1': !nameOnly }" :title="displayTitle">
           {{ displayTitle }}
         </span>
         <AccountFallbackIndicator v-if="account.schedulingRole === 'fallback'" />
@@ -112,9 +119,7 @@ const avatarToneClass = computed(() => {
         <AccountPlanBadge v-if="showPlan" :authentication-kind="account.authenticationKind" :plan-type="account.planType" :plan-type-display="account.planTypeDisplay" :size="metaSize" />
       </div>
       <AccountNotesPopover v-else-if="visibleNotes" :notes="visibleNotes" class="mt-0.5" />
-      <div v-else-if="secondaryText" class="truncate font-emphasis" :class="secondaryClass">
-        {{ secondaryText }}
-      </div>
+      <AccountNotesPopover v-else-if="secondaryText" :notes="secondaryText" label="账号邮箱" :text-class="`${secondaryClass} font-emphasis`" />
     </div>
   </div>
 </template>

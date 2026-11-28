@@ -44,6 +44,7 @@ impl NewApiTokenIdentity {
 pub struct NewApiTokenAffinityConfig {
     pub enabled: bool,
     pub request_limit: u32,
+    pub initial_account: Option<String>,
     pub target_account: Option<String>,
 }
 
@@ -52,6 +53,7 @@ impl Default for NewApiTokenAffinityConfig {
         Self {
             enabled: false,
             request_limit: 50,
+            initial_account: None,
             target_account: None,
         }
     }
@@ -62,6 +64,10 @@ impl NewApiTokenAffinityConfig {
     pub fn is_valid(&self) -> bool {
         self.request_limit > 0
             && (!self.enabled || self.target_account.is_some())
+            && self
+                .initial_account
+                .as_ref()
+                .is_none_or(|id| ProviderAccountId::new(id.clone()).is_ok())
             && self
                 .target_account
                 .as_ref()
@@ -75,6 +81,12 @@ impl NewApiTokenAffinityConfig {
         }
         Some(NewApiTokenAffinityRule {
             request_limit: NonZeroU32::new(self.request_limit)?,
+            initial_account: self
+                .initial_account
+                .as_ref()
+                .map(|id| ProviderAccountId::new(id.clone()))
+                .transpose()
+                .ok()?,
             target_account: ProviderAccountId::new(self.target_account.clone()?).ok()?,
         })
     }
@@ -83,5 +95,6 @@ impl NewApiTokenAffinityConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewApiTokenAffinityRule {
     pub request_limit: NonZeroU32,
+    pub initial_account: Option<ProviderAccountId>,
     pub target_account: ProviderAccountId,
 }

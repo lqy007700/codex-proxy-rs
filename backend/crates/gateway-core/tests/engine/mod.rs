@@ -32,6 +32,7 @@ fn newapi_admission_is_shared_by_clones_and_is_write_once() {
 
     let rule = NewApiTokenAffinityRule {
         request_limit: NonZeroU32::MIN,
+        initial_account: None,
         target_account: ProviderAccountId::new("acct_target").unwrap(),
     };
     let request = || {
@@ -59,18 +60,25 @@ fn newapi_admission_is_shared_by_clones_and_is_write_once() {
         let other_request = attempt(request().with_newapi_token_affinity_rule(Some(rule.clone())));
         assert_eq!(first_attempt.newapi_token_affinity_rule(), Some(&rule));
         assert_eq!(first_attempt.newapi_token_affinity_admission(), None);
-        first_attempt.record_newapi_token_affinity_admission(first);
+        first_attempt.record_newapi_token_affinity_round(first, "first-round".into());
         assert_eq!(
             second_attempt.newapi_token_affinity_admission(),
             Some(first)
         );
-        second_attempt.record_newapi_token_affinity_admission(!first);
+        second_attempt.record_newapi_token_affinity_round(!first, "other-round".into());
         assert_eq!(first_attempt.newapi_token_affinity_admission(), Some(first));
+        assert_eq!(
+            second_attempt.newapi_token_affinity_admission_round(),
+            Some("first-round")
+        );
+        assert_eq!(second_attempt.newapi_token_affinity_target_active(), first);
+        second_attempt.deactivate_newapi_token_affinity_target();
+        assert!(!first_attempt.newapi_token_affinity_target_active());
         assert_eq!(other_request.newapi_token_affinity_admission(), None);
     }
 
     let disabled = attempt(request());
-    disabled.record_newapi_token_affinity_admission(true);
+    disabled.record_newapi_token_affinity_round(true, "first-round".into());
     assert_eq!(disabled.newapi_token_affinity_rule(), None);
     assert_eq!(disabled.newapi_token_affinity_admission(), None);
 }

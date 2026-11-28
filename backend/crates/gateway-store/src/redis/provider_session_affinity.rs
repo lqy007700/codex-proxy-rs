@@ -24,11 +24,21 @@ const ACTIVE_SESSION_TTL: Duration = Duration::from_secs(120);
 const COMPARE_AND_BIND_SCRIPT: &str = r#"
 local current = redis.call('GET', KEYS[1])
 if (not current and ARGV[1] == '') or current == ARGV[1] then
-  redis.call('PSETEX', KEYS[1], tonumber(ARGV[3]), ARGV[2])
+  redis.call('PSETEX', KEYS[1], ARGV[3], ARGV[2])
   if not current then
     redis.call('DEL', KEYS[1] .. ':request-count')
-  elseif redis.call('EXISTS', KEYS[1] .. ':request-count') == 1 then
+    if ARGV[4] == '1' then
+      redis.call('DEL', KEYS[1] .. ':rule-phase')
+      redis.call('PSETEX', KEYS[1] .. ':initial-account', ARGV[3], ARGV[5])
+      redis.call('PSETEX', KEYS[1] .. ':rule-round', ARGV[3], ARGV[6])
+    end
+  else
     redis.call('PEXPIRE', KEYS[1] .. ':request-count', ARGV[3])
+    if ARGV[4] == '1' then
+      for _, suffix in ipairs({':initial-account', ':rule-phase', ':rule-round'}) do
+        redis.call('PEXPIRE', KEYS[1] .. suffix, ARGV[3])
+      end
+    end
   end
   return 1
 end
@@ -41,37 +51,62 @@ const CURSOR_TTL_MILLIS: u64 = 24 * 60 * 60 * 1000;
 const ADMIT_ROUND_ROBIN_SCRIPT: &str = r#"
 if (redis.call('GET', KEYS[#KEYS]) or '0') ~= ARGV[1] then return 0 end
 for i = 1, #KEYS - 1 do
-  if (redis.call('GET', KEYS[i]) or '') ~= ARGV[3 * i + 1] then return 0 end
+  local p = 4 + 6 * (i - 1)
+  if (redis.call('GET', KEYS[i]) or '') ~= ARGV[p] then return 0 end
 end
 for i = 1, #KEYS - 1 do
-  redis.call('PSETEX', KEYS[i], ARGV[3 * i + 3], ARGV[3 * i + 2])
-  if ARGV[3 * i + 1] == '' then
+  local p = 4 + 6 * (i - 1)
+  redis.call('PSETEX', KEYS[i], ARGV[p + 2], ARGV[p + 1])
+  if ARGV[p] == '' then
     redis.call('DEL', KEYS[i] .. ':request-count')
-  elseif redis.call('EXISTS', KEYS[i] .. ':request-count') == 1 then
-    redis.call('PEXPIRE', KEYS[i] .. ':request-count', ARGV[3 * i + 3])
+    if ARGV[p + 3] == '1' then
+      redis.call('DEL', KEYS[i] .. ':rule-phase')
+      redis.call('PSETEX', KEYS[i] .. ':initial-account', ARGV[p + 2], ARGV[p + 4])
+      redis.call('PSETEX', KEYS[i] .. ':rule-round', ARGV[p + 2], ARGV[p + 5])
+    end
+  else
+    redis.call('PEXPIRE', KEYS[i] .. ':request-count', ARGV[p + 2])
+    if ARGV[p + 3] == '1' then
+      for _, suffix in ipairs({':initial-account', ':rule-phase', ':rule-round'}) do
+        redis.call('PEXPIRE', KEYS[i] .. suffix, ARGV[p + 2])
+      end
+    end
   end
 end
 redis.call('PSETEX', KEYS[#KEYS], ARGV[3], ARGV[2])
 return 1
 "#;
 
-// 请求标记与计数必须和全部绑定及可选游标共同比较，失败时不续期
+// 请求标记、轮次状态、绑定和可选游标共同比较，失败时不续期
 const ADMIT_TOKEN_REQUEST_SCRIPT: &str = r#"
-if (redis.call('GET', KEYS[1]) or '') ~= ARGV[1] then return 0 end
-if (redis.call('GET', KEYS[2]) or '') ~= ARGV[2] then return 0 end
-local n = tonumber(ARGV[6])
-local has_cursor = ARGV[7] == '1'
-for i = 1, n do
-  if (redis.call('GET', KEYS[2 + i]) or '') ~= ARGV[7 + 3 * i - 2] then return 0 end
+for i = 1, 6 do
+  if (redis.call('GET', KEYS[i]) or '') ~= ARGV[i] then return 0 end
 end
-if has_cursor and (redis.call('GET', KEYS[3 + n]) or '0') ~= ARGV[8 + 3 * n] then return 0 end
-redis.call('PSETEX', KEYS[1], ARGV[5], ARGV[3])
-redis.call('PSETEX', KEYS[2], ARGV[5], ARGV[4])
+local n = tonumber(ARGV[13])
+local has_cursor = ARGV[14] == '1'
 for i = 1, n do
-  redis.call('PSETEX', KEYS[2 + i], ARGV[7 + 3 * i], ARGV[7 + 3 * i - 1])
+  local p = 15 + 3 * (i - 1)
+  if (redis.call('GET', KEYS[6 + i]) or '') ~= ARGV[p] then return 0 end
+end
+if has_cursor and (redis.call('GET', KEYS[7 + n]) or '0') ~= ARGV[15 + 3 * n] then return 0 end
+if ARGV[7] ~= '' then
+  redis.call('PSETEX', KEYS[1], ARGV[12], ARGV[7])
+elseif ARGV[15] == '' then
+  redis.call('DEL', KEYS[1])
+elseif redis.call('EXISTS', KEYS[1]) == 1 then
+  redis.call('PEXPIRE', KEYS[1], ARGV[12])
+end
+redis.call('PSETEX', KEYS[2], ARGV[12], ARGV[8])
+if ARGV[9] ~= '' then redis.call('PSETEX', KEYS[3], ARGV[12], ARGV[9]) end
+redis.call('PSETEX', KEYS[4], ARGV[12], ARGV[10])
+redis.call('PSETEX', KEYS[5], ARGV[12], ARGV[11])
+redis.call('PSETEX', KEYS[6], ARGV[12], ARGV[11])
+for i = 1, n do
+  local p = 15 + 3 * (i - 1)
+  redis.call('PSETEX', KEYS[6 + i], ARGV[p + 2], ARGV[p + 1])
 end
 if has_cursor then
-  redis.call('PSETEX', KEYS[3 + n], ARGV[10 + 3 * n], ARGV[9 + 3 * n])
+  redis.call('PSETEX', KEYS[7 + n], ARGV[17 + 3 * n], ARGV[16 + 3 * n])
 end
 return 1
 "#;
@@ -126,6 +161,36 @@ impl RedisProviderSessionAffinityRepository {
             connection,
             namespace: namespace(key_namespace)?,
         })
+    }
+
+    async fn compare_binding(
+        &self,
+        provider: &ProviderKind,
+        key: &ProviderSessionAffinityKey,
+        expected: Option<&ProviderSessionBinding>,
+        account: &ProviderAccountId,
+        ttl: Duration,
+        token: bool,
+    ) -> Result<Option<ProviderSessionBinding>, ProviderStoreError> {
+        let expected_raw = expected
+            .map(BindingRecord::encode)
+            .transpose()?
+            .unwrap_or_default();
+        let binding = next_binding(expected, account)?;
+        let applied = redis::Script::new(COMPARE_AND_BIND_SCRIPT)
+            .key(self.key(provider, key)?)
+            .arg(expected_raw)
+            .arg(BindingRecord::encode(&binding)?)
+            .arg(session_affinity_ttl_millis(ttl)?)
+            .arg(if token { "1" } else { "0" })
+            .arg(account.as_str())
+            .arg(binding.revision())
+            .invoke_async::<bool>(&mut self.connection.clone())
+            .await
+            .map_err(|source| {
+                crate::provider_unavailable("admit provider session binding", source)
+            })?;
+        Ok(applied.then_some(binding))
     }
 
     fn token_request_keys(
@@ -248,26 +313,21 @@ impl ProviderSessionAffinityPort for RedisProviderSessionAffinityRepository {
         ttl: Duration,
     ) -> futures::future::BoxFuture<'a, Result<Option<ProviderSessionBinding>, ProviderStoreError>>
     {
-        Box::pin(async move {
-            let ttl_millis = session_affinity_ttl_millis(ttl)?;
-            let expected_raw = expected
-                .map(BindingRecord::encode)
-                .transpose()?
-                .unwrap_or_default();
-            let binding = next_binding(expected, account_id)?;
-            let applied = redis::Script::new(COMPARE_AND_BIND_SCRIPT)
-                .key(self.key(provider_kind, key)?)
-                .arg(expected_raw)
-                .arg(BindingRecord::encode(&binding)?)
-                .arg(ttl_millis)
-                .invoke_async::<bool>(&mut self.connection.clone())
-                .await
-                .map_err(|source| {
-                    crate::provider_unavailable("admit provider session binding", source)
-                })?;
-            Ok(applied.then_some(binding))
-        })
+        Box::pin(self.compare_binding(provider_kind, key, expected, account_id, ttl, false))
     }
+
+    fn compare_and_bind_token<'a>(
+        &'a self,
+        provider_kind: &'a ProviderKind,
+        key: &'a ProviderSessionAffinityKey,
+        expected: Option<&'a ProviderSessionBinding>,
+        account_id: &'a ProviderAccountId,
+        ttl: Duration,
+    ) -> futures::future::BoxFuture<'a, Result<Option<ProviderSessionBinding>, ProviderStoreError>>
+    {
+        Box::pin(self.compare_binding(provider_kind, key, expected, account_id, ttl, true))
+    }
+
     fn round_robin_cursor<'a>(
         &'a self,
         provider: &'a ProviderKind,
@@ -308,7 +368,14 @@ impl ProviderSessionAffinityPort for RedisProviderSessionAffinityRepository {
                             .unwrap_or_default(),
                     )
                     .arg(BindingRecord::encode(&binding)?)
-                    .arg(session_affinity_ttl_millis(claim.ttl)?);
+                    .arg(session_affinity_ttl_millis(claim.ttl)?)
+                    .arg(if admission.token_key == Some(claim.key) {
+                        "1"
+                    } else {
+                        "0"
+                    })
+                    .arg(claim.account.as_str())
+                    .arg(binding.revision());
             }
             invocation.key(self.cursor_key(provider, admission.client_key)?);
             invocation
@@ -325,12 +392,17 @@ impl ProviderSessionAffinityPort for RedisProviderSessionAffinityRepository {
         request_id: &'a str,
     ) -> futures::future::BoxFuture<'a, Result<ProviderTokenRequestState, ProviderStoreError>> {
         Box::pin(async move {
+            let binding_key = self.key(provider, token_key)?;
             let (count_key, request_key) =
                 self.token_request_keys(provider, token_key, request_id)?;
-            let (count, switched): (Option<String>, Option<String>) = redis::cmd("MGET")
+            let [count, switched, initial, phase, round, request_round] = redis::cmd("MGET")
                 .arg(count_key)
-                .arg(request_key)
-                .query_async(&mut self.connection.clone())
+                .arg(&request_key)
+                .arg(format!("{binding_key}:initial-account"))
+                .arg(format!("{binding_key}:rule-phase"))
+                .arg(format!("{binding_key}:rule-round"))
+                .arg(format!("{request_key}:round"))
+                .query_async::<[Option<String>; 6]>(&mut self.connection.clone())
                 .await
                 .map_err(|error| crate::provider_unavailable("load token request state", error))?;
             let (count, latched) = match count {
@@ -357,11 +429,50 @@ impl ProviderSessionAffinityPort for RedisProviderSessionAffinityRepository {
                     _ => Err(provider_invalid("decode token request marker")),
                 })
                 .transpose()?;
+            let (eligible, paused) = match phase.as_deref() {
+                None => (None, false),
+                Some("0") => (Some(false), false),
+                Some("1") => (Some(true), false),
+                Some("p") => (None, true),
+                _ => return Err(provider_invalid("decode token rule phase")),
+            };
             Ok(ProviderTokenRequestState {
                 count,
                 latched,
                 switched,
+                initial_account: initial
+                    .map(ProviderAccountId::new)
+                    .transpose()
+                    .map_err(|_| provider_invalid("decode token initial account"))?,
+                eligible,
+                paused,
+                round,
+                request_round,
             })
+        })
+    }
+
+    fn token_rule_active<'a>(
+        &'a self,
+        provider: &'a ProviderKind,
+        key: &'a ProviderSessionAffinityKey,
+        binding: &'a ProviderSessionBinding,
+        round: &'a str,
+    ) -> futures::future::BoxFuture<'a, Result<bool, ProviderStoreError>> {
+        Box::pin(async move {
+            redis::Script::new(
+                r#"
+return (redis.call('GET', KEYS[1]) or '') == ARGV[1]
+  and (redis.call('GET', KEYS[1] .. ':rule-round') or '') == ARGV[2]
+  and (redis.call('GET', KEYS[1] .. ':rule-phase') or '') == '1'
+"#,
+            )
+            .key(self.key(provider, key)?)
+            .arg(BindingRecord::encode(binding)?)
+            .arg(round)
+            .invoke_async(&mut self.connection.clone())
+            .await
+            .map_err(|error| crate::provider_unavailable("validate token rule", error))
         })
     }
 
@@ -371,13 +482,60 @@ impl ProviderSessionAffinityPort for RedisProviderSessionAffinityRepository {
         admission: ProviderTokenRequestAdmission<'a>,
     ) -> futures::future::BoxFuture<'a, Result<bool, ProviderStoreError>> {
         Box::pin(async move {
+            let token_claim = admission
+                .claims
+                .first()
+                .filter(|claim| claim.key == admission.token_key)
+                .ok_or_else(|| provider_invalid("validate token claim"))?;
+            if token_claim.expected.is_some()
+                && (admission.expected.paused
+                    || admission
+                        .expected
+                        .eligible
+                        .is_some_and(|eligible| eligible != admission.eligible)
+                    || admission
+                        .expected
+                        .round
+                        .as_deref()
+                        .is_some_and(|round| round != admission.round))
+            {
+                return Ok(false);
+            }
+            if !admission.eligible && admission.next_count.is_some() {
+                return Err(provider_invalid("validate token request count"));
+            }
+            let binding_key = self.key(provider, admission.token_key)?;
             let (count_key, request_key) =
                 self.token_request_keys(provider, admission.token_key, admission.request_id)?;
             let script = redis::Script::new(ADMIT_TOKEN_REQUEST_SCRIPT);
             let mut invocation = script.prepare_invoke();
+            let phase = if admission.expected.paused {
+                "p"
+            } else {
+                match admission.expected.eligible {
+                    Some(true) => "1",
+                    Some(false) => "0",
+                    None => "",
+                }
+            };
+            let initial = admission
+                .expected
+                .initial_account
+                .as_ref()
+                .map(ProviderAccountId::as_str)
+                .unwrap_or("");
+            let new_initial = if token_claim.expected.is_none() {
+                token_claim.account.as_str()
+            } else {
+                initial
+            };
             invocation
                 .key(count_key)
-                .key(request_key)
+                .key(&request_key)
+                .key(format!("{binding_key}:initial-account"))
+                .key(format!("{binding_key}:rule-phase"))
+                .key(format!("{binding_key}:rule-round"))
+                .key(format!("{request_key}:round"))
                 .arg(
                     admission
                         .expected
@@ -392,12 +550,20 @@ impl ProviderSessionAffinityPort for RedisProviderSessionAffinityRepository {
                         .map(|value| if value { "1" } else { "0" })
                         .unwrap_or(""),
                 )
-                .arg(format!(
-                    "{}:{}",
-                    admission.next_count,
-                    u8::from(admission.latched)
-                ))
+                .arg(initial)
+                .arg(phase)
+                .arg(admission.expected.round.as_deref().unwrap_or(""))
+                .arg(admission.expected.request_round.as_deref().unwrap_or(""))
+                .arg(
+                    admission
+                        .next_count
+                        .map(|value| format!("{value}:{}", u8::from(admission.latched)))
+                        .unwrap_or_default(),
+                )
                 .arg(if admission.switched { "1" } else { "0" })
+                .arg(new_initial)
+                .arg(if admission.eligible { "1" } else { "0" })
+                .arg(admission.round)
                 .arg(session_affinity_ttl_millis(admission.ttl)?)
                 .arg(admission.claims.len())
                 .arg(if admission.cursor.is_some() { "1" } else { "0" });
@@ -750,6 +916,12 @@ if ARGV[5] ~= '' then
   result=ARGV[5]
 elseif ttl > 0 and current == ARGV[1] then
   redis.call('PSETEX', KEYS[1], ttl, ARGV[2])
+  if ARGV[8] == '1' then
+    redis.call('PSETEX', KEYS[1] .. ':rule-phase', ttl, 'p')
+    if redis.call('EXISTS', KEYS[1] .. ':rule-round') == 0 then
+      redis.call('PSETEX', KEYS[1] .. ':rule-round', ttl, ARGV[9])
+    end
+  end
   result=ARGV[3]
 end
 redis.call('SET', KEYS[2], result, 'EX', 2592000)
@@ -760,6 +932,8 @@ return result
             .arg(result("conflict", "绑定已变化或过期，请重新预览")?)
             .arg(rejection.map(|reason| result("rejected", reason)).transpose()?.unwrap_or_default())
             .arg(plan.expires_at.timestamp_millis()).arg(result("rejected", "预览已过期，未执行此项")?)
+            .arg(if session.observation.binding_scope == gateway_core::provider_ports::ProviderAffinityScope::Token && matches!(session.observation.caller, gateway_core::policy::CallerIdentity::NewApi { .. }) && provider.as_str() == "openai" { "1" } else { "0" })
+            .arg(expected.revision())
             .invoke_async(&mut self.connection.clone()).await.map_err(admin_unavailable)?;
         serde_json::from_str(&raw).map_err(admin_unavailable)
     }

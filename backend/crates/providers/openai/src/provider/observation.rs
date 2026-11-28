@@ -839,6 +839,9 @@ fn selection_failure(error: &CredentialSelectionError) -> ProviderError {
         CredentialSelectionError::ContinuationOwnerChanged => {
             continuation_replay_required_error("scope_unavailable")
         }
+        CredentialSelectionError::ClientReplayAvailable => {
+            continuation_replay_required_error("account_rotated")
+        }
         CredentialSelectionError::SessionBound(error) => {
             selection_failure(error).with_retry_prohibited()
         }

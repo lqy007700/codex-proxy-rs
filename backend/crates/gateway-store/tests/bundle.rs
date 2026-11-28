@@ -14,6 +14,85 @@ use sqlx::postgres::PgPoolOptions;
 use crate::support::config_connection;
 
 #[tokio::test]
+async fn replay_probe_preserves_cursor_and_last_started_after_releasing_capacity() {
+    use gateway_core::lifecycle::Deadline;
+    use gateway_core::policy::ClientApiKeyId;
+    use gateway_core::provider_ports::{
+        ProviderConcurrencyPool, ProviderLeaseAcquisition, ProviderLeaseRequest,
+        ProviderSchedulingLeaseRequest,
+    };
+    use std::num::NonZeroU32;
+
+    let (Some(database), Some(redis)) = (
+        crate::support::test_env("CPR_TEST_DATABASE_URL"),
+        crate::support::test_env("CPR_TEST_REDIS_URL"),
+    ) else {
+        return;
+    };
+    let mut config: StoreConfig = serde_json::from_value(json!({
+        "database": config_connection(url::Url::parse(&database).unwrap()),
+        "redis": config_connection(url::Url::parse(&redis).unwrap()),
+    }))
+    .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    config.resolve_and_validate(directory.path()).unwrap();
+    let store = gateway_store::initialize_read_only(config).await.unwrap();
+    let leases = store.provider_ports().leases();
+    let account =
+        ProviderAccountId::new(format!("acct_probe_{}", uuid::Uuid::new_v4().simple())).unwrap();
+    let key = ClientApiKeyId::new(format!("key_probe_{}", uuid::Uuid::new_v4().simple())).unwrap();
+    let provider = ProviderKind::new("openai").unwrap();
+    let accounts = std::slice::from_ref(&account);
+    let pool = ProviderConcurrencyPool::Shared;
+    assert_eq!(
+        leases
+            .load_state(&key, &provider, accounts, pool)
+            .await
+            .unwrap()
+            .round_robin_cursor(),
+        0
+    );
+    let state = leases.load_state_for_replay(accounts, pool).await.unwrap();
+    assert_eq!(state.signals()[&account].last_started_at, None);
+    let request = ProviderSchedulingLeaseRequest::new(
+        provider.clone(),
+        account.clone(),
+        CredentialRevision::new(1).unwrap(),
+        NonZeroU32::MIN,
+        Deadline::default(),
+    )
+    .without_recorded_start();
+    let ProviderLeaseAcquisition::Acquired(guard) = leases
+        .try_acquire(ProviderLeaseRequest::Scheduling(request))
+        .await
+        .unwrap()
+    else {
+        panic!("probe must acquire capacity")
+    };
+    assert_eq!(
+        leases
+            .load_state_for_replay(accounts, pool)
+            .await
+            .unwrap()
+            .signals()[&account]
+            .in_flight,
+        1
+    );
+    guard.release().await.unwrap();
+    let state = leases.load_state_for_replay(accounts, pool).await.unwrap();
+    assert_eq!(state.signals()[&account].in_flight, 0);
+    assert_eq!(state.signals()[&account].last_started_at, None);
+    assert_eq!(
+        leases
+            .load_state(&key, &provider, accounts, pool)
+            .await
+            .unwrap()
+            .round_robin_cursor(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn shutdown_releases_owned_account_pools_and_preserves_other_instances() {
     assert_account_lease_shutdown(false).await;
 }

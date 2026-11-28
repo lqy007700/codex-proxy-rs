@@ -43,11 +43,13 @@ fn newapi_rule_uses_identity_override_before_default_and_freezes_configuration()
     let default = NewApiTokenAffinityConfig {
         enabled: true,
         request_limit: 50,
+        initial_account: Some("acct_initial".into()),
         target_account: Some("acct_default".into()),
     };
     let override_config = NewApiTokenAffinityConfig {
         enabled: false,
         request_limit: 7,
+        initial_account: None,
         target_account: None,
     };
     let snapshot = RuntimeSnapshot::new(
@@ -74,6 +76,15 @@ fn newapi_rule_uses_identity_override_before_default_and_freezes_configuration()
             .get(),
         50
     );
+    assert_eq!(
+        inherited
+            .newapi_token_affinity_rule(&caller)
+            .unwrap()
+            .initial_account
+            .unwrap()
+            .as_str(),
+        "acct_initial"
+    );
     assert!(snapshot.newapi_token_affinity_rule(&caller).is_none());
     assert!(
         inherited
@@ -86,6 +97,7 @@ fn newapi_rule_uses_identity_override_before_default_and_freezes_configuration()
         !NewApiTokenAffinityConfig {
             enabled: true,
             request_limit: 0,
+            initial_account: None,
             target_account: Some("acct_x".into())
         }
         .is_valid()
@@ -94,6 +106,7 @@ fn newapi_rule_uses_identity_override_before_default_and_freezes_configuration()
         !NewApiTokenAffinityConfig {
             enabled: true,
             request_limit: 1,
+            initial_account: None,
             target_account: None
         }
         .is_valid()
@@ -105,6 +118,540 @@ fn newapi_rule_uses_identity_override_before_default_and_freezes_configuration()
         }
         .is_valid()
     );
+}
+
+#[test]
+fn newapi_rule_initial_account_is_optional_and_validated() {
+    use gateway_core::policy::NewApiTokenAffinityConfig;
+    let old = r#"{"enabled":true,"requestLimit":5,"targetAccount":"acct_target"}"#;
+    let mut config: NewApiTokenAffinityConfig = serde_json::from_str(old).unwrap();
+    assert!(config.is_valid());
+    assert_eq!(config.initial_account, None);
+    assert!(serde_json::to_value(&config).unwrap()["initialAccount"].is_null());
+    config.initial_account = Some("acct_initial".into());
+    assert_eq!(
+        config
+            .effective_rule()
+            .unwrap()
+            .initial_account
+            .unwrap()
+            .as_str(),
+        "acct_initial"
+    );
+    config.initial_account = Some(String::new());
+    assert!(!config.is_valid());
+    assert!(config.effective_rule().is_none());
+}
+
+#[test]
+fn native_search_helper_preserves_account_mappings_limits_and_catalog() {
+    use gateway_core::{
+        account::{
+            AccountModelAccess, AccountModelAccessMode, AccountModelMappings, ProviderAccountId,
+        },
+        operation::{GenerateRequest, Operation, ProtocolPayload},
+        routing::{
+            AccountModelMetadata, ClientRoutingScope, FrozenAccountScope, ProviderModel,
+            RoutingContext, RuntimeAccount, RuntimeAccountDirectory, RuntimeSnapshot,
+        },
+    };
+    use std::collections::BTreeSet;
+
+    let provider = ProviderKind::new("alpha").unwrap();
+    let inherited = ProviderAccountId::new("acct_inherited").unwrap();
+    let mapped = ProviderAccountId::new("acct_mapped").unwrap();
+    let failed = ProviderAccountId::new("acct_failed").unwrap();
+    let helper = PublicModelId::new("search-helper").unwrap();
+    let scope = Arc::new(FrozenAccountScope::new(
+        Arc::new(RuntimeAccountDirectory::new(BTreeMap::from([
+            (
+                inherited.clone(),
+                RuntimeAccount::new(provider.clone(), BTreeSet::new()),
+            ),
+            (
+                mapped.clone(),
+                RuntimeAccount::new(provider.clone(), BTreeSet::new())
+                    .with_model_access(
+                        AccountModelAccess::new(
+                            AccountModelAccessMode::Allowlist,
+                            vec!["search-helper".into()],
+                        )
+                        .unwrap(),
+                    )
+                    .with_model_mappings(
+                        AccountModelMappings::new(BTreeMap::from([(
+                            "search-helper".into(),
+                            "ordinary".into(),
+                        )]))
+                        .unwrap(),
+                    ),
+            ),
+            (
+                failed.clone(),
+                RuntimeAccount::new(provider.clone(), BTreeSet::new())
+                    .with_model_access(
+                        AccountModelAccess::new(
+                            AccountModelAccessMode::Allowlist,
+                            vec!["search-helper".into(), "search".into()],
+                        )
+                        .unwrap(),
+                    )
+                    .with_model_mappings(
+                        AccountModelMappings::new(BTreeMap::from([(
+                            "search-helper".into(),
+                            "missing".into(),
+                        )]))
+                        .unwrap(),
+                    ),
+            ),
+        ]))),
+        ClientRoutingScope::all_accounts(),
+    ));
+    let caps = || {
+        ModelCapabilities::new([OperationKind::Generate].into(), None)
+            .with_generation_protocol("genai")
+            .with_upstream_feature_validation()
+    };
+    let snapshot = RuntimeSnapshot::new(
+        revision(1),
+        SettingsValues::new(1, "smart", BTreeMap::new(), None, None),
+        vec![provider.clone()],
+        vec![
+            ProviderModel::new(
+                provider.clone(),
+                UpstreamModelId::new("ordinary").unwrap(),
+                caps().with_native_web_search_helper(
+                    "search-helper",
+                    BTreeMap::from([
+                        (inherited.clone(), UpstreamModelId::new("search").unwrap()),
+                        (mapped.clone(), UpstreamModelId::new("search").unwrap()),
+                        (failed.clone(), UpstreamModelId::new("search").unwrap()),
+                    ]),
+                ),
+            )
+            .with_presentation(ModelPresentation::default()),
+            ProviderModel::new(
+                provider.clone(),
+                UpstreamModelId::new("search").unwrap(),
+                caps().with_account_metadata(BTreeMap::from([(
+                    inherited.clone(),
+                    AccountModelMetadata {
+                        max_output_tokens: Some(25),
+                        ..Default::default()
+                    },
+                )])),
+            )
+            .with_presentation(ModelPresentation::default()),
+        ],
+        vec![],
+    )
+    .unwrap();
+    let search = |tokens| {
+        let body = serde_json::json!({
+            "tools":[{"googleSearch":{}}], "generationConfig":{"maxOutputTokens":tokens}
+        });
+        Operation::Generate(
+            GenerateRequest::from_protocol_payload(
+                ProtocolPayload::json_object("genai", body.as_object().unwrap().clone())
+                    .unwrap()
+                    .with_context(
+                        serde_json::json!({"stream":false})
+                            .as_object()
+                            .unwrap()
+                            .clone(),
+                    ),
+            )
+            .requiring_native_protocol(),
+        )
+    };
+    let plan = snapshot
+        .plan(
+            &helper,
+            &search(25),
+            scope.clone(),
+            &RoutingContext::default(),
+        )
+        .unwrap();
+    assert_eq!(plan.candidates().len(), 2);
+    assert!(
+        plan.candidates()
+            .iter()
+            .all(|candidate| { !candidate.account_scope().allows(&failed) })
+    );
+    let failed_only = Arc::new(scope.restricted_to(&BTreeSet::new(), &BTreeSet::from([failed])));
+    assert!(
+        snapshot
+            .plan(
+                &helper,
+                &search(25),
+                failed_only,
+                &RoutingContext::default()
+            )
+            .is_err()
+    );
+    for (account, target, dedicated) in [(&inherited, "search", true), (&mapped, "ordinary", false)]
+    {
+        let candidate = plan
+            .candidates()
+            .iter()
+            .find(|candidate| candidate.uses_dedicated_web_search() == dedicated)
+            .unwrap();
+        assert_eq!(
+            candidate
+                .upstream_model_for_account(account)
+                .unwrap()
+                .as_str(),
+            target
+        );
+        assert!(candidate.account_scope().allows(account));
+    }
+    let plan = snapshot
+        .plan(
+            &helper,
+            &search(26),
+            scope.clone(),
+            &RoutingContext::default(),
+        )
+        .unwrap();
+    assert_eq!(plan.candidates().len(), 1);
+    assert!(!plan.candidates()[0].uses_dedicated_web_search());
+    assert!(plan.candidates()[0].account_scope().allows(&mapped));
+    let inherited_only =
+        Arc::new(scope.restricted_to(&BTreeSet::new(), &BTreeSet::from([inherited])));
+    assert!(
+        snapshot
+            .plan(
+                &helper,
+                &search(26),
+                inherited_only,
+                &RoutingContext::default()
+            )
+            .is_err()
+    );
+    let profiles = snapshot.public_model_profiles_for_scope(&scope);
+    assert!(
+        profiles
+            .iter()
+            .any(|profile| profile.model().as_str() == "ordinary")
+    );
+    assert!(!profiles.iter().any(|profile| profile.model() == &helper));
+    let blocked = RoutingContext {
+        blocked_providers: [provider].into(),
+        ..Default::default()
+    };
+    assert!(
+        snapshot
+            .plan(&helper, &search(25), scope.clone(), &blocked)
+            .is_err()
+    );
+    let ordinary = Operation::Generate(
+        GenerateRequest::from_protocol_payload(
+            ProtocolPayload::json_object(
+                "genai",
+                serde_json::json!({"contents":[]})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+            .unwrap(),
+        )
+        .requiring_native_protocol(),
+    );
+    let plan = snapshot
+        .plan(&helper, &ordinary, scope, &RoutingContext::default())
+        .unwrap();
+    assert!(
+        plan.candidates()
+            .iter()
+            .all(|candidate| !candidate.uses_dedicated_web_search())
+    );
+}
+
+#[test]
+fn native_search_helper_routes_only_to_each_authorized_accounts_own_target() {
+    use gateway_core::{
+        account::{AccountModelAccess, AccountModelAccessMode, ProviderAccountId},
+        operation::{GenerateRequest, Operation, ProtocolPayload},
+        routing::{
+            AccountGroupId, ClientRoutingScope, FrozenAccountScope, ProviderModel, RoutingContext,
+            RoutingGroupSnapshot, RuntimeAccount, RuntimeAccountDirectory, RuntimeSnapshot,
+        },
+        validation::RoutingError,
+    };
+    let provider = ProviderKind::new("alpha").unwrap();
+    let helper = PublicModelId::new("search-helper").unwrap();
+    let group = AccountGroupId::new(format!("grp_{:032x}", 1)).unwrap();
+    let allow = |ids: &[&str]| {
+        AccountModelAccess::new(
+            AccountModelAccessMode::Allowlist,
+            ids.iter().map(|id| (*id).to_owned()).collect(),
+        )
+        .unwrap()
+    };
+    let mut accounts = BTreeMap::new();
+    let mut targets = BTreeMap::new();
+    for (id, declared, allowed) in [
+        ("acct_first", "search-a", "search-a"),
+        ("acct_second", "search-b", "search-b"),
+        ("acct_filtered", "search-a", "search-b"),
+        ("acct_unlisted", "search-c", "search-c"),
+    ] {
+        let id = ProviderAccountId::new(id).unwrap();
+        accounts.insert(
+            id.clone(),
+            RuntimeAccount::new(provider.clone(), [group.clone()].into())
+                .with_model_access(allow(&[allowed])),
+        );
+        targets.insert(id, UpstreamModelId::new(declared).unwrap());
+    }
+    let scope = Arc::new(FrozenAccountScope::new(
+        Arc::new(
+            RuntimeAccountDirectory::new(accounts).with_group_model_access(
+                [(group.clone(), allow(&["search-a", "search-b"]))].into(),
+            ),
+        ),
+        ClientRoutingScope::restricted(
+            vec![RoutingGroupSnapshot::new(group.clone(), "Group".into())],
+            [group].into(),
+            [provider.clone()].into(),
+        )
+        .unwrap(),
+    ));
+    let operation = Operation::Generate(
+        GenerateRequest::from_protocol_payload(
+            ProtocolPayload::json_object(
+                "genai",
+                serde_json::json!({"tools":[{"googleSearch":{}}]})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+            .unwrap()
+            .with_context(
+                serde_json::json!({"stream":false})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .requiring_native_protocol(),
+    );
+    let route = |same_name_protocol, targets, scope| {
+        let caps = || {
+            ModelCapabilities::new([OperationKind::Generate].into(), None)
+                .with_upstream_feature_validation()
+        };
+        let snapshot = RuntimeSnapshot::new(
+            revision(1),
+            SettingsValues::new(1, "smart", BTreeMap::new(), None, None),
+            vec![provider.clone()],
+            vec![
+                ProviderModel::new(
+                    provider.clone(),
+                    UpstreamModelId::new("main").unwrap(),
+                    caps()
+                        .with_generation_protocol("genai")
+                        .with_native_web_search_helper("search-helper", targets),
+                ),
+                ProviderModel::new(
+                    provider.clone(),
+                    UpstreamModelId::new("search-helper").unwrap(),
+                    caps().with_generation_protocol(same_name_protocol),
+                ),
+            ],
+            vec![],
+        )
+        .unwrap();
+        snapshot.plan(&helper, &operation, scope, &RoutingContext::default())
+    };
+    let plan = route("openai", targets.clone(), scope.clone()).unwrap();
+    let assignments: Vec<_> = plan
+        .candidates()
+        .iter()
+        .map(|candidate| {
+            assert!(candidate.uses_dedicated_web_search());
+            (
+                candidate.upstream_model().unwrap().as_str(),
+                candidate
+                    .account_scope()
+                    .allowed_account_ids()
+                    .map(ProviderAccountId::as_str)
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        assignments,
+        [
+            ("search-a", vec!["acct_first"]),
+            ("search-b", vec!["acct_second"])
+        ]
+    );
+    let narrowed = Arc::new(scope.excluding_account(ProviderAccountId::new("acct_first").unwrap()));
+    let plan = route("openai", targets.clone(), narrowed).unwrap();
+    assert!(plan.candidates().iter().all(|candidate| {
+        !candidate
+            .account_scope()
+            .allows(&ProviderAccountId::new("acct_first").unwrap())
+    }));
+    let denied = Arc::new(scope.restricted_to(
+        &Default::default(),
+        &[ProviderAccountId::new("acct_unlisted").unwrap()].into(),
+    ));
+    assert!(matches!(
+        route("openai", targets.clone(), denied),
+        Err(RoutingError::GroupModelDenied)
+    ));
+    assert!(matches!(
+        route("openai", BTreeMap::new(), scope.clone()),
+        Err(RoutingError::WebSearchUnavailable)
+    ));
+    assert!(matches!(
+        route("genai", targets, scope),
+        Err(RoutingError::GroupModelDenied)
+    ));
+}
+
+#[test]
+fn native_search_helper_respects_other_provider_ownership() {
+    use gateway_core::{
+        account::{AccountModelMappings, ProviderAccountId},
+        operation::{GenerateRequest, Operation, ProtocolPayload},
+        routing::{
+            ClientRoutingScope, FrozenAccountScope, ProviderModel, RoutingContext, RuntimeAccount,
+            RuntimeAccountDirectory, RuntimeSnapshot,
+        },
+    };
+    let alpha = ProviderKind::new("alpha").unwrap();
+    let beta = ProviderKind::new("beta").unwrap();
+    let first = ProviderAccountId::new("acct_first").unwrap();
+    let second = ProviderAccountId::new("acct_second").unwrap();
+    let helper = PublicModelId::new("search-helper").unwrap();
+    let scope = Arc::new(FrozenAccountScope::new(
+        Arc::new(RuntimeAccountDirectory::new(BTreeMap::from([
+            (
+                first.clone(),
+                RuntimeAccount::new(alpha.clone(), Default::default()),
+            ),
+            (
+                second.clone(),
+                RuntimeAccount::new(beta.clone(), Default::default()),
+            ),
+        ]))),
+        ClientRoutingScope::all_accounts(),
+    ));
+    let operation = Operation::Generate(
+        GenerateRequest::from_protocol_payload(
+            ProtocolPayload::json_object(
+                "genai",
+                serde_json::json!({"tools":[{"googleSearch":{}}]})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+            .unwrap()
+            .with_context(
+                serde_json::json!({"stream":false})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .requiring_native_protocol(),
+    );
+    let snapshot = |protocol| {
+        RuntimeSnapshot::new(
+            revision(1),
+            SettingsValues::new(1, "smart", BTreeMap::new(), None, None),
+            vec![alpha.clone(), beta.clone()],
+            vec![
+                ProviderModel::new(
+                    alpha.clone(),
+                    UpstreamModelId::new("main").unwrap(),
+                    ModelCapabilities::new([OperationKind::Generate].into(), None)
+                        .with_generation_protocol("genai")
+                        .with_native_web_search_helper(
+                            "search-helper",
+                            [(first.clone(), UpstreamModelId::new("search").unwrap())].into(),
+                        ),
+                ),
+                ProviderModel::new(
+                    beta.clone(),
+                    UpstreamModelId::new("search-helper").unwrap(),
+                    ModelCapabilities::new([OperationKind::Generate].into(), None)
+                        .with_generation_protocol(protocol)
+                        .with_upstream_feature_validation(),
+                ),
+            ],
+            vec![],
+        )
+        .unwrap()
+    };
+    let other_protocol = snapshot("openai")
+        .plan(
+            &helper,
+            &operation,
+            scope.clone(),
+            &RoutingContext::default(),
+        )
+        .unwrap();
+    assert_eq!(other_protocol.candidates().len(), 1);
+    assert_eq!(other_protocol.candidates()[0].provider(), &alpha);
+    assert!(other_protocol.candidates()[0].uses_dedicated_web_search());
+    let native = snapshot("genai");
+    let plan = native
+        .plan(
+            &helper,
+            &operation,
+            scope.clone(),
+            &RoutingContext::default(),
+        )
+        .unwrap();
+    assert_eq!(plan.candidates().len(), 1);
+    assert_eq!(plan.candidates()[0].provider(), &beta);
+    assert!(!plan.candidates()[0].uses_dedicated_web_search());
+    let blocked = RoutingContext {
+        blocked_providers: [beta.clone()].into(),
+        ..Default::default()
+    };
+    let plan = native.plan(&helper, &operation, scope, &blocked).unwrap();
+    assert_eq!(plan.candidates()[0].provider(), &alpha);
+    assert!(plan.candidates()[0].uses_dedicated_web_search());
+
+    let mapped_scope = Arc::new(FrozenAccountScope::new(
+        Arc::new(RuntimeAccountDirectory::new(BTreeMap::from([
+            (
+                first,
+                RuntimeAccount::new(alpha.clone(), Default::default()),
+            ),
+            (
+                second,
+                RuntimeAccount::new(beta, Default::default()).with_model_mappings(
+                    AccountModelMappings::new(BTreeMap::from([(
+                        "search-helper".into(),
+                        "missing".into(),
+                    )]))
+                    .unwrap(),
+                ),
+            ),
+        ]))),
+        ClientRoutingScope::all_accounts(),
+    ));
+    assert!(
+        native
+            .plan(
+                &helper,
+                &operation,
+                mapped_scope.clone(),
+                &RoutingContext::default()
+            )
+            .is_err()
+    );
+    let plan = native
+        .plan(&helper, &operation, mapped_scope, &blocked)
+        .unwrap();
+    assert_eq!(plan.candidates()[0].provider(), &alpha);
+    assert!(plan.candidates()[0].uses_dedicated_web_search());
 }
 
 #[test]
