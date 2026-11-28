@@ -24,7 +24,9 @@ description: Codex Proxy RS 仓库的开发、修复、排障、代码审查和�
 | SDK、Runtime、宿主扩展或独立插件 | [插件职责边界](references/plugin-boundaries.md)；只有创作、排查独立网关插件时使用 [cpr-plugin-dev](../cpr-plugin-dev/SKILL.md) |
 | 修改或审查文档 | [文档检查](references/documentation.md)及目标章节，不默认读取代码开发、页面验收或发布流程 |
 | 普通代码审查 | [审查标准](../../../CONTRIBUTING.md#审查标准)；审查默认只读 |
-| PR / Issue / 发版 | 按当前意图选 [PR](../cpr-github-pr/SKILL.md)、[Issue](../cpr-github-issue/SKILL.md)或[发版](../cpr-release/SKILL.md)，普通提交不创建 PR |
+| PR / Issue / 发版 | 按当前意图选 [PR](../cpr-github-pr/SKILL.md)、[Issue](../cpr-github-issue/SKILL.md)或[发版与交接](../cpr-release/SKILL.md#必须保持的边界)，普通提交不创建 PR |
+
+`$rust-best-practices` 和 `$frontend-design` 在当前环境可用时加载。先核对技能列表。列表未列出或路径失效时，在仓库和本机已配置的技能目录查找。仍缺失时按表中对应的仓库规范继续，交接时注明缺失情况
 
 ## 参考仓库的优先级
 
@@ -39,7 +41,8 @@ description: Codex Proxy RS 仓库的开发、修复、排障、代码审查和�
 2. 自审完整差异，处理本次引入的职责越界、重复规则、冗余状态与无依据分支；仅审查时报告，不自行修复
 3. 按变更范围读取[验证](../../../CONTRIBUTING.md#验证)，区分通过、失败、跳过与未执行；提交时补读[提交约定](../../../CONTRIBUTING.md#项目约定)
 4. 交付说明实际结果与验证缺口；页面证据和后端生命周期检查按上表执行，不把构建通过当作行为验收
-5. 发版默认在确认工作流已派发后交付，提供版本、提交和工作流链接，无需等待发布完成。用户明确要求跟进时继续验收
+
+按[执行与验证](../../../AGENTS.md#执行与验证)复用已有证据。核对原结果对应的源码、依赖和验证环境，复跑受影响的检查。例如只修改邮箱弹层时，核对后端验证对象和环境仍适用后，可保留后端结果并复跑受影响的前端检查和实际交互
 
 ## 后端注释
 

@@ -33,6 +33,6 @@ description: Codex Proxy RS 的版本规划、发布说明、正式或预发行�
 
 - `release/publish <version>` 会提交、打 tag、推送并触发工作流；只读准备核对使用 `release/publish --check <version>`，不代替 CI 或发行验证
 - 同名版本、超时或中断先查本地与远端状态，不删已发布 tag、不移动 tag、不强推掩盖冲突
-- 预发行不得覆盖 GitHub Latest 或镜像 `latest`，完成后回读核对
+- 预发行不得覆盖 GitHub Latest 或镜像 `latest`
 - `release/notes.md` 只承载当前发行的说明，常规文档只写当前状态，不追加版本历史；其变更执行[文档检查](../cpr-dev-guide/references/documentation.md)
-- 交付版本、提交、Release／工作流链接与实际结果，未完成构建或缺失产物时不称发布成功
+- 默认确认目标版本的工作流已派发后交付版本、发行提交、工作流链接和当前状态，无需等待发布完成。用户明确要求跟进或验收时，继续按[恢复与验收](references/operations.md#恢复与验收)核对发行结果
