@@ -1064,21 +1064,14 @@ impl AttemptContext {
         self.request.extension_scope()
     }
 
-    /// 对 Provider 已解包的计数正文应用相同的规则
-    pub fn rewrite_count_prompt(
+    /// 在 Provider 已解包的计数正文中定位系统指令改写
+    pub fn count_prompt_edit(
         &self,
         protocol: &str,
-        body: &mut serde_json::Map<String, serde_json::Value>,
-    ) -> bool {
-        if let Some(rules) = &self.request.prompt_rewrite_rules
-            && let Some(edit) = gateway_protocol::prompt_rewrite::plan(protocol, body, |text| {
-                rules.replace_prefix(text)
-            })
-        {
-            edit.apply(body);
-            return true;
-        }
-        false
+        body: &serde_json::Map<String, serde_json::Value>,
+    ) -> Option<gateway_protocol::prompt_rewrite::PromptEdit> {
+        let rules = self.request.prompt_rewrite_rules.as_ref()?;
+        gateway_protocol::prompt_rewrite::plan(protocol, body, |text| rules.replace_prefix(text))
     }
 
     /// 在已选账号并持有其 lease 后，以 owned terminal 执行本次 retry 的中间件链

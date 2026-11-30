@@ -3,7 +3,7 @@
 use crate::transport::{sent, unsent};
 use gateway_core::{
     engine::{
-        ModelRequestId,
+        AttemptContext, ModelRequestId,
         provider::{LocalWebSocketPrewarm, NativeResponseTranslator},
     },
     error::{
@@ -111,9 +111,10 @@ pub(super) fn validate_request_mode(operation: &Operation) -> Result<(), Provide
 
 pub(super) fn prepare(
     operation: Operation,
+    attempt: &AttemptContext,
 ) -> Result<(Operation, Option<Translator>), ProviderError> {
     if matches!(operation, Operation::CountTokens(_)) {
-        return prepare_count(operation);
+        return prepare_count(operation, attempt);
     }
     let Operation::Generate(generate) = &operation else {
         return Err(unsent(ProviderErrorKind::Unsupported));
@@ -281,21 +282,34 @@ impl NativeResponseTranslator for Translator {
     }
 }
 
-fn prepare_count(operation: Operation) -> Result<(Operation, Option<Translator>), ProviderError> {
+fn prepare_count(
+    operation: Operation,
+    attempt: &AttemptContext,
+) -> Result<(Operation, Option<Translator>), ProviderError> {
     let Operation::CountTokens(request) = &operation else {
         return Err(unsent(ProviderErrorKind::Unsupported));
     };
     let source = request.payload().protocol();
-    let body: serde_json::Map<String, Value> = serde_json::from_slice(request.payload().body())
+    let mut body: serde_json::Map<String, Value> = serde_json::from_slice(request.payload().body())
         .map_err(|e| unsent(ProviderErrorKind::InvalidRequest).with_source(e))?;
     let body = match source {
         ANTHROPIC_PROTOCOL => {
             gateway_protocol::anthropic::validate_count_request(&body)
                 .map_err(|e| unsent(ProviderErrorKind::InvalidRequest).with_source(e))?;
+            // 生成在转换前匹配 Messages 指令，计数沿用同一协议位置
+            if let Some(edit) = attempt.count_prompt_edit(ANTHROPIC_PROTOCOL, &body) {
+                edit.apply(&mut body);
+            }
             messages_to_genai_request(&body).map(Cow::Owned)
         }
         GENAI_PROTOCOL | "token-count" => {
-            gateway_protocol::genai::count_tokens_request(&body).map(Cow::Borrowed)
+            gateway_protocol::genai::count_tokens_request(&body).map(|body| {
+                let mut body = Cow::Borrowed(body);
+                if let Some(edit) = attempt.count_prompt_edit(GENAI_PROTOCOL, &body) {
+                    edit.apply(body.to_mut());
+                }
+                body
+            })
         }
         _ => return Err(unsent(ProviderErrorKind::Unsupported)),
     }
