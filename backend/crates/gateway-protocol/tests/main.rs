@@ -3,4 +3,5 @@
 mod anthropic;
 mod genai;
 mod openai;
+mod prompt_rewrite;
 mod request;

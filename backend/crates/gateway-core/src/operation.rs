@@ -481,6 +481,22 @@ impl ClientTurn {
 }
 
 impl GenerateRequest {
+    /// 命中后仅复制本次尝试的请求，原始请求供后续重试使用
+    pub(crate) fn apply_prompt_edit(&mut self, edit: gateway_protocol::prompt_rewrite::PromptEdit) {
+        let wire = match self.protocol_payload().raw_json_body() {
+            Some(body) => {
+                let Some(updated) = edit.wire(body) else {
+                    return;
+                };
+                Some(Bytes::from(updated))
+            }
+            None => None,
+        };
+        let payload = Arc::make_mut(&mut self.payload);
+        edit.apply(&mut payload.protocol_payload.body);
+        payload.protocol_payload.raw_json_body = wire;
+    }
+
     /// 创建携带协议不透明正文的生成请求
     ///
     /// 完整请求只以原始 wire object 保存；Core 仅局部只读已知字段以推导路由能力，

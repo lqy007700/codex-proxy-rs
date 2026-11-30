@@ -4,6 +4,9 @@
 
 mod capabilities;
 
+/// 系统指令的定位与 wire 编辑
+pub mod prompt_rewrite;
+
 /// Anthropic Messages 与 Responses 的协议转换
 pub mod anthropic;
 /// Google GenAI 原生生成协议

@@ -16,6 +16,7 @@ pub mod middleware;
 pub mod observation;
 pub mod policy;
 pub mod probe;
+mod prompt_rewrite;
 pub mod provider;
 pub mod recovery;
 pub mod response_control;
@@ -360,6 +361,7 @@ pub struct RequestAttemptContext {
     request_body_limit: Option<usize>,
     lease_metadata: Option<Arc<crate::provider_ports::ProviderLeaseMetadata>>,
     response_control: Option<response_control::ResponseControl>,
+    prompt_rewrite_rules: Option<Arc<crate::settings::prompt_rewrite::ProviderPromptRules>>,
     pricing: Arc<crate::metering::PricingOverrides>,
     request_profile: Option<crate::account::OpaqueProviderData>,
     fast_mode: FastMode,
@@ -463,6 +465,15 @@ impl RequestAttemptContext {
     }
 
     #[must_use]
+    pub fn with_prompt_rewrite_rules(
+        mut self,
+        rules: Option<Arc<crate::settings::prompt_rewrite::ProviderPromptRules>>,
+    ) -> Self {
+        self.prompt_rewrite_rules = rules;
+        self
+    }
+
+    #[must_use]
     pub fn with_pricing(mut self, pricing: Arc<crate::metering::PricingOverrides>) -> Self {
         self.pricing = pricing;
         self
@@ -534,6 +545,7 @@ impl RequestAttemptContext {
             newapi_token_affinity: None,
             caller_token_name: None,
             request_profile: None,
+            prompt_rewrite_rules: None,
             pricing: Arc::default(),
             fast_mode: FastMode::Default,
             openai_request_country: Default::default(),
@@ -1052,6 +1064,23 @@ impl AttemptContext {
         self.request.extension_scope()
     }
 
+    /// 对 Provider 已解包的计数正文应用相同的规则
+    pub fn rewrite_count_prompt(
+        &self,
+        protocol: &str,
+        body: &mut serde_json::Map<String, serde_json::Value>,
+    ) -> bool {
+        if let Some(rules) = &self.request.prompt_rewrite_rules
+            && let Some(edit) = gateway_protocol::prompt_rewrite::plan(protocol, body, |text| {
+                rules.replace_prefix(text)
+            })
+        {
+            edit.apply(body);
+            return true;
+        }
+        false
+    }
+
     /// 在已选账号并持有其 lease 后，以 owned terminal 执行本次 retry 的中间件链
     ///
     /// terminal 返回的 stream 仍须保持 cold；中间件不能取得 credential、发送状态、
@@ -1079,6 +1108,12 @@ impl AttemptContext {
             })
         } else {
             terminal
+        };
+        let terminal = match (&operation, &self.request.prompt_rewrite_rules) {
+            (crate::operation::Operation::Generate(_), Some(rules)) => {
+                prompt_rewrite::wrap(terminal, rules)
+            }
+            _ => terminal,
         };
         // 保护观察真正的 Provider terminal，先于 attempt 中间件的响应改写
         let terminal: provider::ProviderMiddlewareTerminal =

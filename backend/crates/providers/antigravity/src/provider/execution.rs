@@ -91,6 +91,7 @@ impl AntigravityProvider {
         );
         let reconnect_websocket = ctx.client_transport() == ClientTransport::WebSocket
             && request.operation().protocol() == gateway_protocol::openai::OPENAI_PROTOCOL;
+        let terminal_context = ctx.clone();
         ctx.execute_middleware(
             request.operation().clone(),
             self.kind.clone(),
@@ -105,7 +106,17 @@ impl AntigravityProvider {
                 if !search_preserved {
                     return Err(ProviderError::invalid_request("Middleware changed the required web search after model selection."));
                 }
-                let (operation, translator) = super::translation::prepare(operation)?;
+                let (mut operation, translator) = super::translation::prepare(operation)?;
+                if let Operation::CountTokens(count) = &operation {
+                    let mut body: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(count.payload().body())
+                        .map_err(|_| unsent(Kind::InvalidRequest))?;
+                    if terminal_context.rewrite_count_prompt(GENAI_PROTOCOL, &mut body) {
+                        let context = count.payload().context().clone();
+                        let bytes = serde_json::to_vec(&body).map_err(|_| unsent(Kind::InvalidRequest))?;
+                        operation = operation.replace_protocol_wire(Some(bytes.into()), context)
+                            .map_err(|_| unsent(Kind::InvalidRequest))?;
+                    }
+                }
                 let headers = crate::transport::request_headers(&operation, headers, selected.account_switch);
                 if operation.protocol() != GENAI_PROTOCOL {
                     return Err(unsent(Kind::Unsupported));
