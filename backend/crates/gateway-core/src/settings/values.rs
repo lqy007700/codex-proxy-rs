@@ -9,6 +9,8 @@ use crate::identity::ProviderKind;
 #[serde(deny_unknown_fields)]
 pub struct SettingsValues {
     #[serde(default)]
+    pub(crate) prompt_rewrite_rules: Arc<[super::prompt_rewrite::PromptRewriteRule]>,
+    #[serde(default)]
     pub(crate) account_error_protection: crate::account::AccountErrorProtection,
     #[serde(skip, default = "initial_protection_revision")]
     pub(crate) account_error_protection_revision: u64,
@@ -65,6 +67,15 @@ impl SettingsValues {
     ) -> Self {
         self.openai_request_settings = request;
         self.openai_websocket_pool = pool;
+        self
+    }
+
+    #[must_use]
+    pub fn with_prompt_rewrite_rules(
+        mut self,
+        rules: Vec<super::prompt_rewrite::PromptRewriteRule>,
+    ) -> Self {
+        self.prompt_rewrite_rules = rules.into();
         self
     }
 
@@ -249,6 +260,7 @@ impl SettingsValues {
         min_codex_cli_version: Option<String>,
     ) -> Self {
         Self {
+            prompt_rewrite_rules: Default::default(),
             account_error_protection: Default::default(),
             account_error_protection_revision: 1,
             request_profiles: Arc::default(),
