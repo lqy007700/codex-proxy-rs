@@ -46,6 +46,7 @@ AI 开发、排查、代码审查和文档修改必须执行 `cpr-dev-guide`；�
 | 技能 | 用途 | 调用示例 |
 | --- | --- | --- |
 | [cpr-dev-guide](.agents/skills/cpr-dev-guide/SKILL.md) | 项目开发与文档导航 | `$cpr-dev-guide 修复当前问题` |
+| [cpr-upstream-sync](.agents/skills/cpr-upstream-sync/SKILL.md) | 核对上游版本、规划及选择性同步 | `$cpr-upstream-sync 看看官方新版怎么合` |
 | [cpr-plugin-dev](.agents/skills/cpr-plugin-dev/SKILL.md) | 网关插件开发、打包与验证 | `$cpr-plugin-dev 开发一个添加响应头的插件` |
 | [cpr-github-pr](.agents/skills/cpr-github-pr/SKILL.md) | 准备、创建、更新或审查 PR | `$cpr-github-pr 创建当前分支的 PR` / `$cpr-github-pr 审查 PR #编号` |
 | [cpr-github-issue](.agents/skills/cpr-github-issue/SKILL.md) | 整理或提交 Issue | `$cpr-github-issue 提交当前问题` |
