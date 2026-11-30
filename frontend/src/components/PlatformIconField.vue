@@ -11,9 +11,17 @@ const value = computed({
 })
 const options = computed(() => [
   { label: '默认', value: '' },
-  ...PROVIDER_IDS.map(id => ({ label: formatProviderLabel(id), value: id })),
+  ...PROVIDER_IDS.map(id => ({
+    label: formatProviderLabel(id),
+    value: id,
+  })),
   ...(icon.value && !PROVIDER_IDS.some(id => id === icon.value)
-    ? [{ label: formatProviderLabel(icon.value), value: icon.value }]
+    ? [
+        {
+          label: formatProviderLabel(icon.value),
+          value: icon.value,
+        },
+      ]
     : []),
 ])
 </script>

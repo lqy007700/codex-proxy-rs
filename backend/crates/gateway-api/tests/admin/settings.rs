@@ -77,6 +77,49 @@ fn update_body() -> Value {
 }
 
 #[tokio::test]
+async fn prompt_rewrite_preview_requires_auth_and_does_not_save() {
+    let fixture = AdminTestFixture::new().await;
+    let path = "/api/admin/settings/prompt-rewrite/preview";
+    let mut preview = json!({
+        "rule": {"name":"test","providers":[],"matchMode":"regex","pattern":"(old) ","replacement":"[$1] "},
+        "text":"old instruction"
+    });
+    let router = app(fixture.state());
+    let response = router
+        .clone()
+        .oneshot(request(Method::POST, path, Some(preview.clone())))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    fixture.auth.insert_session("valid-session");
+    let response = router
+        .clone()
+        .oneshot(request(Method::POST, path, Some(preview.clone())))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(response).await["data"],
+        json!({"matched":true,"output":"[old] instruction"})
+    );
+    preview["rule"]["pattern"] = json!("(");
+    let response = router
+        .clone()
+        .oneshot(request(Method::POST, path, Some(preview)))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = router
+        .oneshot(request(Method::GET, "/api/admin/settings", None))
+        .await
+        .unwrap();
+    assert_eq!(
+        response_json(response).await["data"]["promptRewriteRules"],
+        json!([])
+    );
+}
+
+#[tokio::test]
 async fn location_detection_requires_auth_and_leaves_saved_settings_unchanged() {
     let fixture = AdminTestFixture::new().await;
     let response = app(fixture.state())

@@ -5,8 +5,8 @@ import { defineTableColumns, ZCard, ZEmpty, ZSegmented, ZTable } from '@codex-pr
 
 import { CornerDownRight } from '@lucide/vue'
 import { computed } from 'vue'
-import ProviderIconGroup from '@/components/ProviderIconGroup.vue'
 import AccountPlanBadge from '@/components/account/AccountPlanBadge.vue'
+import ProviderIconGroup from '@/components/ProviderIconGroup.vue'
 import { formatLocalizedCompactNumber as formatCompactNumber, formatDuration, formatPercent, formatUsd } from '@/utils/format'
 
 type Diagnostics = Omit<Awaited<ReturnType<typeof getUsageRecordInsightsDiagnostics>>, 'analytics'>
@@ -54,7 +54,14 @@ const diagnosticColumns = computed(() => defineTableColumns<DiagnosticDisplayIte
     size: dimensionNameSizes[resultDimension.value] ?? 'xl',
   },
   ...(['model', 'account'].includes(resultDimension.value)
-    ? defineTableColumns<DiagnosticDisplayItem>([{ key: 'providers', label: '平台', kind: 'custom', size: 'sm' }])
+    ? defineTableColumns<DiagnosticDisplayItem>([
+        {
+          key: 'providers',
+          label: '平台',
+          kind: 'custom',
+          size: 'sm',
+        },
+      ])
     : []),
   ...(resultDimension.value === 'account'
     ? defineTableColumns<DiagnosticDisplayItem>([

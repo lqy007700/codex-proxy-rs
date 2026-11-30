@@ -142,7 +142,9 @@ export function useAccountEditor(options: {
         || Object.entries(mappings).some(([source, target]) => originalMappings[source] !== target)
       const settings = {
         accountId: account.id,
-        platformIcon: platformIcon.value === (account.platformIcon ?? null) ? undefined : platformIcon.value,
+        platformIcon: platformIcon.value === (account.platformIcon ?? null)
+          ? undefined
+          : platformIcon.value,
         displayName: nameChanged ? name : undefined,
         fastMode: account.provider === 'openai' && fastMode.value !== (account.fastMode ?? 'default')
           ? fastMode.value

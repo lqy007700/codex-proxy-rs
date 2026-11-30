@@ -9,6 +9,35 @@ use tower::ServiceExt as _;
 
 use super::super::{AdminTestFixture, AdminTestState};
 
+#[test]
+fn account_platform_icon_wire_distinguishes_omit_clear_and_invalid_values() {
+    use admin::accounts::{AccountImportSettingsRequest, UpdateAccountRequest};
+    use serde_json::{Value, json};
+
+    let mut value = json!({
+        "accountId": "acct_test", "enabled": true, "concurrencyLimit": null,
+        "weight": 1, "groupIds": []
+    });
+    let parse = |value| serde_json::from_value::<UpdateAccountRequest>(value).unwrap();
+    assert_eq!(parse(value.clone()).platform_icon, None);
+    value["platformIcon"] = Value::Null;
+    assert_eq!(parse(value.clone()).platform_icon, Some(None));
+    for icon in ["openai", "xai", "antigravity"] {
+        value["platformIcon"] = json!(icon);
+        let request = parse(value.clone());
+        assert!(request.validate().is_ok());
+        assert_eq!(request.platform_icon, Some(Some(icon.to_owned())));
+    }
+    value["platformIcon"] = json!("other");
+    assert!(parse(value).validate().is_err());
+
+    let import: AccountImportSettingsRequest = serde_json::from_value(json!({
+        "enabled": true, "concurrencyLimit": null, "weight": 1, "groupIds": []
+    }))
+    .unwrap();
+    assert_eq!(import.platform_icon, None);
+}
+
 #[tokio::test]
 async fn account_model_reads_and_refreshes_preserve_provider_observation_time() {
     use chrono::{DateTime, Utc};

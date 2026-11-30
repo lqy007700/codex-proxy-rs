@@ -5,8 +5,8 @@ import { computed } from 'vue'
 
 import AccountPlanBadge from '@/components/account/AccountPlanBadge.vue'
 import { accountCompactIdentityLabel, accountIdentityLabel } from '@/utils/accountIdentity'
-import { formatProviderLabel, providerIcon } from '@/utils/providers'
 import { stablePresetVisualToneClass } from '@/utils/color'
+import { formatProviderLabel, providerIcon } from '@/utils/providers'
 import AccountFallbackIndicator from './AccountFallbackIndicator.vue'
 import AccountNotesPopover from './AccountNotesPopover.vue'
 

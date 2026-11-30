@@ -70,6 +70,53 @@ fn runtime_settings_keep_account_rotation_global() {
 }
 
 #[tokio::test]
+async fn prompt_rewrite_rules_default_preserve_clear_and_publish() {
+    use gateway_store::postgres::{PgRuntimeSnapshotRepository, RuntimeSnapshotRepository};
+
+    let Some(database) = TestDatabase::create("prompt_rewrite").await else {
+        return;
+    };
+    let repository = PgRuntimeSettingsRepository::new(database.pool.clone());
+    let read = || async {
+        repository
+            .load_runtime_settings()
+            .await
+            .unwrap()
+            .values
+            .prompt_rewrite_rules
+            .unwrap()
+    };
+    assert!(read().await.is_empty());
+    let rules = serde_json::json!([
+        {"name":"test","providers":["openai"],"matchMode":"prefix","pattern":"old","replacement":"new"}
+    ]);
+    let mut update = settings_with_margin(300);
+    update.values.prompt_rewrite_rules = Some(serde_json::from_value(rules.clone()).unwrap());
+    repository
+        .update_runtime_settings(update.clone())
+        .await
+        .unwrap();
+    update.values.prompt_rewrite_rules = None;
+    repository
+        .update_runtime_settings(update.clone())
+        .await
+        .unwrap();
+    assert_eq!(serde_json::to_value(read().await).unwrap(), rules);
+    let snapshot = PgRuntimeSnapshotRepository::new(database.pool.clone())
+        .load_runtime_snapshot()
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&snapshot.settings).unwrap()["prompt_rewrite_rules"],
+        rules
+    );
+    update.values.prompt_rewrite_rules = Some(Vec::new());
+    repository.update_runtime_settings(update).await.unwrap();
+    assert!(read().await.is_empty());
+    database.close().await;
+}
+
+#[tokio::test]
 async fn quota_reset_weights_persist_in_snapshot_and_omission_keeps_current_value() {
     use gateway_store::postgres::{PgRuntimeSnapshotRepository, RuntimeSnapshotRepository};
     let Some(database) = TestDatabase::create("quota_reset_weights").await else {
