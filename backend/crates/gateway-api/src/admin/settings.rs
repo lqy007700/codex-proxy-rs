@@ -62,6 +62,9 @@ pub struct RuntimeSettingsFields {
     pub openai_guardian_reserved_concurrency: u32,
     pub openai_account_affinity: gateway_core::account::AccountAffinity,
     pub max_account_rotations: u32,
+    #[serde(default)]
+    pub prompt_rewrite_rules:
+        Option<Vec<gateway_core::settings::prompt_rewrite::PromptRewriteRule>>,
     #[serde(default = "gateway_core::account::default_recovery_attempts")]
     pub recovery_attempts: u32,
     #[serde(
@@ -314,6 +317,10 @@ where
             post(preview_pricing_sync::<S>),
         )
         .route("/api/admin/settings/pricing/sync", post(sync_pricing::<S>))
+        .route(
+            "/api/admin/settings/prompt-rewrite/preview",
+            post(preview_prompt_rewrite),
+        )
         .route("/api/admin/settings", get(settings::<S>))
         .route(
             "/api/admin/settings/location/detect",
@@ -807,6 +814,7 @@ impl RuntimeSettingsFields {
             openai_guardian_reserved_concurrency: self.openai_guardian_reserved_concurrency,
             openai_account_affinity: self.openai_account_affinity,
             max_account_rotations: self.max_account_rotations,
+            prompt_rewrite_rules: self.prompt_rewrite_rules,
             recovery_attempts: self.recovery_attempts,
             recovery_rotation_attempts: self.recovery_rotation_attempts,
             openai_session_affinity_ttl_hours: self.openai_session_affinity_ttl_hours,
@@ -854,6 +862,7 @@ impl From<gateway_admin::model::settings::RuntimeSettingsValues> for RuntimeSett
             openai_guardian_reserved_concurrency: settings.openai_guardian_reserved_concurrency,
             openai_account_affinity: settings.openai_account_affinity,
             max_account_rotations: settings.max_account_rotations,
+            prompt_rewrite_rules: Some(settings.prompt_rewrite_rules.unwrap_or_default()),
             recovery_attempts: settings.recovery_attempts,
             recovery_rotation_attempts: settings.recovery_rotation_attempts,
             openai_session_affinity_ttl_hours: settings.openai_session_affinity_ttl_hours,
@@ -888,6 +897,7 @@ fn settings_validation_error(field: &'static str) -> WireValidationError {
         "concurrency_wait_timeout_seconds" => "concurrencyWaitTimeoutSeconds",
         "max_account_rotations" => "maxAccountRotations",
         "recovery_attempts" => "recoveryAttempts",
+        "prompt_rewrite_rules" => "promptRewriteRules",
         "recovery_rotation_attempts" => "recoveryRotationAttempts",
         "max_concurrent_per_account" => "maxConcurrentPerAccount",
         "max_waiting_per_account" => "maxWaitingPerAccount",
@@ -929,6 +939,22 @@ where
         .preview_privacy_policy(request)
         .await
         .map_err(map_service_error)?;
+    Ok(AdminResponse::new(
+        StatusCode::OK,
+        AdminEnvelope::ok(result),
+    ))
+}
+
+async fn preview_prompt_rewrite(
+    _auth: AdminAuth,
+    AdminJson(request): AdminJson<
+        gateway_core::settings::prompt_rewrite::PromptRewritePreviewRequest,
+    >,
+) -> Result<impl IntoResponse, AdminError> {
+    let result = request
+        .rule
+        .preview(&request.text)
+        .map_err(|_| map_wire_error(WireValidationError::new("promptRewriteRules")))?;
     Ok(AdminResponse::new(
         StatusCode::OK,
         AdminEnvelope::ok(result),

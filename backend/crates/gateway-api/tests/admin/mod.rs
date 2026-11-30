@@ -671,6 +671,10 @@ impl SettingsStore for MemorySettingsStore {
                 openai_account_affinity: command.values.openai_account_affinity,
                 max_account_rotations: command.values.max_account_rotations,
                 recovery_attempts: command.values.recovery_attempts,
+                prompt_rewrite_rules: command
+                    .values
+                    .prompt_rewrite_rules
+                    .or(settings.values.prompt_rewrite_rules),
                 recovery_rotation_attempts: command
                     .values
                     .recovery_rotation_attempts
@@ -1924,6 +1928,7 @@ fn test_runtime_settings() -> RuntimeSettings {
             openai_account_affinity: gateway_core::account::AccountAffinity::Relaxed,
             max_account_rotations: 3,
             recovery_attempts: gateway_core::account::default_recovery_attempts(),
+            prompt_rewrite_rules: Some(Vec::new()),
             recovery_rotation_attempts: Some(
                 gateway_core::account::default_recovery_rotation_attempts(),
             ),

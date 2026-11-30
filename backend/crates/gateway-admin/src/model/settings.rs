@@ -70,6 +70,9 @@ pub struct RuntimeSettingsValues {
     pub openai_guardian_reserved_concurrency: u32,
     pub openai_account_affinity: gateway_core::account::AccountAffinity,
     pub max_account_rotations: u32,
+    #[serde(default)]
+    pub prompt_rewrite_rules:
+        Option<Vec<gateway_core::settings::prompt_rewrite::PromptRewriteRule>>,
     pub recovery_attempts: u32,
     /// 省略时由持久层保留当前业务换号预算
     #[serde(default, skip_serializing)]
@@ -203,6 +206,11 @@ impl From<RuntimeSettings> for ReplaceRuntimeSettings {
 impl RuntimeSettingsValues {
     /// 校验共同事实，返回字段名供边界转换错误；SQL 类型转换仍由 Store 处理
     pub fn validate(&self) -> Result<(), &'static str> {
+        if let Some(rules) = &self.prompt_rewrite_rules {
+            for rule in rules {
+                rule.validate().map_err(|_| "prompt_rewrite_rules")?;
+            }
+        }
         if !(1..=1440).contains(&self.reset_credit_lead_minutes) {
             return Err("reset_credit_lead_minutes");
         }

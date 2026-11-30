@@ -51,6 +51,7 @@ fn runtime_settings(enabled: bool, probe_enabled: bool) -> RuntimeSettings {
             openai_account_affinity: gateway_core::account::AccountAffinity::Relaxed,
             max_account_rotations: 3,
             recovery_attempts: gateway_core::account::default_recovery_attempts(),
+            prompt_rewrite_rules: Some(Vec::new()),
             recovery_rotation_attempts: Some(
                 gateway_core::account::default_recovery_rotation_attempts(),
             ),

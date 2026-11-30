@@ -154,7 +154,7 @@ pub(crate) async fn load_runtime_settings_from_pool(pool: &PgPool) -> StoreResul
                     refresh_concurrency, max_concurrent_per_account,
                     rotation_strategy, smart_scheduling_json, quota_reset_window_weights_json, model_mappings_json, usage_retention_days, ops_event_retention_days,
                     audit_retention_days, min_codex_desktop_version,
-                    min_codex_cli_version, updated_at, responses_max_decompressed_body_bytes, max_waiting_per_key, max_waiting_per_account, concurrency_wait_timeout_seconds, max_retry_after_seconds, openai_guardian_reserved_concurrency, openai_oauth_guardian_review_model, openai_request_country_json, openai_request_settings_json, openai_websocket_pool_json, openai_account_affinity, max_account_rotations, recovery_attempts, recovery_rotation_attempts, openai_session_affinity_ttl_hours,
+                    min_codex_cli_version, updated_at, responses_max_decompressed_body_bytes, max_waiting_per_key, max_waiting_per_account, concurrency_wait_timeout_seconds, max_retry_after_seconds, openai_guardian_reserved_concurrency, openai_oauth_guardian_review_model, openai_request_country_json, openai_request_settings_json, openai_websocket_pool_json, openai_account_affinity, max_account_rotations, recovery_attempts, recovery_rotation_attempts, prompt_rewrite_rules_json, openai_session_affinity_ttl_hours,
                     account_error_protection_json, account_error_protection_revision,
                     account_warmup_enabled, account_warmup_cron, account_warmup_model, reset_credit_lead_minutes, reset_credit_max_weekly_remaining_percent
              from runtime_settings where id = 1",
@@ -335,7 +335,7 @@ pub(crate) async fn load_runtime_settings_in_transaction(
                 refresh_concurrency, max_concurrent_per_account,
                 rotation_strategy, smart_scheduling_json, quota_reset_window_weights_json, model_mappings_json, usage_retention_days, ops_event_retention_days,
                 audit_retention_days, min_codex_desktop_version,
-                min_codex_cli_version, updated_at, responses_max_decompressed_body_bytes, max_waiting_per_key, max_waiting_per_account, concurrency_wait_timeout_seconds, max_retry_after_seconds, openai_guardian_reserved_concurrency, openai_oauth_guardian_review_model, openai_request_country_json, openai_request_settings_json, openai_websocket_pool_json, openai_account_affinity, max_account_rotations, recovery_attempts, recovery_rotation_attempts, openai_session_affinity_ttl_hours,
+                min_codex_cli_version, updated_at, responses_max_decompressed_body_bytes, max_waiting_per_key, max_waiting_per_account, concurrency_wait_timeout_seconds, max_retry_after_seconds, openai_guardian_reserved_concurrency, openai_oauth_guardian_review_model, openai_request_country_json, openai_request_settings_json, openai_websocket_pool_json, openai_account_affinity, max_account_rotations, recovery_attempts, recovery_rotation_attempts, prompt_rewrite_rules_json, openai_session_affinity_ttl_hours,
                 account_error_protection_json, account_error_protection_revision,
                 account_warmup_enabled, account_warmup_cron, account_warmup_model, reset_credit_lead_minutes, reset_credit_max_weekly_remaining_percent
          from runtime_settings where id = 1",
@@ -418,6 +418,7 @@ pub(crate) async fn update_runtime_settings_in_transaction(
                      reset_credit_max_weekly_remaining_percent = $30,
                      recovery_attempts = $31,
                      max_retry_after_seconds = $32,
+                     prompt_rewrite_rules_json = coalesce($39, prompt_rewrite_rules_json),
                      recovery_rotation_attempts = coalesce($33, recovery_rotation_attempts),
                      quota_reset_window_weights_json = coalesce($34, quota_reset_window_weights_json),
                      openai_oauth_guardian_review_model = $35,
@@ -474,6 +475,7 @@ pub(crate) async fn update_runtime_settings_in_transaction(
     .bind(sqlx::types::Json(&update.values.openai_request_country))
     .bind(update.values.openai_request_settings.as_ref().map(sqlx::types::Json))
     .bind(update.values.openai_websocket_pool.map(sqlx::types::Json))
+    .bind(update.values.prompt_rewrite_rules.as_ref().map(sqlx::types::Json))
     .fetch_optional(&mut **transaction)
     .await
     .map_err(|source| postgres_unavailable("update runtime settings in transaction", source))?
@@ -573,6 +575,8 @@ struct RuntimeSettingsRow {
     openai_account_affinity: String,
     max_account_rotations: i64,
     recovery_attempts: i64,
+    prompt_rewrite_rules_json:
+        sqlx::types::Json<Vec<gateway_core::settings::prompt_rewrite::PromptRewriteRule>>,
     recovery_rotation_attempts: i64,
     openai_session_affinity_ttl_hours: i64,
     responses_max_decompressed_body_bytes: i64,
@@ -646,6 +650,7 @@ fn runtime_settings_from_row(row: RuntimeSettingsRow) -> StoreResult<RuntimeSett
             })?,
             max_account_rotations: to_u32(row.max_account_rotations)?,
             recovery_attempts: to_u32(row.recovery_attempts)?,
+            prompt_rewrite_rules: Some(row.prompt_rewrite_rules_json.0),
             recovery_rotation_attempts: Some(to_u32(row.recovery_rotation_attempts)?),
             openai_session_affinity_ttl_hours: to_u32(row.openai_session_affinity_ttl_hours)?,
             responses_max_decompressed_body_bytes: to_u64(
