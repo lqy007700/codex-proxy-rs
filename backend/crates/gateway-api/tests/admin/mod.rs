@@ -674,7 +674,7 @@ impl SettingsStore for MemorySettingsStore {
                 prompt_rewrite_rules: command
                     .values
                     .prompt_rewrite_rules
-                    .or(settings.values.prompt_rewrite_rules),
+                    .or_else(|| settings.values.prompt_rewrite_rules.clone()),
                 recovery_rotation_attempts: command
                     .values
                     .recovery_rotation_attempts
