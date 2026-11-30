@@ -9,7 +9,15 @@ pub(super) fn push_fact_aggregation(
     exact_percentiles: bool,
     read_costs: bool,
 ) {
-    push_fact_aggregation_selected(query, exact_percentiles, read_costs, true, None, None);
+    push_fact_aggregation_selected(
+        query,
+        exact_percentiles,
+        read_costs,
+        true,
+        None,
+        None,
+        false,
+    );
 }
 
 pub(super) fn push_fact_aggregation_selected(
@@ -19,9 +27,13 @@ pub(super) fn push_fact_aggregation_selected(
     read_distributions: bool,
     counter_names: Option<&[&str]>,
     distribution_names: Option<&[&str]>,
+    model_providers: bool,
 ) {
     let counters = selected_counter_expressions(counter_names);
     query.push(", counted as (select output_bucket,name,max(started_at) filter(where is_completed_usage) as last_used_at,");
+    if model_providers {
+        query.push("coalesce(array_agg(distinct provider_kind) filter(where provider_kind <> ''), '{}'::text[]) as providers,");
+    }
     push_counter_object(query, &counters);
     query.push(" as counts");
     if exact_percentiles && read_distributions {
@@ -33,7 +45,11 @@ pub(super) fn push_fact_aggregation_selected(
         query.push(", cost_values as (select output_bucket,name,currency,sum(amount)::text as amount from matching cross join lateral (values (cost_currency,cost_amount),('standard_usd',standard_cost_amount),('no_cache_usd',no_cache_cost_amount)) cost(currency,amount) where is_completed_usage and currency is not null and amount is not null group by output_bucket,name,currency), merged_costs as (select output_bucket,name,jsonb_object_agg(currency,amount) as costs from cost_values group by output_bucket,name)");
     }
     if !read_distributions {
-        query.push(" select c.output_bucket as bucket_start,c.name,c.counts,c.last_used_at,'{}'::jsonb as distributions,'{}'::jsonb as exact_percentiles,");
+        query.push(" select c.output_bucket as bucket_start,c.name,c.counts,c.last_used_at,");
+        if model_providers {
+            query.push("c.providers,");
+        }
+        query.push("'{}'::jsonb as distributions,'{}'::jsonb as exact_percentiles,");
         query.push(if read_costs {
             "coalesce(k.costs,'{}'::jsonb)"
         } else {
@@ -46,7 +62,11 @@ pub(super) fn push_fact_aggregation_selected(
         return;
     }
     if exact_percentiles {
-        query.push(" select c.output_bucket as bucket_start,c.name,c.counts,c.last_used_at,c.distributions,c.exact_percentiles,");
+        query.push(" select c.output_bucket as bucket_start,c.name,c.counts,c.last_used_at,");
+        if model_providers {
+            query.push("c.providers,");
+        }
+        query.push("c.distributions,c.exact_percentiles,");
         query.push(if read_costs {
             "coalesce(k.costs,'{}'::jsonb)"
         } else {
@@ -78,6 +98,9 @@ pub(super) fn push_fact_aggregation_selected(
     query.push(" from sample_stats s");
     query.push(" left join merged_bins b using(output_bucket,name,metric)");
     query.push(" group by s.output_bucket,s.name) select c.output_bucket as bucket_start,c.name,c.counts,c.last_used_at,");
+    if model_providers {
+        query.push("c.providers,");
+    }
     query.push(if read_costs {
         "coalesce(k.costs,'{}'::jsonb)"
     } else {
@@ -268,6 +291,7 @@ pub(super) fn push_summary_aggregation(
     costs: bool,
     counter_names: Option<&[&str]>,
     distribution_names: Option<&[&str]>,
+    model_providers: bool,
 ) {
     // 每个源汇总只展开一次固定指标，避免按指标键放大行数再排序
     let counters = selected_counter_expressions(counter_names)
@@ -285,6 +309,9 @@ pub(super) fn push_summary_aggregation(
         })
         .collect::<Vec<_>>();
     query.push(", grouped as (select output_bucket,name,max(last_used_at) as last_used_at,");
+    if model_providers {
+        query.push("coalesce(array_agg(distinct provider_kind) filter(where provider_kind <> ''), '{}'::text[]) as providers,");
+    }
     push_counter_object(query, &counters);
     query.push(" as counts from matching cross join lateral jsonb_to_record(counts) as metric(");
     query.push(
@@ -315,6 +342,9 @@ pub(super) fn push_summary_aggregation(
         query.push("), sample_stats as (select output_bucket,name,metric,sum((value->>'count')::numeric) as count,sum((value->>'sum')::double precision) as sum,min((value->>'minimum')::double precision) as minimum,max((value->>'maximum')::double precision) as maximum,sum((value->>'zero')::numeric) as zero,array_agg(value->'bins') as bins from samples group by output_bucket,name,metric), merged_distributions as (select s.output_bucket,s.name,jsonb_object_agg(s.metric,jsonb_build_object('count',s.count,'sum',s.sum,'minimum',s.minimum,'maximum',s.maximum,'zero',s.zero,'bins',coalesce(b.bins,'{}'::jsonb))) as distributions from sample_stats s cross join lateral(select jsonb_object_agg(key,count) as bins from(select b.key,sum(b.value::numeric) as count from unnest(s.bins) input(value) cross join lateral jsonb_each_text(input.value) b group by b.key) merged)b group by s.output_bucket,s.name)");
     }
     query.push(" select g.output_bucket as bucket_start,g.name,g.last_used_at,g.counts,");
+    if model_providers {
+        query.push("g.providers,");
+    }
     query.push(if costs {
         "coalesce(k.costs,'{}'::jsonb)"
     } else {

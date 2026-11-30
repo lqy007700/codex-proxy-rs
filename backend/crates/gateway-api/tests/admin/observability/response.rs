@@ -678,7 +678,8 @@ async fn diagnostics_should_keep_stable_key_and_display_name_contract() {
         total_request_count: 4,
         items: vec![DiagnosticObservation {
             key: "acct_diag".to_owned(),
-            account_provider_kind: Some("openai".to_owned()),
+            providers: vec!["openai".to_owned()],
+            platform_icon: None,
             account_plan_type: Some("pro".to_owned()),
             account_plan_type_display: None,
             name: "diag@example.invalid".to_owned(),

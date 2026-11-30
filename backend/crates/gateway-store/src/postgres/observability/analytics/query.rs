@@ -474,7 +474,8 @@ impl<'a> AnalyticsSnapshot<'a> {
             observations.push(DiagnosticObservation {
                 key: key.clone(),
                 name: key,
-                account_provider_kind: None,
+                providers: state.providers.iter().cloned().collect(),
+                platform_icon: None,
                 account_plan_type: None,
                 account_plan_type_display: None,
                 request_count: metrics.request_count,
@@ -510,9 +511,9 @@ impl<'a> AnalyticsSnapshot<'a> {
                 .map(|item| item.key.clone())
                 .collect::<Vec<_>>();
             let statement = if dimension == DiagnosticDimension::Account {
-                "select requested.id, historical.provider_kind, historical.provider_account_plan_type_snapshot as plan_type, historical.provider_account_plan_type_display_snapshot as plan_type_display, coalesce(historical.provider_account_email_snapshot,historical.provider_account_name_snapshot,requested.id) as name from unnest($1::text[]) requested(id) left join lateral (select provider_kind,provider_account_plan_type_snapshot,provider_account_plan_type_display_snapshot,provider_account_email_snapshot,provider_account_name_snapshot from model_request_observations mr where mr.provider_account_ref=requested.id order by mr.started_at desc,mr.id desc limit 1) historical on true"
+                "select requested.id, coalesce(historical.provider_kind,a.provider_kind) as provider_kind, a.platform_icon, historical.provider_account_plan_type_snapshot as plan_type, historical.provider_account_plan_type_display_snapshot as plan_type_display, coalesce(historical.provider_account_email_snapshot,historical.provider_account_name_snapshot,requested.id) as name from unnest($1::text[]) requested(id) left join provider_accounts a on a.id=requested.id left join lateral (select provider_kind,provider_account_plan_type_snapshot,provider_account_plan_type_display_snapshot,provider_account_email_snapshot,provider_account_name_snapshot from model_request_observations mr where mr.provider_account_ref=requested.id order by mr.started_at desc,mr.id desc limit 1) historical on true"
             } else {
-                "select requested.id, null::text as provider_kind, null::text as plan_type, null::text as plan_type_display,coalesce(historical.client_api_key_name_snapshot,requested.id) as name from unnest($1::text[]) requested(id) left join lateral (select client_api_key_name_snapshot from model_request_observations mr where mr.client_api_key_ref=requested.id order by mr.started_at desc,mr.id desc limit 1) historical on true"
+                "select requested.id, null::text as provider_kind, null::text as platform_icon, null::text as plan_type, null::text as plan_type_display,coalesce(historical.client_api_key_name_snapshot,requested.id) as name from unnest($1::text[]) requested(id) left join lateral (select client_api_key_name_snapshot from model_request_observations mr where mr.client_api_key_ref=requested.id order by mr.started_at desc,mr.id desc limit 1) historical on true"
             };
             let labels = sqlx::query(statement)
                 .bind(ids)
@@ -523,7 +524,10 @@ impl<'a> AnalyticsSnapshot<'a> {
                 let id: String = get(&row, "id")?;
                 if let Some(item) = observations.iter_mut().find(|item| item.key == id) {
                     item.name = get(&row, "name")?;
-                    item.account_provider_kind = get(&row, "provider_kind")?;
+                    item.providers = get::<Option<String>>(&row, "provider_kind")?
+                        .into_iter()
+                        .collect();
+                    item.platform_icon = get(&row, "platform_icon")?;
                     item.account_plan_type = get(&row, "plan_type")?;
                     item.account_plan_type_display = get(&row, "plan_type_display")?;
                 }
@@ -800,6 +804,7 @@ impl<'a> AnalyticsSnapshot<'a> {
         } else {
             selected
         };
+        let model_providers = dimension == Some(DiagnosticDimension::Model);
         let mut result = BTreeMap::<(DateTime<Utc>, String), MetricState>::new();
         if let Some(collection) = selected {
             self.approximate |= read_distributions;
@@ -837,7 +842,16 @@ impl<'a> AnalyticsSnapshot<'a> {
                 } else {
                     "'{}'::jsonb as distributions"
                 };
-                query.push(format!(" as output_bucket,{name} as name,outcome,counts,{costs},{distributions},last_used_at from {table} a where collection="))
+                let provider = if model_providers {
+                    if matches!(collection, "account_model" | "key_model") {
+                        "dimensions[2] as provider_kind,"
+                    } else {
+                        "dimensions[1] as provider_kind,"
+                    }
+                } else {
+                    ""
+                };
+                query.push(format!(" as output_bucket,{name} as name,{provider}outcome,counts,{costs},{distributions},last_used_at from {table} a where collection="))
                     .push_bind(collection).push(" and schema_version=").push_bind(SCHEMA_VERSION)
                     .push(" and histogram_version=").push_bind(HISTOGRAM_VERSION);
                 push_summary_buckets(&mut query, &buckets, seconds);
@@ -865,6 +879,7 @@ impl<'a> AnalyticsSnapshot<'a> {
                     read_costs,
                     counters,
                     distribution_names,
+                    model_providers,
                 );
                 let mut rows = query.build().fetch(&mut *self.tx);
                 while let Some(row) = rows
@@ -874,7 +889,11 @@ impl<'a> AnalyticsSnapshot<'a> {
                 {
                     let bucket = get(&row, "bucket_start")?;
                     let name = get(&row, "name")?;
-                    let state = MetricState::decode(&row)?;
+                    let mut state = MetricState::decode(&row)?;
+                    if model_providers {
+                        state.providers =
+                            get::<Vec<String>>(&row, "providers")?.into_iter().collect();
+                    }
                     result.entry((bucket, name)).or_default().merge(&state)?;
                 }
             }
@@ -957,6 +976,7 @@ impl<'a> AnalyticsSnapshot<'a> {
             read_distributions,
             counters,
             distribution_names,
+            model_providers,
         );
         let mut rows = query.build().fetch(&mut *self.tx);
         while let Some(row) = rows
@@ -965,7 +985,10 @@ impl<'a> AnalyticsSnapshot<'a> {
             .map_err(|error| postgres_unavailable("aggregate analytics facts", error))?
         {
             let key = (get(&row, "bucket_start")?, get(&row, "name")?);
-            let state = MetricState::decode_aggregate(&row, exact)?;
+            let mut state = MetricState::decode_aggregate(&row, exact)?;
+            if model_providers {
+                state.providers = get::<Vec<String>>(&row, "providers")?.into_iter().collect();
+            }
             if exact {
                 result.insert(key, state);
             } else {
