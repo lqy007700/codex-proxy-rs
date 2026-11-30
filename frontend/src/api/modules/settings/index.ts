@@ -54,8 +54,31 @@ export interface SmartSchedulingConfig {
   resetWindowWeights?: ResetWindowWeights
 }
 
+export interface PromptRewriteRule {
+  name: string
+  providers: string[]
+  matchMode: 'prefix' | 'regex'
+  pattern: string
+  replacement: string
+}
+
+export interface PromptRewritePreviewResult {
+  matched: boolean
+  output: string
+}
+
+export function previewPromptRewrite(rule: PromptRewriteRule, text: string, options: RequestOptions = {}) {
+  return request<PromptRewritePreviewResult>({
+    url: '/api/admin/settings/prompt-rewrite/preview',
+    method: 'POST',
+    data: { rule, text },
+    ...options,
+  })
+}
+
 export interface RuntimeSettings {
   configRevision: number
+  promptRewriteRules: PromptRewriteRule[]
   smartScheduling: SmartSchedulingConfig
   smartSchedulingDefaults: SmartSchedulingConfig
   quotaResetWindowWeights: ResetWindowWeights

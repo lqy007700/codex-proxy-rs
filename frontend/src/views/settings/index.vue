@@ -18,6 +18,7 @@ import ModelAliasesCard from './components/ModelAliasesCard.vue'
 import OpenAiRoutingCard from './components/OpenAiRoutingCard.vue'
 import OpenAiWebsocketPoolCard from './components/OpenAiWebsocketPoolCard.vue'
 import PrivacyPolicyCard from './components/privacy/PrivacyPolicyCard.vue'
+import PromptRewriteCard from './components/prompt-rewrite/PromptRewriteCard.vue'
 import RequestCountryCard from './components/RequestCountryCard.vue'
 import RequestHistoryCard from './components/RequestHistoryCard.vue'
 import RequestLocationCard from './components/RequestLocationCard.vue'
@@ -241,6 +242,7 @@ watch(section, (value) => {
           <RequestCountryCard v-model="form.openaiRequestCountry" :disabled="disabled" />
           <OpenAiRoutingCard v-model="form.openaiRequestSettings" :disabled="disabled" />
           <OpenAiWebsocketPoolCard v-model="form.openaiWebsocketPool" :disabled="disabled" :errors="websocketPoolErrors" />
+          <PromptRewriteCard v-model="form.promptRewriteRules" :disabled="disabled" />
           <PrivacyPolicyCard v-model="form.codexPrivacyPolicy" :disabled="disabled" />
           <GuardianReviewCard v-model="form.openaiOauthGuardianReviewModel" :disabled="disabled" />
           <ModelAliasesCard
