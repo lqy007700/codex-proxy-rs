@@ -340,9 +340,12 @@ async fn native_catalog_preserves_complete_objects_and_only_rewrites_alias_slug(
     });
     let response = api_router(execution.clone())
         .await
-        .oneshot(authorized_request(
-            "/v1/models?client_version=0.154.0-alpha.3",
-        ))
+        .oneshot(
+            Request::get("/v1/models?client_version=0.154.0-alpha.3")
+                .header("x-api-key", "sk_models_test")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .expect("response");
     assert_eq!(response.status(), StatusCode::OK);
@@ -750,6 +753,7 @@ async fn anthropic_models_use_explicit_headers_and_cursor_pagination() {
             .oneshot(
                 Request::get(path)
                     .header("x-api-key", "sk_models_test")
+                    .header("anthropic-version", "2023-06-01")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -804,6 +808,7 @@ async fn anthropic_model_detail_keeps_public_model_access() {
             .oneshot(
                 Request::get(path)
                     .header("x-api-key", "sk_models_test")
+                    .header("anthropic-version", "2023-06-01")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -824,5 +829,60 @@ async fn anthropic_model_detail_keeps_public_model_access() {
                 "error"
             }
         );
+    }
+}
+
+#[tokio::test]
+async fn model_catalog_protocol_is_independent_of_authentication() {
+    let app = api_router(ModelsExecution::new()).await;
+    for path in ["/v1/models", "/v1/models/model-a", "/v1/models/unknown"] {
+        for (authorization, key) in [(false, true), (true, true), (true, false)] {
+            let mut request = Request::get(path);
+            if authorization {
+                request = request.header(AUTHORIZATION, "Bearer sk_models_test");
+            }
+            if key {
+                request = request.header("x-api-key", "sk_models_test");
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = response.status();
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
+            if path.ends_with("unknown") {
+                assert_eq!(status, StatusCode::NOT_FOUND);
+                assert!(body.get("type").is_none());
+            } else {
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(
+                    body["object"],
+                    if path.ends_with("models") {
+                        "list"
+                    } else {
+                        "model"
+                    }
+                );
+            }
+        }
+        for anthropic in [false, true] {
+            let mut request = Request::get(path).header("x-api-key", "invalid");
+            if anthropic {
+                request = request.header("anthropic-version", "2023-06-01");
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
+            assert_eq!(body.get("type").is_some(), anthropic);
+        }
     }
 }

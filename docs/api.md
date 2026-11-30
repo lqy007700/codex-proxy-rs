@@ -704,8 +704,9 @@ HTML 或截断正文当作 message。
 
 `GET /v1/models` 默认返回 OpenAI 兼容列表 `{"object": "list", "data": [...]}`；请求携带非空
 `client_version` query 参数（Codex 客户端）时改为返回 Codex 专用目录合同 `{"models": [...]}`
-携带 `anthropic-version` 或 `x-api-key` 时优先返回 Messages 模型目录，包含 `data`、`first_id`、`last_id`、
+携带 `anthropic-version` 时优先返回 Messages 模型目录，包含 `data`、`first_id`、`last_id`、
 `has_more`，支持 `before_id`、`after_id` 和 `limit` 分页；同样受 Key 范围、模型政策及映射过滤。
+`Authorization` 和 `x-api-key` 仅用于鉴权，不选择目录协议；详情同样由 `anthropic-version` 选择协议
 Messages 单模型详情包含 `type: "model"`，不返回账号凭据
 
 OpenAI Provider 按客户端传入的 `client_version` 请求上游目录，完整保留每个模型 JSON 对象，包括
