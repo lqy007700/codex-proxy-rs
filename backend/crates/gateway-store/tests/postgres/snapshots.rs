@@ -649,7 +649,7 @@ async fn diagnostics_should_fallback_to_name_then_ref_for_missing_snapshots() {
         .expect("insert legacy request without live account");
     finalize_request(&database.pool, "req_snap_legacy", started_at).await;
 
-    sqlx::query("update provider_accounts set platform_icon='Adobe' where id='acct_snap_c'")
+    sqlx::query("update provider_accounts set platform_icon='xai' where id='acct_snap_c'")
         .execute(&database.pool)
         .await
         .unwrap();
@@ -669,7 +669,7 @@ async fn diagnostics_should_fallback_to_name_then_ref_for_missing_snapshots() {
         assert_eq!(row.providers, ["openai"]);
         assert_eq!(
             row.platform_icon.as_deref(),
-            (row.key == "acct_snap_c").then_some("Adobe")
+            (row.key == "acct_snap_c").then_some("xai")
         );
     }
     let by_key = diagnostics

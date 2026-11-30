@@ -34,11 +34,23 @@ async fn business_backup_restores_core_state_and_usage_without_request_history()
         insert into request_analytics_1h(bucket_start,collection,dimensions,outcome,schema_version,histogram_version,counts,costs,distributions)
         values('2026-10-15T12:00:00Z','usage_contribution',array['plugin','model','','','','','maintained'],'',0,0,'{\"request_count\":7,\"total_tokens\":900}','{\"USD\":\"1.25\"}','{}')")
         .execute(&database.pool).await.unwrap();
+    let rewrite_rules = serde_json::json!([{
+        "name": "backup rewrite rule",
+        "providers": ["openai"],
+        "matchMode": "prefix",
+        "pattern": "Old prefix",
+        "replacement": "New prefix"
+    }]);
+    sqlx::query("update runtime_settings set prompt_rewrite_rules_json = $1")
+        .bind(sqlx::types::Json(&rewrite_rules))
+        .execute(&database.pool)
+        .await
+        .unwrap();
     drain_analytics(&database.pool).await;
     sqlx::query("insert into provider_accounts
         (id,provider_kind,name,authentication_kind,provider_credentials_json,has_refresh_token,
-         enabled,concurrency_limit,weight,allow_credits,quota_limits,quota_paused,fast_mode,credential_observed_at,created_at,updated_at)
-        values ('backup_credits','openai','credits backup','oauth','{}',false,true,2,1,true,'{\"codex:18000s\":95}',true,'disabled',now(),now(),now())")
+         enabled,concurrency_limit,weight,allow_credits,quota_limits,quota_paused,fast_mode,platform_icon,credential_observed_at,created_at,updated_at)
+        values ('backup_credits','openai','credits backup','oauth','{}',false,true,2,1,true,'{\"codex:18000s\":95}',true,'disabled','xai',now(),now(),now())")
         .execute(&database.pool).await.unwrap();
     sqlx::query("update alert_settings set values_json=jsonb_set(values_json,'{quotaWarning}','{\"enabled\":true,\"shortTermThresholdPercent\":85,\"weeklyThresholdPercent\":90}'::jsonb),quota_runtime_json='{\"accounts\":1}'::jsonb").execute(&database.pool).await.unwrap();
     sqlx::query("insert into quota_alert_windows values('backup_credits','codex:18000s',now()+interval '5 hours',true)").execute(&database.pool).await.unwrap();
@@ -200,6 +212,12 @@ async fn business_backup_restores_core_state_and_usage_without_request_history()
                 .await
                 .unwrap();
         assert_eq!(retention_days, 3);
+        let restored_rules: serde_json::Value =
+            sqlx::query_scalar("select prompt_rewrite_rules_json from runtime_settings")
+                .fetch_one(&database.pool)
+                .await
+                .unwrap();
+        assert_eq!(restored_rules, rewrite_rules);
         let default_rule: (bool, i64, Option<String>, Option<String>) = sqlx::query_as("select enabled, request_limit, initial_account, target_account from newapi_token_affinity_default where singleton")
             .fetch_one(&database.pool).await.unwrap();
         assert_eq!(
@@ -224,14 +242,15 @@ async fn business_backup_restores_core_state_and_usage_without_request_history()
         .await
         .unwrap();
         assert!(allow_credits);
-        let (quota_limits, quota_paused, fast_mode): (serde_json::Value, bool, String) = sqlx::query_as(
-            "select quota_limits, quota_paused, fast_mode from provider_accounts where id='backup_credits'",
+        let (quota_limits, quota_paused, fast_mode, platform_icon): (serde_json::Value, bool, String, Option<String>) = sqlx::query_as(
+            "select quota_limits, quota_paused, fast_mode, platform_icon from provider_accounts where id='backup_credits'",
         )
         .fetch_one(&database.pool)
         .await
         .unwrap();
         assert_eq!(quota_limits, serde_json::json!({"codex:18000s": 95}));
         assert_eq!(fast_mode, "disabled");
+        assert_eq!(platform_icon.as_deref(), Some("xai"));
         assert!(quota_paused);
         let quota_settings: serde_json::Value =
             sqlx::query_scalar("select values_json->'quotaWarning' from alert_settings")

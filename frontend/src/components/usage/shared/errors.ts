@@ -28,7 +28,23 @@ export function usageErrorSummary(record: UsageErrorRecord): string | null {
     return '续接状态不可用，需要完整重发'
   }
 
-  // 通用分类先于原始文案展示，上游专有错误仍限定在对应 Provider
+  if (record.provider === 'openai') {
+    switch (record.errorCode) {
+      case 'previous_response_not_found':
+        return '续接状态不可用，需要完整重发'
+      case 'websocket_connection_limit_reached':
+        return '上游连接已到时限，需要重新连接'
+      case 'context_length_exceeded':
+        return '上下文超过模型限制'
+      case 'insufficient_quota':
+        return '上游可用额度不足'
+      case 'rate_limit_exceeded':
+        return '上游请求频率受限'
+      case 'server_is_overloaded':
+        return '上游服务负载过高'
+    }
+  }
+
   for (const code of [record.errorKind, record.errorCode]) {
     switch (code) {
       case 'no_available_provider': return '没有可用的上游服务'
@@ -47,23 +63,6 @@ export function usageErrorSummary(record: UsageErrorRecord): string | null {
       case 'cancelled':
       case 'request_cancelled': return '请求已取消'
       case 'internal_error': return '内部错误'
-    }
-  }
-
-  if (record.provider === 'openai') {
-    switch (record.errorCode) {
-      case 'previous_response_not_found':
-        return '续接状态不可用，需要完整重发'
-      case 'websocket_connection_limit_reached':
-        return '上游连接已到时限，需要重新连接'
-      case 'context_length_exceeded':
-        return '上下文超过模型限制'
-      case 'insufficient_quota':
-        return '上游可用额度不足'
-      case 'rate_limit_exceeded':
-        return '上游请求频率受限'
-      case 'server_is_overloaded':
-        return '上游服务负载过高'
     }
   }
 
