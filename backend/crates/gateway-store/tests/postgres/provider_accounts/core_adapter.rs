@@ -170,6 +170,55 @@ async fn bulk_catalog_restore_keeps_ten_thousand_owners_and_fences_late_writes()
             .iter()
             .all(|a| !matches!(a.account_id.as_str(), "acct_1" | "acct_2" | "acct_3"))
     );
+    let refreshed = AccountCatalogObservation {
+        account_id: ProviderAccountId::new("acct_5").unwrap(),
+        observed_at: SystemTime::now() + Duration::from_secs(1),
+        etag: Some("v2".into()),
+        ..observation.clone()
+    };
+    assert!(
+        repo.save_account_catalog(&refreshed, &document)
+            .await
+            .unwrap()
+    );
+    let restored = repo.load_account_catalogs(&provider).await.unwrap();
+    assert_eq!(restored.len(), 1);
+    assert_eq!(&restored[0].document[..], &document);
+    let owner = restored[0]
+        .accounts
+        .iter()
+        .find(|a| a.account_id == refreshed.account_id)
+        .unwrap();
+    assert_eq!(owner.etag, refreshed.etag);
+    assert_eq!(
+        chrono::DateTime::<Utc>::from(owner.observed_at).timestamp_micros(),
+        chrono::DateTime::<Utc>::from(refreshed.observed_at).timestamp_micros()
+    );
+    let changed = AccountCatalogObservation {
+        observed_at: refreshed.observed_at + Duration::from_secs(1),
+        etag: Some("v3".into()),
+        ..refreshed.clone()
+    };
+    assert!(
+        repo.save_account_catalog(&changed, b"changed")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !repo
+            .save_account_catalog(&refreshed, &document)
+            .await
+            .unwrap()
+    );
+    let restored = repo.load_account_catalogs(&provider).await.unwrap();
+    assert_eq!(restored.len(), 2);
+    let changed_group = restored
+        .iter()
+        .find(|g| &g.document[..] == b"changed")
+        .unwrap();
+    assert_eq!(changed_group.accounts.len(), 1);
+    assert_eq!(changed_group.accounts[0].account_id, changed.account_id);
+    assert_eq!(changed_group.accounts[0].etag, changed.etag);
     database.close().await;
 }
 
