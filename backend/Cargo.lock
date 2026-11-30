@@ -1619,6 +1619,7 @@ dependencies = [
  "http",
  "http-body-util",
  "regex",
+ "regex-automata",
  "semver",
  "serde",
  "serde_json",
