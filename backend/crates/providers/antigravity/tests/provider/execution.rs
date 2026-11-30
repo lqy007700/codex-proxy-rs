@@ -89,6 +89,111 @@ async fn polling_sends_the_frozen_profile_and_authorized_credential() {
 }
 
 #[tokio::test]
+async fn scoped_prompt_rewrite_reaches_generation_and_count_requests() {
+    use gateway_core::{
+        engine::provider::ProviderRequest,
+        operation::{
+            GenerateRequest, Operation, ProtocolPayload, RawJsonPayload, TokenCountRequest,
+        },
+        settings::prompt_rewrite::{CompiledPromptRewrite, PromptRewriteRule},
+    };
+
+    let rule: PromptRewriteRule = serde_json::from_value(json!({
+        "name":"fixture", "providers":["antigravity"], "matchMode":"prefix",
+        "pattern":"client identity", "replacement":"rewritten identity"
+    }))
+    .unwrap();
+    let compiled = CompiledPromptRewrite::new(vec![rule].into()).unwrap();
+    let rules = compiled
+        .for_provider(&ProviderKind::new("antigravity").unwrap())
+        .unwrap();
+    assert!(
+        compiled
+            .for_provider(&ProviderKind::new("other").unwrap())
+            .is_none()
+    );
+
+    let contents = json!([
+        {"role":"user","parts":[{"text":"previous question"}]},
+        {"role":"model","parts":[{"text":"previous answer"}]},
+        {"role":"user","parts":[{"text":"current question"}]}
+    ]);
+    for (protocol, count) in [("genai", false), ("genai", true), ("anthropic", true)] {
+        let upstream = MockServer::start().await;
+        let endpoint = if count {
+            "/v1internal:countTokens"
+        } else {
+            "/v1internal:generateContent"
+        };
+        let response = if count {
+            json!({"totalTokens":42})
+        } else {
+            json!({"response":{"responseId":"r","candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}})
+        };
+        Mock::given(method("POST"))
+            .and(path(endpoint))
+            .respond_with(ResponseTemplate::new(200).set_body_json(response))
+            .expect(1)
+            .mount(&upstream)
+            .await;
+        let native = json!({"contents":contents,"systemInstruction":{"parts":[{"text":"client identity suffix"}]}});
+        let body = if protocol == "anthropic" {
+            json!({"model":"fixture-model","system":"client identity suffix","messages":[
+                {"role":"user","content":"previous question"},
+                {"role":"assistant","content":"previous answer"},
+                {"role":"user","content":"current question"}
+            ]})
+        } else if count {
+            json!({"generateContentRequest":native})
+        } else {
+            native
+        };
+        let operation = if count {
+            Operation::CountTokens(TokenCountRequest::from_raw_json(
+                RawJsonPayload::new(protocol, serde_json::to_vec(&body).unwrap().into()).unwrap(),
+            ))
+        } else {
+            Operation::Generate(GenerateRequest::from_protocol_payload(
+                ProtocolPayload::json_object(protocol, body.as_object().unwrap().clone()).unwrap(),
+            ))
+        };
+        let fixture = Fixture::new(&upstream.uri());
+        let mut profile = crate::profile::ClientProfile::from_frozen(&frozen_profile()).unwrap();
+        profile.system_prompt = "profile identity".into();
+        let request_context = RequestAttemptContext::new(
+            ModelRequestId::new("req_rewrite").unwrap(),
+            ClientApiKeyId::new("key_fixture").unwrap(),
+        )
+        .with_request_profile(Some(profile.frozen()))
+        .with_prompt_rewrite_rules(Some(rules.clone()));
+        let stream = fixture
+            .provider
+            .clone()
+            .execute(
+                ProviderRequest::new(operation, request(false).candidate().clone()),
+                crate::support::context_with_request(request_context, CancellationToken::new()),
+            )
+            .await
+            .unwrap();
+        stream.try_collect::<Vec<_>>().await.unwrap();
+        let sent = upstream.received_requests().await.unwrap();
+        let body: serde_json::Value = sent[0].body_json().unwrap();
+        assert_eq!(
+            body["request"]["systemInstruction"]["parts"],
+            json!([
+                {"text":"profile identity"}, {"text":"rewritten identity suffix"}
+            ]),
+            "{protocol} count={count}"
+        );
+        assert_eq!(
+            body["request"]["contents"], contents,
+            "{protocol} count={count}"
+        );
+        released(&fixture).await;
+    }
+}
+
+#[tokio::test]
 async fn cancellation_before_poll_does_not_send_or_leak_the_lease() {
     let upstream = MockServer::start().await;
     let fixture = Fixture::new(&upstream.uri());
