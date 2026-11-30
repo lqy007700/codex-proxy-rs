@@ -105,6 +105,7 @@ pub(super) fn account_view(
         id: account.id.clone(),
         name: account.name,
         display_name: account.display_name,
+        platform_icon: account.platform_icon,
         fast_mode: account.fast_mode,
         notes: account.notes,
         provider: account.provider_kind.to_string(),

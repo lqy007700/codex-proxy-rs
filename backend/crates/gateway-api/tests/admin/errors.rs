@@ -579,6 +579,7 @@ mod provider {
                 total_slots: None,
             },
             account: AccountRecord {
+                platform_icon: None,
                 quota_limits: Default::default(),
                 quota_paused: false,
                 model_mappings: Default::default(),

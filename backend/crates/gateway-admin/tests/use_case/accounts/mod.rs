@@ -1809,6 +1809,7 @@ async fn accounts_update_should_commit_then_release_disabled_account_and_publish
         .update(
             &context("update-request"),
             UpdateAccount {
+                platform_icon: None,
                 model_mappings: Default::default(),
                 scheduling_role: None,
                 display_name: None,
@@ -1850,6 +1851,7 @@ async fn accounts_update_should_not_notify_provider_when_store_commit_fails() {
         .update(
             &context("update-failure"),
             UpdateAccount {
+                platform_icon: None,
                 model_mappings: Default::default(),
                 scheduling_role: None,
                 display_name: None,
@@ -3250,6 +3252,7 @@ fn quota_local_usage(account_id: &str, total_tokens: u64) -> AccountUsage {
 pub(super) fn account_record(kind: &str) -> AccountRecord {
     let now = Utc::now();
     AccountRecord {
+        platform_icon: None,
         quota_limits: Default::default(),
         quota_paused: false,
         model_mappings: Default::default(),
@@ -3597,6 +3600,7 @@ fn unsupported() -> ProviderAdminError {
 
 pub(super) fn import_settings() -> gateway_admin::model::accounts::AccountImportSettings {
     gateway_admin::model::accounts::AccountImportSettings {
+        platform_icon: None,
         notes: Some("团队备用".to_owned()),
         model_access: Default::default(),
         enabled: false,

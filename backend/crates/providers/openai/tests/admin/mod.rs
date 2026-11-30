@@ -2319,6 +2319,7 @@ fn provider_ports_with_catalog(
 fn account_record(account: &ProviderAccount) -> AccountRecord {
     let now = Utc::now();
     AccountRecord {
+        platform_icon: None,
         quota_limits: account.quota_limits().clone(),
         quota_paused: account.quota_paused(),
         model_mappings: Default::default(),

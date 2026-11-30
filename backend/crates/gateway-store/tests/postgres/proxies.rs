@@ -402,6 +402,7 @@ fn success() -> ProxyTestResult {
 
 fn update(account_id: &str, selection: AccountProxySelection) -> UpdateAccount {
     UpdateAccount {
+        platform_icon: None,
         model_mappings: Default::default(),
         scheduling_role: None,
         display_name: None,

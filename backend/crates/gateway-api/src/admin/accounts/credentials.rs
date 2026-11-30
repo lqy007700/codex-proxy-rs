@@ -18,10 +18,18 @@ fn parse_provider(value: &str) -> Result<ProviderKind, WireValidationError> {
     ProviderKind::new(value.trim().to_owned()).map_err(|_| WireValidationError::new("provider"))
 }
 
+fn validate_platform_icon(value: Option<&str>) -> Result<(), WireValidationError> {
+    if value.is_some_and(|value| !matches!(value, "openai" | "xai" | "antigravity")) {
+        return Err(WireValidationError::new("platformIcon"));
+    }
+    Ok(())
+}
+
 /// 导入统一设置，复用编辑账号的备注、调度和分组约束
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AccountImportSettingsRequest {
+    pub platform_icon: Option<String>,
     pub notes: Option<String>,
     pub enabled: bool,
     #[serde(deserialize_with = "deserialize_required_nullable")]
@@ -34,6 +42,7 @@ pub struct AccountImportSettingsRequest {
 impl AccountImportSettingsRequest {
     fn validate(&self) -> Result<(), WireValidationError> {
         validate_account_notes(self.notes.as_deref())?;
+        validate_platform_icon(self.platform_icon.as_deref())?;
         parse_concurrency_limit(self.concurrency_limit)?;
         parse_account_weight(self.weight)?;
         validate_wire_group_ids(&self.group_ids)?;
@@ -44,6 +53,7 @@ impl AccountImportSettingsRequest {
         self,
     ) -> Result<gateway_admin::model::accounts::AccountImportSettings, WireValidationError> {
         Ok(gateway_admin::model::accounts::AccountImportSettings {
+            platform_icon: self.platform_icon,
             notes: self.notes,
             enabled: self.enabled,
             concurrency_limit: parse_concurrency_limit(self.concurrency_limit)?,
@@ -209,6 +219,11 @@ fn validate_authorization_flow(
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UpdateAccountRequest {
+    #[serde(
+        default,
+        deserialize_with = "super::wire::deserialize_optional_nullable_string"
+    )]
+    pub platform_icon: Option<Option<String>>,
     pub connection: Option<AccountConnectionUpdateRequest>,
     pub outbound_proxy_id: Option<String>,
     pub outbound_proxy_url: Option<super::wire::AccountProxyUpdate>,
@@ -238,6 +253,11 @@ impl UpdateAccountRequest {
             return Err(WireValidationError::new("displayName"));
         }
         validate_account_notes(self.notes.as_deref())?;
+        validate_platform_icon(
+            self.platform_icon
+                .as_ref()
+                .and_then(|value| value.as_deref()),
+        )?;
         parse_concurrency_limit(self.concurrency_limit)?;
         parse_account_weight(self.weight)?;
         validate_wire_group_ids(&self.group_ids)?;
@@ -252,6 +272,7 @@ impl UpdateAccountRequest {
             .connection
             .map(AccountConnectionUpdateRequest::into_document);
         let settings = UpdateAccount {
+            platform_icon: self.platform_icon,
             outbound_proxy: super::wire::proxy_selection(
                 self.outbound_proxy_id,
                 self.outbound_proxy_url,
@@ -550,4 +571,42 @@ fn require_text(
 
 pub(super) fn provider_document_value(document: ProviderDocument) -> Value {
     Value::Object(document.into_provider_data().into_inner())
+}
+
+#[cfg(test)]
+mod platform_icon_tests {
+    use super::*;
+
+    #[test]
+    fn update_icon_distinguishes_missing_null_and_valid_values() {
+        let base = serde_json::json!({"accountId":"acct_test", "enabled":true, "concurrencyLimit":null, "weight":1, "groupIds":[]});
+        let parse = |value| serde_json::from_value::<UpdateAccountRequest>(value).unwrap();
+        assert_eq!(parse(base.clone()).platform_icon, None);
+        let mut value = base.clone();
+        value["platformIcon"] = Value::Null;
+        assert_eq!(parse(value).platform_icon, Some(None));
+        for icon in ["openai", "xai", "antigravity"] {
+            let mut value = base.clone();
+            value["platformIcon"] = icon.into();
+            let request = parse(value);
+            assert!(request.validate().is_ok());
+            assert_eq!(request.platform_icon, Some(Some(icon.to_owned())));
+        }
+        for icon in ["OpenAI", " openai", "", "other"] {
+            let mut value = base.clone();
+            value["platformIcon"] = icon.into();
+            assert!(parse(value).validate().is_err());
+        }
+    }
+
+    #[test]
+    fn import_icon_defaults_and_validates() {
+        let mut value =
+            serde_json::json!({"enabled":true, "concurrencyLimit":null, "weight":1, "groupIds":[]});
+        let request: AccountImportSettingsRequest = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(request.platform_icon, None);
+        value["platformIcon"] = "invalid".into();
+        let request: AccountImportSettingsRequest = serde_json::from_value(value).unwrap();
+        assert!(request.validate().is_err());
+    }
 }

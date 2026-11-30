@@ -96,6 +96,12 @@ impl From<AccountsUpdateResult> for BatchUpdatedAccountsData {
     }
 }
 
+pub(super) fn deserialize_optional_nullable_string<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
 fn deserialize_optional_nullable_limit<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Option<u64>>, D::Error> {
@@ -279,6 +285,7 @@ pub struct AccountSummaryView {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountView {
+    pub platform_icon: Option<String>,
     pub quota_limits: gateway_core::account::AccountQuotaLimits,
     pub capabilities: AccountCapabilitiesView,
     pub outbound_proxy_id: Option<String>,

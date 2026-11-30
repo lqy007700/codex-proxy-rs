@@ -123,6 +123,7 @@ async fn account_proxy_binding_is_distinct_from_the_redacted_endpoint() {
             last_error_message: None,
         };
         let mut item = account_page_item(facts, now, "oauth");
+        item.account.platform_icon = Some("xai".to_owned());
         item.account.outbound_proxy_id = proxy_id.map(str::to_owned);
         item.account.outbound_proxy = proxy_url.map(|url| OutboundProxy::parse(url).unwrap());
         item.account.outbound_proxy_enabled = enabled;
@@ -143,6 +144,7 @@ async fn account_proxy_binding_is_distinct_from_the_redacted_endpoint() {
         let body = to_bytes(response.into_body(), 32768).await.unwrap();
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let account = &value["data"]["items"][0];
+        assert_eq!(account["platformIcon"], "xai");
         assert_eq!(account["outboundProxyId"], serde_json::json!(proxy_id));
         assert_eq!(
             account["outboundProxyEndpoint"],
@@ -276,6 +278,7 @@ fn account_page_item(
     AccountPageItem {
         protection_rules: Vec::new(),
         account: AccountRecord {
+            platform_icon: None,
             quota_limits: Default::default(),
             quota_paused: facts.quota_paused,
             model_mappings: Default::default(),

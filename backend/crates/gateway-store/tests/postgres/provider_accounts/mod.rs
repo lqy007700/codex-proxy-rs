@@ -1227,6 +1227,7 @@ async fn terminal_admin_mutations_keep_revision_account_and_audit_atomic() {
     let result = store
         .update_account(
             UpdateAccount {
+                platform_icon: None,
                 model_mappings: Default::default(),
                 scheduling_role: None,
                 display_name: None,
@@ -1322,6 +1323,7 @@ async fn account_fast_mode_persists_and_loads_into_runtime_snapshot() {
         let mutation = store
             .update_account(
                 UpdateAccount {
+                    platform_icon: None,
                     account_id: account_id.to_owned(),
                     display_name: None,
                     fast_mode,
@@ -1381,6 +1383,7 @@ async fn account_proxy_edits_preserve_credentials_and_clear_egress_without_audit
         request_id: "proxy-edit".to_owned(),
     };
     let command = UpdateAccount {
+        platform_icon: None,
         model_mappings: Default::default(),
         scheduling_role: None,
         display_name: None,
@@ -1459,6 +1462,7 @@ async fn account_labels_round_trip_and_survive_import_and_scheduling_updates() {
         request_id: "notes-edit".to_owned(),
     };
     let command = UpdateAccount {
+        platform_icon: None,
         model_mappings: Default::default(),
         scheduling_role: None,
         account_id: "acct_notes".to_owned(),
@@ -1569,6 +1573,7 @@ async fn account_labels_round_trip_and_survive_import_and_scheduling_updates() {
             },
             accounts: vec![account("acct_notes", "notes-user")],
             settings: Some(gateway_admin::model::accounts::AccountImportSettings {
+                platform_icon: None,
                 notes: None,
                 enabled: true,
                 concurrency_limit: None,
@@ -1641,6 +1646,7 @@ async fn invalid_account_notes_roll_back_scheduling_revision_and_audit() {
     let result = admin_account_store(&database.pool)
         .update_account(
             UpdateAccount {
+                platform_icon: None,
                 model_mappings: Default::default(),
                 scheduling_role: None,
                 account_id: "acct_notes".to_owned(),
@@ -2142,6 +2148,7 @@ async fn authorization_create_returns_existing_account_id_when_identity_is_upser
                 )
                 .unwrap(),
                 settings: Some(gateway_admin::model::accounts::AccountImportSettings {
+                    platform_icon: None,
                     notes: Some("  OAuth 新建备注  ".to_owned()),
                     model_access: Default::default(),
                     enabled: false,
@@ -2746,6 +2753,7 @@ async fn credential_rotation_and_settings_share_one_transaction() {
     .await
     .expect("seed group");
     let settings = UpdateAccount {
+        platform_icon: None,
         model_mappings: Default::default(),
         scheduling_role: None,
         account_id: ACCOUNT_ID.to_owned(),
@@ -3489,6 +3497,7 @@ async fn proxy_edit_preserves_an_inflight_token_refresh() {
     admin_account_store(&database.pool)
         .update_account(
             UpdateAccount {
+                platform_icon: None,
                 model_mappings: Default::default(),
                 scheduling_role: None,
                 display_name: None,
@@ -3551,6 +3560,7 @@ async fn account_import_settings_apply_atomically_to_new_and_existing_identities
     .await
     .expect("seed group");
     let settings = AccountImportSettings {
+        platform_icon: None,
         notes: Some("  批量新建\n团队备用  ".to_owned()),
         model_access: Default::default(),
         enabled: false,

@@ -369,6 +369,7 @@ pub(crate) fn context_with_scope(
 
 pub(crate) fn account_record() -> gateway_admin::model::accounts::AccountRecord {
     gateway_admin::model::accounts::AccountRecord {
+        platform_icon: None,
         id: "acct_fixture".into(),
         provider_kind: ProviderKind::new("antigravity").unwrap(),
         groups: vec![],
