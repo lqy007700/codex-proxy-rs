@@ -137,6 +137,7 @@ export interface AccountModelAccess {
 export type FastMode = 'default' | 'enabled' | 'disabled' | 'ultrafast'
 
 export interface Account {
+  platformIcon?: string | null
   quotaLimits: Record<string, number>
   capabilities: AccountCapabilities
   outboundProxyId: string | null

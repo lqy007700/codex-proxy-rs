@@ -500,6 +500,8 @@ export interface UsageInsightsOverviewResponse {
 }
 
 export interface UsageDiagnosticItem {
+  providers: string[]
+  platformIcon: string | null
   key: string
   name: string
   accountPlanType: string | null

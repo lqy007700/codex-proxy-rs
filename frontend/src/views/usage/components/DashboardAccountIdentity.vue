@@ -18,12 +18,12 @@ const displayTitle = computed(() => email.value.split('@')[0] || email.value)
 const secondaryText = computed(() => props.account.authenticationKind === 'api_key'
   ? props.account.notes
   : email.value)
-const normalizedProvider = computed(() => props.account.provider?.trim().toLowerCase() || '')
+const normalizedProvider = computed(() => (props.account.platformIcon || props.account.provider)?.trim().toLowerCase() || '')
 const providerIconComponent = computed(() => normalizedProvider.value
   ? providerIcon(normalizedProvider.value)
   : undefined)
 const authenticationIconComponent = computed(() => authenticationIcon(props.account.authenticationKind))
-const providerLabel = computed(() => formatProviderLabel(props.account.provider, '未知平台'))
+const providerLabel = computed(() => formatProviderLabel(props.account.platformIcon || props.account.provider, '未知平台'))
 
 const authenticationLabel = computed(() => formatAuthenticationLabel(props.account.authenticationKind))
 

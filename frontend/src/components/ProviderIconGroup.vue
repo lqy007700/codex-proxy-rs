@@ -5,6 +5,7 @@ import { authenticationIcon, formatAuthenticationLabel, formatProviderLabel, pro
 const props = withDefaults(
   defineProps<{
     provider?: string | null
+    platformIcon?: string | null
     authenticationKind?: string | null
     size?: 'xs' | 'sm' | 'md'
   }>(),
@@ -13,7 +14,7 @@ const props = withDefaults(
   },
 )
 
-const normalizedProvider = computed(() => (props.provider ?? '').trim().toLowerCase())
+const normalizedProvider = computed(() => (props.platformIcon || props.provider || '').trim().toLowerCase())
 const providerIconComponent = computed(() => normalizedProvider.value
   ? providerIcon(normalizedProvider.value)
   : undefined)
@@ -41,7 +42,7 @@ const iconClass = computed(() => {
     : 'size-4'
 })
 
-const providerLabel = computed(() => formatProviderLabel(props.provider, '未知平台'))
+const providerLabel = computed(() => formatProviderLabel(props.platformIcon || props.provider, '未知平台'))
 
 const authenticationLabel = computed(() => formatAuthenticationLabel(props.authenticationKind))
 </script>

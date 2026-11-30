@@ -117,6 +117,7 @@ function continueToImport() {
             size="sm"
           />
           <ProviderIconGroup
+            :platform-icon="account.platformIcon"
             :provider="account.provider"
             :authentication-kind="account.authenticationKind"
           />

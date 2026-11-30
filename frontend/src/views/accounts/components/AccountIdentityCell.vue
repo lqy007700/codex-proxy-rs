@@ -5,12 +5,13 @@ import { computed } from 'vue'
 
 import AccountPlanBadge from '@/components/account/AccountPlanBadge.vue'
 import { accountCompactIdentityLabel, accountIdentityLabel } from '@/utils/accountIdentity'
+import { formatProviderLabel, providerIcon } from '@/utils/providers'
 import { stablePresetVisualToneClass } from '@/utils/color'
 import AccountFallbackIndicator from './AccountFallbackIndicator.vue'
 import AccountNotesPopover from './AccountNotesPopover.vue'
 
 type AccountIdentity = Pick<Account, 'id' | 'email' | 'planType' | 'planTypeDisplay'>
-  & Partial<Pick<Account, 'accountId' | 'notes' | 'name' | 'displayName' | 'authenticationKind' | 'schedulingRole'>>
+  & Partial<Pick<Account, 'accountId' | 'notes' | 'name' | 'displayName' | 'authenticationKind' | 'schedulingRole' | 'platformIcon'>>
 
 const props = withDefaults(
   defineProps<{
@@ -92,7 +93,8 @@ const avatarToneClass = computed(() => {
       class="inline-flex shrink-0 items-center justify-center rounded-lg font-extrabold"
       :class="[avatarSizeClass, avatarToneClass]"
     >
-      {{ initial }}
+      <component :is="providerIcon(account.platformIcon)" v-if="account.platformIcon" class="size-4" :aria-label="formatProviderLabel(account.platformIcon)" />
+      <template v-else>{{ initial }}</template>
     </span>
     <div class="min-w-0 flex-1">
       <div class="flex min-w-0 items-center gap-2">

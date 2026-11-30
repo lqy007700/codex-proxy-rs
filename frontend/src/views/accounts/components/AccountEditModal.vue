@@ -7,6 +7,7 @@ import type { Account, AccountGroupRef, AccountModelAccess } from '@/api'
 import { ZButton, ZDialog, ZEmpty, ZFormItem, ZInput, ZSegmented, ZTextarea } from '@codex-proxy/ui'
 import AccountPlanBadge from '@/components/account/AccountPlanBadge.vue'
 import HelpPopover from '@/components/HelpPopover.vue'
+import PlatformIconField from '@/components/PlatformIconField.vue'
 import ProviderIconGroup from '@/components/ProviderIconGroup.vue'
 import { isOpenAiApiKeyAccount, isOpenAiOAuthAccount, isXaiApiKeyAccount } from '../utils/upstreamApiKey'
 import AccountApiKeyFields from './AccountApiKeyFields.vue'
@@ -38,6 +39,7 @@ const transportOptions = [
   { label: 'SSE', value: 'http' },
 ]
 const notes = defineModel<string>('notes', { required: true })
+const platformIcon = defineModel<string | null>('platformIcon', { required: true })
 const enabled = defineModel<boolean>('enabled', { required: true })
 const concurrencyLimit = defineModel<string>('concurrencyLimit', { required: true })
 const modelAccess = defineModel<AccountModelAccess | undefined>('modelAccess', { required: true })
@@ -69,12 +71,14 @@ const selectedGroupIds = defineModel<string[]>('selectedGroupIds', { required: t
         <div class="flex shrink-0 items-center gap-3">
           <AccountPlanBadge :authentication-kind="account.authenticationKind" :plan-type="account.planType" :plan-type-display="account.planTypeDisplay" size="sm" />
           <ProviderIconGroup
+            :platform-icon="account.platformIcon"
             :provider="account.provider"
             :authentication-kind="account.authenticationKind"
           />
         </div>
       </div>
 
+      <PlatformIconField v-model="platformIcon" :disabled="saving" />
       <ZFormItem label="显示名称">
         <ZInput v-model="displayName" aria-label="显示名称" placeholder="留空恢复默认显示" :disabled="saving" />
       </ZFormItem>

@@ -53,6 +53,7 @@ interface AccountListParams {
 }
 
 interface AccountUpdateParam {
+  platformIcon?: string | null
   schedulingRole?: AccountSchedulingRole
   connection?: { baseUrl?: string, protocol?: ApiKeyConfiguration['protocol'], transport: ApiKeyConfiguration['transport'], apiKey?: string }
   outboundProxyUrl?: string

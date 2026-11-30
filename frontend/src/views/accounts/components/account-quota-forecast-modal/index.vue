@@ -79,7 +79,7 @@ function handleExplanationKeydown(event: KeyboardEvent) {
       <div class="flex flex-wrap items-center justify-between gap-4">
         <AccountIdentityCell :account="account" show-plan title-mode="email" meta-position="secondary" meta-size="xs" class="max-w-full">
           <template #meta>
-            <ProviderIconGroup :provider="account.provider" size="xs" />
+            <ProviderIconGroup :platform-icon="account.platformIcon" :provider="account.provider" size="xs" />
           </template>
         </AccountIdentityCell>
         <ZSegmented v-model="period" aria-label="预测周期" :options="options" class="w-48" />

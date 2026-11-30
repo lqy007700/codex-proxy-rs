@@ -43,6 +43,7 @@ export interface AccountOAuthStartResponse {
 }
 
 export interface AccountImportSettings {
+  platformIcon?: string | null
   notes?: string
   enabled: boolean
   concurrencyLimit: number | null

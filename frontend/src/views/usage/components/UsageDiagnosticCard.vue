@@ -5,6 +5,7 @@ import { defineTableColumns, ZCard, ZEmpty, ZSegmented, ZTable } from '@codex-pr
 
 import { CornerDownRight } from '@lucide/vue'
 import { computed } from 'vue'
+import ProviderIconGroup from '@/components/ProviderIconGroup.vue'
 import AccountPlanBadge from '@/components/account/AccountPlanBadge.vue'
 import { formatLocalizedCompactNumber as formatCompactNumber, formatDuration, formatPercent, formatUsd } from '@/utils/format'
 
@@ -52,6 +53,9 @@ const diagnosticColumns = computed(() => defineTableColumns<DiagnosticDisplayIte
     kind: 'custom',
     size: dimensionNameSizes[resultDimension.value] ?? 'xl',
   },
+  ...(['model', 'account'].includes(resultDimension.value)
+    ? defineTableColumns<DiagnosticDisplayItem>([{ key: 'providers', label: '平台', kind: 'custom', size: 'sm' }])
+    : []),
   ...(resultDimension.value === 'account'
     ? defineTableColumns<DiagnosticDisplayItem>([
         {
@@ -173,6 +177,14 @@ function diagnosticNameDisplay(name: string) {
               </code>
             </span>
           </div>
+        </template>
+
+        <template #providers="{ row }">
+          <ProviderIconGroup v-if="resultDimension === 'account' && (row.platformIcon || row.providers?.length)" :provider="row.providers?.[0]" :platform-icon="row.platformIcon" size="sm" />
+          <div v-else-if="row.providers?.length" class="flex flex-wrap gap-1">
+            <ProviderIconGroup v-for="provider in row.providers" :key="provider" :provider="provider" size="sm" />
+          </div>
+          <span v-else class="text-z-text-quaternary">—</span>
         </template>
 
         <template #accountPlanType="{ row }">

@@ -21,6 +21,7 @@ export function useAccountEditor(options: {
   const displayName = shallowRef('')
   const fastMode = shallowRef<Account['fastMode']>('default')
   const notes = shallowRef('')
+  const platformIcon = shallowRef<string | null>(null)
   const schedulingEnabled = shallowRef(true)
   const concurrencyLimit = shallowRef('')
   const schedulingRole = shallowRef<Account['schedulingRole']>('regular')
@@ -79,6 +80,7 @@ export function useAccountEditor(options: {
     displayName.value = account.displayName ?? ''
     fastMode.value = account.fastMode ?? 'default'
     notes.value = account.notes ?? ''
+    platformIcon.value = account.platformIcon ?? null
     proxyMode.value = 'preserve'
     proxyId.value = ''
     schedulingRole.value = account.schedulingRole
@@ -140,6 +142,7 @@ export function useAccountEditor(options: {
         || Object.entries(mappings).some(([source, target]) => originalMappings[source] !== target)
       const settings = {
         accountId: account.id,
+        platformIcon: platformIcon.value === (account.platformIcon ?? null) ? undefined : platformIcon.value,
         displayName: nameChanged ? name : undefined,
         fastMode: account.provider === 'openai' && fastMode.value !== (account.fastMode ?? 'default')
           ? fastMode.value
@@ -209,6 +212,7 @@ export function useAccountEditor(options: {
     displayName,
     fastMode,
     notes,
+    platformIcon,
     schedulingEnabled,
     schedulingRole,
     concurrencyLimit,

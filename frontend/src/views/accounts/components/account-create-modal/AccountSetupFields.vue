@@ -2,6 +2,7 @@
 import type { AccountCreateForm } from '../../utils/accountCreate'
 import type { AccountGroupRef } from '@/api'
 import { ZFormItem, ZTextarea } from '@codex-proxy/ui'
+import PlatformIconField from '@/components/PlatformIconField.vue'
 import AccountSettingsFields from '../AccountSettingsFields.vue'
 import AccountProviderChooser from './AccountProviderChooser.vue'
 
@@ -22,6 +23,7 @@ const form = defineModel<AccountCreateForm>({ required: true })
       </legend>
       <AccountProviderChooser v-model="form.source" :disabled="disabled" />
     </fieldset>
+    <PlatformIconField v-model="form.platformIcon" :disabled="disabled" />
     <AccountSettingsFields
       v-model:enabled="form.enabled"
       v-model:concurrency-limit="form.concurrencyLimit"

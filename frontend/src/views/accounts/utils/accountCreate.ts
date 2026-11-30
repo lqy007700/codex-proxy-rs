@@ -12,6 +12,7 @@ export interface AccountCreateForm {
   source: AccountCreateSource | null
   apiKey: ApiKeyAccountForm
   notes: string
+  platformIcon: string | null
   enabled: boolean
   concurrencyLimit: string
   weight: string
@@ -29,6 +30,7 @@ export function emptyAccountCreateForm(): AccountCreateForm {
     source: null,
     apiKey: emptyApiKeyAccountForm(),
     notes: '',
+    platformIcon: null,
     enabled: true,
     concurrencyLimit: '',
     weight: '1',
@@ -81,6 +83,7 @@ export function accountImportSettings(form: AccountCreateForm) {
       ...new Set(form.groupIds),
     ],
     notes: form.notes.trim() || undefined,
+    platformIcon: form.platformIcon,
   }
 }
 

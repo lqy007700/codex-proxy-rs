@@ -224,6 +224,7 @@ const {
   displayName: editingDisplayName,
   fastMode: editingFastMode,
   notes: editingNotes,
+  platformIcon: editingPlatformIcon,
   schedulingEnabled,
   schedulingRole: editingSchedulingRole,
   concurrencyLimit: editingConcurrencyLimit,
@@ -346,6 +347,7 @@ const {
 
             <template #provider="{ row }">
               <ProviderIconGroup
+                :platform-icon="row.platformIcon"
                 :provider="row.provider"
                 :authentication-kind="row.authenticationKind"
               />
@@ -511,6 +513,7 @@ const {
       v-model:api-key="editingApiKey"
       v-model:oauth-transport="editingOAuthTransport"
       v-model:notes="editingNotes"
+      v-model:platform-icon="editingPlatformIcon"
       v-model:enabled="schedulingEnabled"
       v-model:concurrency-limit="editingConcurrencyLimit"
       v-model:weight="editingWeight"
