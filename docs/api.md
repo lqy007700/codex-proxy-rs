@@ -1150,6 +1150,9 @@ config 返回 `{ name, plaintextKey }`，仅读取服务端会话绑定的当前
 账号视图的 `displayName` 是管理员设置的显示名称，默认返回 `null`。更新时省略或传 `null` 保留原值，传空字符串恢复默认显示。
 显示名称去除首尾空白后最多 512 个 UTF-8 字节，且不能包含控制字符
 
+账号视图的 `platformIcon` 可为 `openai`、`xai`、`antigravity` 或 `null`。默认 `null` 时使用所属 Provider 的图标。
+账号更新省略字段保留原值，显式传 `null` 恢复默认图标；导入设置可指定内置图标，省略时沿用账号已有设置
+
 账号列表的 `search` 按字面量包含匹配显示名称、原始名称、邮箱、内部账号 ID 和上游账号／用户 ID，不区分大小写；`%`、`_` 和 `\` 按普通字符处理
 
 OpenAI API Key 账号不主动发现或同步远端额度，账号列表展示本机累计用量。
@@ -2093,6 +2096,7 @@ Redis 操作回执保留 30 天；预览日志在到期 30 天后随新预览按
 | `POST` | `/api/admin/settings/update` | 原子保存运行设置；身份配置按显式提供的 Provider 项更新 |
 | `POST` | `/api/admin/settings/location/detect` | 无请求体，检测网关服务器直连出口的位置，不保存设置 |
 | `POST` | `/api/admin/settings/privacy/preview` | 使用管理员提供的样本预览隐私规则，不保存设置或样本 |
+| `POST` | `/api/admin/settings/prompt-rewrite/preview` | 提交 `{ rule, text }`，返回 `{ matched, output }`，预览不保存规则或样本 |
 | `GET` | `/api/admin/settings/client-downloads/codex-desktop/windows` | 提取 Codex Desktop Windows 离线安装直链；`refresh=true` 强制刷新进程内短缓存 |
 | `GET` | `/api/admin/settings/client-profiles/{provider}` | 读取 `openai` 或 `xai` 的可选配置和 `globalConfiguration` |
 | `POST` | `/api/admin/settings/client-profiles/{provider}/preview` | `{ configuration }`，完整配置对象或 `null`（解析当前通用设置）；使用已加载版本与最近检查时间，不触发上游检查或保存 |
@@ -2122,6 +2126,7 @@ Redis 操作回执保留 30 天；预览日志在到期 30 天后随新预览按
 | [请求位置](#请求位置) | `requestLocationEnabled`、`requestLocation` |
 | OpenAI 路由与连接池 | `openaiRequestSettings`、`openaiWebsocketPool` |
 | [隐私策略](#隐私策略) | `codexPrivacyPolicy` |
+| [提示词改写](#提示词改写) | `promptRewriteRules` |
 | 模型映射 | `modelMappings` |
 | 凭据刷新 | `refreshMarginSeconds`、`refreshConcurrency` |
 | [并发与排队](#并发与排队) | `maxConcurrentPerAccount`、`maxWaitingPerKey`、`maxWaitingPerAccount`、`openaiGuardianReservedConcurrency`、`concurrencyWaitTimeoutSeconds` |
@@ -2134,6 +2139,16 @@ Redis 操作回执保留 30 天；预览日志在到期 30 天后随新预览按
 | [账号错误保护](#账号错误保护) | `accountErrorProtection` |
 | [账号预热](#账号预热) | `accountWarmupEnabled`、`accountWarmupCron`、`accountWarmupModel` |
 | [主动额度重置卡](#主动额度重置卡) | `resetCreditLeadMinutes`、`resetCreditMaxWeeklyRemainingPercent` |
+
+### 提示词改写
+
+`promptRewriteRules` 是有序规则数组，默认空。更新设置时省略字段保留当前值，提交空数组清除全部规则。
+每条规则包含 `name`、`providers`、`matchMode`、`pattern` 和 `replacement`。
+`providers` 留空适用于所有 Provider，`matchMode` 支持 `prefix` 和 `regex`，两种方式均从文本开头匹配。
+正则替换支持捕获组，空替换删除命中前缀，首条匹配规则生效
+
+网关按本次尝试所选 Provider 处理请求的首条系统文本，支持 Responses、Chat Completions、Messages 和 GenAI 的相应字段。
+支持的输入计数路径使用相同匹配规则。原生增量续接继续使用已有上下文
 
 ### 历史保留
 
@@ -2806,6 +2821,7 @@ OpenAI 优先采用服务端 `openai-model` / `x-openai-model` 报告（流内�
 已恢复记录、客户端取消与调用方错误不计入，进行中不参与比例；调用方错误仅指失败终态的 4xx，不含取消请求的 499
 无有效样本时，成功率与错误率返回 `null`，趋势线保留断点；账号与健康时间线使用百分数，洞察接口使用 0 到 1 的比例
 请求健康保留各终态的独立计数，热点诊断的 `errorCount`、`errorRate` 使用相同口径，中间尝试失败不重复计入
+模型热点的 `providers` 来自当前查询范围内的请求观测，账号热点的 `platformIcon` 是账号配置的图标标识，未设置或账号已删除时返回 `null`
 `completionRate` 表示成功或失败终态占总请求的比例，`nonCompletionCount`、`nonCompletionRate` 表示取消与未完成的数量及其占总请求的比例
 健康时间线以 15 分钟分桶，可用性不低于 95% 且有效样本不少于 10 个时显示稳定
 没有成功且服务失败与未完成合计不少于 3 个时显示不可达，其他不足 10 个有效样本的时段显示低样本

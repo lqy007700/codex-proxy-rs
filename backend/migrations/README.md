@@ -91,6 +91,9 @@ sha256sum --check --strict .frozen-sha256
 
 `0066_newapi_token_affinity_initial_account.sql` 为规则增加可选源账号，既有规则默认不限制首次账号。缺少首次账号记录的活动绑定遇到带源账号条件的规则时等待绑定 TTL 到期后重新判定
 
+`0067_prompt_rewrite_rules.sql` 保存按顺序应用的提示词改写规则，既有设置默认空数组。
+`0068_account_platform_icons.sql` 保存可选账号图标，既有账号默认沿用所属 Provider 图标
+
 升级前停止写入并制作一致性备份。应用迁移后，旧二进制可能因迁移清单或数据合同拒绝启动，
 不能把替换二进制视为完整回退，也不能修改 checksum 或删除迁移记录绕过检查。
 需要回退时恢复匹配应用版本与数据库备份；恢复流量后产生的数据需另行处理，优先评估前向修复

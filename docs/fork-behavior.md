@@ -278,6 +278,7 @@ Key 用量页的错误范围仅包含失败与未完成，不能将两类页面�
 | `0043_cpr_link.sql` | 历史保留列与 8 MiB 账号额度 JSON 上限，兼容约束见 [升级与回退](../backend/migrations/README.md#升级与回退) |
 | `0044_retry_after_wait_limit.sql` | 单次上游建议等待上限，默认 240 秒 |
 | `0065_newapi_token_affinity.sql`、`0066_newapi_token_affinity_initial_account.sql` | New API Token 切换规则与首次账号条件，上游同编号迁移不能覆盖 |
+| `0067_prompt_rewrite_rules.sql`、`0068_account_platform_icons.sql` | 提示词改写规则与账号图标，沿用本发行线的编号 |
 
 实际文件和冻结摘要见[迁移目录](../backend/migrations/README.md#冻结规则)。
 业务备份沿用当前精简归档合同；下载已有 PostgreSQL custom 归档时保留 `.dump` 扩展，不将其误标为 `.sql.gz`。
