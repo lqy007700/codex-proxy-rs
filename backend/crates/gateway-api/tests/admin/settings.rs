@@ -616,6 +616,7 @@ fn settings_response_should_cover_the_full_runtime_settings_contract() {
                 "updatedAt": "2026-08-02T10:30:00Z",
                 "updatedAtDisplay": "2026-08-02 18:30:00"
     });
+    expected["promptRewriteRules"] = json!([]);
     expected["recoveryAttempts"] = json!(4);
     expected["recoveryRotationAttempts"] = json!(1);
     expected["maxRetryAfterSeconds"] = json!(240);
