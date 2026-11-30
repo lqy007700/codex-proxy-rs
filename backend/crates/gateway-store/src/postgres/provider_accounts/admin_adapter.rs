@@ -768,6 +768,9 @@ impl AccountStore for PgAdminAccountStore {
         if command.notes.is_some() {
             changed_fields.push("notes".to_owned());
         }
+        if command.platform_icon.is_some() {
+            changed_fields.push("platform_icon".to_owned());
+        }
         let config_revision = self
             .accounts
             .batch_update_provider_accounts_admin(BatchUpdateProviderAccountsAdmin {
@@ -775,6 +778,7 @@ impl AccountStore for PgAdminAccountStore {
                 pauses: Default::default(),
                 quota_limits: None,
                 display_name: command.display_name,
+                platform_icon: command.platform_icon,
                 fast_mode: command.fast_mode,
                 notes: command.notes,
                 allow_credits: None,
@@ -892,6 +896,7 @@ impl AccountStore for PgAdminAccountStore {
                 pauses,
                 quota_limits: command.quota_limits,
                 display_name: None,
+                platform_icon: None,
                 fast_mode: None,
                 notes: None,
                 allow_credits: command.allow_credits,

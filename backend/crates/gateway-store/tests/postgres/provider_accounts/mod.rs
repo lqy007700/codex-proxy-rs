@@ -2678,6 +2678,7 @@ async fn provider_account_admin_mutations_are_scoped_audited_and_atomic() {
             scheduling_role: None,
             allow_credits: None,
             display_name: None,
+            platform_icon: None,
             fast_mode: None,
             notes: None,
             model_access: Default::default(),

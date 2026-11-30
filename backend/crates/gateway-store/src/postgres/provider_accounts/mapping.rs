@@ -26,6 +26,7 @@ pub(crate) fn admin_account_record(
         groups: Vec::new(),
         name: summary.name,
         display_name: summary.display_name,
+        platform_icon: summary.platform_icon,
         fast_mode: summary.fast_mode,
         notes: summary.notes,
         email: summary.email,

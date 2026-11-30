@@ -100,7 +100,7 @@ impl PgProviderAccountRepository {
         account_ids: Option<&[&str]>,
     ) -> StoreResult<Vec<ProviderAccountSummary>> {
         let mut query = sqlx::QueryBuilder::<Postgres>::new(
-            "select coalesce(proxy_enabled, true) as outbound_proxy_enabled, coalesce(max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone, outbound_proxy_id, outbound_proxy_url, id, provider_kind, name, display_name, fast_mode, notes, email, upstream_user_id,
+            "select coalesce(proxy_enabled, true) as outbound_proxy_enabled, coalesce(max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, auto_location, detected_location_json, location_country, location_region, location_city, location_timezone, outbound_proxy_id, outbound_proxy_url, id, provider_kind, name, display_name, platform_icon, fast_mode, notes, email, upstream_user_id,
                     upstream_account_id, plan_type, authentication_kind, credential_revision, has_refresh_token,
                     access_token_expires_at, next_refresh_at, enabled, quota_limits, quota_paused, concurrency_limit, weight, scheduling_role, model_access_json, model_mappings_json, allow_credits, credential_state,
                     credential_observed_at, quota_access_state, quota_evidence,
@@ -545,6 +545,7 @@ impl ProviderAccountAdminRepository for PgProviderAccountRepository {
                 &mut transaction,
                 &command.account_ids,
                 command.display_name.as_deref(),
+                command.platform_icon.as_ref().map(|icon| icon.as_deref()),
                 command.notes.as_deref(),
                 command.fast_mode,
             )
@@ -638,23 +639,27 @@ async fn update_provider_account_preferences_in_transaction(
     transaction: &mut Transaction<'_, Postgres>,
     account_ids: &[String],
     display_name: Option<&str>,
+    platform_icon: Option<Option<&str>>,
     notes: Option<&str>,
     fast_mode: Option<gateway_core::account::FastMode>,
 ) -> StoreResult<()> {
-    if display_name.is_none() && notes.is_none() && fast_mode.is_none() {
+    if display_name.is_none() && platform_icon.is_none() && notes.is_none() && fast_mode.is_none() {
         return Ok(());
     }
     sqlx::query(
         "update provider_accounts
          set display_name = case when $2::text is null then display_name else nullif($2, '') end,
              notes = case when $3::text is null then notes else nullif($3, '') end,
-             fast_mode = coalesce($4, fast_mode)
+             fast_mode = coalesce($4, fast_mode),
+             platform_icon = case when $5 then $6 else platform_icon end
          where id = any($1::text[])",
     )
     .bind(account_ids)
     .bind(display_name.map(str::trim))
     .bind(notes.map(str::trim))
     .bind(fast_mode.map(gateway_core::account::FastMode::as_str))
+    .bind(platform_icon.is_some())
+    .bind(platform_icon.flatten())
     .execute(&mut **transaction)
     .await
     .map_err(|source| postgres_unavailable("update provider account preferences", source))?;
@@ -1151,6 +1156,7 @@ pub(super) async fn import_provider_accounts_in_transaction(
             transaction,
             &unique_ids,
             None,
+            settings.platform_icon.as_deref().map(Some),
             settings.notes.as_deref(),
             None,
         )
@@ -1229,6 +1235,7 @@ pub(super) async fn rotate_provider_account_admin_in_transaction(
             transaction,
             ids,
             settings.display_name.as_deref(),
+            settings.platform_icon.as_ref().map(|icon| icon.as_deref()),
             settings.notes.as_deref(),
             settings.fast_mode,
         )
