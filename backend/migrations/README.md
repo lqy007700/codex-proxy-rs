@@ -94,6 +94,8 @@ sha256sum --check --strict .frozen-sha256
 `0067_prompt_rewrite_rules.sql` 保存按顺序应用的提示词改写规则，既有设置默认空数组。
 `0068_account_platform_icons.sql` 保存可选账号图标，既有账号默认沿用所属 Provider 图标
 
+上游 `v3.60.4` 的 `0053_openai_request_defaults.sql` 与本发行线的 `0053_account_warmup_cron.sql` 编号相同、校验和不同。已有本发行线迁移记录的数据库应继续使用本发行线的镜像
+
 升级前停止写入并制作一致性备份。应用迁移后，旧二进制可能因迁移清单或数据合同拒绝启动，
 不能把替换二进制视为完整回退，也不能修改 checksum 或删除迁移记录绕过检查。
 需要回退时恢复匹配应用版本与数据库备份；恢复流量后产生的数据需另行处理，优先评估前向修复

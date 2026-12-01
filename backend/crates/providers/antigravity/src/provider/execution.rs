@@ -122,6 +122,7 @@ impl AntigravityProvider {
                     _ => return Err(unsent(Kind::Unsupported)),
                 };
                 let body = operation.middleware_body().map_err(|_| unsent(Kind::InvalidRequest))?;
+                let translated = translator.is_some();
                 let events = async_stream::try_stream! {
                     if cancellation.is_cancelled() {
                         Err(unsent(Kind::Cancelled))?;
@@ -146,7 +147,13 @@ impl AntigravityProvider {
                                 // 固定探测使用该账号实际授权的项目，包括尚无公开目录的停用账号
                                 Project::Discover => resource.account_info(token).await?.project,
                             };
-                            let mode = if search { crate::transport::GenerateMode::WebSearch } else { crate::transport::GenerateMode::from(stream) };
+                            use crate::transport::GenerateMode;
+                            let mode = match (search, translated, stream) {
+                                (true, _, _) => GenerateMode::WebSearch,
+                                (false, true, true) => GenerateMode::TranslatedStream,
+                                (false, true, false) => GenerateMode::TranslatedJson,
+                                (false, false, stream) => GenerateMode::from(stream),
+                            };
                             resource.generate_with_credits(&project, model.as_str(), token, &body, mode, &headers, selected.account.allow_credits()).await
                         } => response,
                     };

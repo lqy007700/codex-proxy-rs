@@ -8,7 +8,7 @@ use gateway_core::{
 use reqwest::{Client, Response};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{json, value::RawValue};
-use std::{collections::BTreeMap, time::Duration};
+use std::{borrow::Cow, collections::BTreeMap, time::Duration};
 use url::Url;
 
 use super::failure::{network, sent, successful, unsent};
@@ -98,6 +98,8 @@ impl Model {
 pub(crate) enum GenerateMode {
     Json,
     Stream,
+    TranslatedJson,
+    TranslatedStream,
     WebSearch,
 }
 
@@ -116,7 +118,7 @@ pub(crate) struct CloudCodeClient {
 #[derive(Serialize)]
 struct RequestBody<'a> {
     #[serde(flatten)]
-    fields: BTreeMap<String, &'a RawValue>,
+    fields: BTreeMap<String, Cow<'a, RawValue>>,
     #[serde(rename = "systemInstruction")]
     system_instruction: SystemInstruction<'a>,
 }
@@ -261,8 +263,24 @@ impl CloudCodeClient {
             request: RequestBody<'a>,
         }
         let web_search = mode == GenerateMode::WebSearch;
-        let request = self.request_body(body, web_search)?;
-        let (send, media) = if mode == GenerateMode::Stream {
+        let mut request = self.request_body(body, web_search)?;
+        if matches!(mode, GenerateMode::Json | GenerateMode::Stream)
+            && let Some(contents) = request.fields.get_mut("contents")
+        {
+            let invalid = |error| unsent(Kind::InvalidRequest).with_source(error);
+            if let super::json::Edit::Replace(history) =
+                super::signatures::prepare_contents(contents, Some(model)).map_err(invalid)?
+            {
+                *contents = Cow::Owned(history);
+            }
+            if model.starts_with("claude-")
+                && let Some(history) = super::tool_ids::repair(contents).map_err(invalid)?
+            {
+                *contents = Cow::Owned(history);
+            }
+        }
+        let (send, media) = if matches!(mode, GenerateMode::Stream | GenerateMode::TranslatedStream)
+        {
             (
                 self.post("streamGenerateContent", token)
                     .query(&[("alt", "sse")]),
@@ -343,7 +361,10 @@ impl CloudCodeClient {
             }
         }
         Ok(RequestBody {
-            fields,
+            fields: fields
+                .into_iter()
+                .map(|(name, value)| (name, Cow::Borrowed(value)))
+                .collect(),
             system_instruction: SystemInstruction { parts, metadata },
         })
     }
