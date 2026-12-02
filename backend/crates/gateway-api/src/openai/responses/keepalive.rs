@@ -2,13 +2,16 @@
 
 use axum::{
     body::{Body, to_bytes},
-    http::header,
     response::Response,
 };
 use gateway_core::engine::execution::ResponseCommit;
-use gateway_protocol::openai::sse::{
-    DONE_SSE_FRAME, encode_sse_event, response_failed_sse_data_from_error_event,
-    response_failed_sse_data_with_id,
+use gateway_protocol::openai::{
+    RETRY_AFTER_HEADERS,
+    events::error_event_header,
+    sse::{
+        DONE_SSE_FRAME, encode_sse_event, response_failed_sse_data_from_error_event,
+        response_failed_sse_data_with_id,
+    },
 };
 use serde_json::Value;
 use std::future::Future;
@@ -26,11 +29,13 @@ pub(in crate::openai) async fn response(
 
 async fn stream_failure(response: Response) -> Body {
     let status = response.status();
-    let retry_after = response
-        .headers()
-        .get(header::RETRY_AFTER)
-        .and_then(|value| value.to_str().ok())
-        .map(ToOwned::to_owned);
+    let retry_headers = RETRY_AFTER_HEADERS
+        .into_iter()
+        .filter_map(|name| {
+            let value = response.headers().get(name)?.to_str().ok()?;
+            Some((name, value.to_owned()))
+        })
+        .collect::<Vec<_>>();
     let bytes = to_bytes(response.into_body(), usize::MAX)
         .await
         .unwrap_or_default();
@@ -56,16 +61,14 @@ async fn stream_failure(response: Response) -> Body {
             )
         });
     // HTTP 头已提交，按官方 SSE 错误合同保留允许下发的重试建议
-    if let Some(retry_after) = retry_after
-        && let Some(error) = data["response"]["error"].as_object_mut()
-        && let Some(headers) = error
-            .entry("headers")
-            .or_insert_with(|| serde_json::json!({}))
-            .as_object_mut()
-    {
-        headers
-            .entry("retry-after")
-            .or_insert(Value::String(retry_after));
+    let error = &mut data["response"]["error"];
+    for (name, value) in retry_headers {
+        if error_event_header(error, name).is_none() {
+            if !error["headers"].is_object() {
+                error["headers"] = serde_json::json!({});
+            }
+            error["headers"][name] = Value::String(value);
+        }
     }
     let mut event = encode_sse_event("response.failed", &data.to_string());
     event.push_str(DONE_SSE_FRAME);

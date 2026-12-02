@@ -1,6 +1,7 @@
 //! 账号额度窗口预热与完成事件校验
 
 use super::*;
+use crate::transport::CodexRateLimitObservation;
 
 enum WarmupDecision<'a> {
     Ready,
@@ -251,30 +252,28 @@ impl CodexCredentialQuotaService {
                     .await
                     .map_err(|_| "request_rejected")?;
                 let terminal = consume_warmup_sse(&mut response).await;
-                let rate_limit_updates = match response.rate_limit_updates.as_ref() {
-                    Some(updates) => std::mem::take(&mut *updates.lock().await),
-                    None => Vec::new(),
-                };
-                Ok::<_, &'static str>((terminal, response.rate_limit_headers, rate_limit_updates))
+                let mut observations = CodexRateLimitObservation::from_headers(
+                    &response.rate_limit_headers,
+                    response.diagnostics.headers_observed_at,
+                )
+                .into_iter()
+                .collect::<Vec<_>>();
+                if let Some(updates) = response.rate_limit_updates.as_ref() {
+                    observations.append(&mut *updates.lock().await);
+                }
+                Ok::<_, &'static str>((terminal, observations))
             })
             .await;
             match attempt {
-                Ok(Ok((terminal, headers, rate_limit_updates))) => {
+                Ok(Ok((terminal, observations))) => {
                     match terminal {
                         Ok(()) => {
                             // 被动额度同步会把成功请求的窗口事实标为可用，失败流不能复用该结论
-                            if !headers.is_empty()
-                                && let Err(error) =
-                                    self.synchronize_passive_headers(&account, &headers).await
+                            if let Err(error) = self
+                                .synchronize_passive_observations(&account, &observations)
+                                .await
                             {
-                                tracing::warn!(account_id = %account.id(), error = %error, "OpenAI warmup rate-limit header sync failed");
-                            }
-                            if !rate_limit_updates.is_empty()
-                                && let Err(error) = self
-                                    .synchronize_passive_rate_limits(&account, &rate_limit_updates)
-                                    .await
-                            {
-                                tracing::warn!(account_id = %account.id(), error = %error, "OpenAI warmup rate-limit event sync failed");
+                                tracing::warn!(account_id = %account.id(), error = %error, "OpenAI warmup rate-limit sync failed");
                             }
                             summary.warmed_up += 1;
                             tracing::info!(

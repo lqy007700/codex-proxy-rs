@@ -11,6 +11,7 @@ use gateway_core::{
     error::ProviderErrorKind,
     policy::{ClientVersionRejection, CodexClientKind},
 };
+use gateway_protocol::openai::{RETRY_AFTER_HEADERS, events::error_event_header};
 use serde_json::{Value, json};
 
 pub use gateway_core::engine::execution::gateway_error_from_engine;
@@ -155,6 +156,15 @@ pub fn engine_error_response(error: &EngineError) -> Response {
                 continue;
             };
             response.headers_mut().append(name, value);
+        }
+        if !suppress_retry_after && let Some(body) = body.as_ref() {
+            for name in RETRY_AFTER_HEADERS {
+                if !response.headers().contains_key(name)
+                    && let Some(value) = error_event_header(body, name)
+                {
+                    response.headers_mut().insert(name, value);
+                }
+            }
         }
         if !response.headers().contains_key("x-request-id")
             && !response.headers().contains_key("x-oai-request-id")

@@ -82,7 +82,9 @@ pub(crate) fn client_error_code(code: &str) -> &str {
 }
 
 pub(crate) fn is_retry_after_header(name: &str) -> bool {
-    name.eq_ignore_ascii_case("retry-after") || name.eq_ignore_ascii_case("retry-after-ms")
+    gateway_protocol::openai::RETRY_AFTER_HEADERS
+        .iter()
+        .any(|header| name.eq_ignore_ascii_case(header))
 }
 
 /// 为 HTTP 错误或流内失败保留原有字段，仅投影客户端需要的重试信号

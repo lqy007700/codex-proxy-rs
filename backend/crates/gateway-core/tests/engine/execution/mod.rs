@@ -2715,7 +2715,9 @@ fn probe_failures_should_be_observable_without_a_model_request_row() {
     );
     assert_eq!(
         upstream.body(),
-        &Bytes::from_static(br#"{"error":{"message":"source upstream failure"}}"#),
+        Some(&Bytes::from_static(
+            br#"{"error":{"message":"source upstream failure"}}"#
+        )),
     );
     assert!(!format!("{error:?}").contains("source upstream failure"));
     assert!(!store.touched.load(Ordering::SeqCst));

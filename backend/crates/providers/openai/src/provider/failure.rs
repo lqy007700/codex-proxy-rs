@@ -51,6 +51,7 @@ pub(super) struct MappedProviderFailure {
     pub(super) set_cookie_headers: Vec<String>,
     pub(super) response_origin: Option<Url>,
     pub(super) rate_limit_headers: Vec<(String, String)>,
+    pub(super) headers_observed_at: Option<std::time::SystemTime>,
     pub(super) observation: Option<ProviderResponseObservation>,
     pub(super) capture_response_cookies: bool,
 }
@@ -67,6 +68,7 @@ impl MappedProviderFailure {
             set_cookie_headers: Vec::new(),
             response_origin: None,
             rate_limit_headers: Vec::new(),
+            headers_observed_at: None,
             observation: None,
             capture_response_cookies: false,
         }
@@ -337,7 +339,13 @@ pub(super) async fn apply_failure(
     if !context.allows_account_state_mutation {
         return;
     }
-    synchronize_passive_quota_headers(context.quota, account, &failure.rate_limit_headers).await;
+    synchronize_passive_quota_headers(
+        context.quota,
+        account,
+        &failure.rate_limit_headers,
+        failure.headers_observed_at,
+    )
+    .await;
     if failure.model_unsupported
         && let Some(model) = context.upstream_model
         && let Err(error) = context
@@ -1668,6 +1676,7 @@ pub(super) fn map_upstream_failure(
         set_cookie_headers: failure.set_cookie_headers,
         response_origin: failure.response_origin,
         rate_limit_headers: failure.rate_limit_headers,
+        headers_observed_at: failure.headers_observed_at,
         observation,
         capture_response_cookies: !matches!(
             category,

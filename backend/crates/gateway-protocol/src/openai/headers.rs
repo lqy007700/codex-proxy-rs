@@ -1,5 +1,8 @@
 //! OpenAI 头部的传输边界与重试时间解析
 
+/// 可交付给客户端的秒级与毫秒级重试等待头
+pub const RETRY_AFTER_HEADERS: [&str; 2] = ["retry-after", "retry-after-ms"];
+
 /// 解析 HTTP 和流内错误共用的 Retry-After，保留零延迟并向上取整剩余秒数
 pub fn parse_retry_after_seconds(value: &str) -> Option<u64> {
     let now = std::time::SystemTime::now();

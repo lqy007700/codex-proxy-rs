@@ -1,6 +1,7 @@
 //! OpenAI 请求、响应与 transport 观测事实归一化
 
 use super::*;
+use crate::transport::CodexRateLimitObservation;
 
 pub(super) fn endpoint_requested_model(
     payload: &gateway_core::operation::RawJsonPayload,
@@ -43,21 +44,26 @@ pub(super) struct OpenAiResponseObservationState {
 }
 
 pub(super) struct OpenAiPassiveQuotaObservation {
-    rate_limits: Vec<ParsedRateLimits>,
+    rate_limits: Vec<CodexRateLimitObservation>,
 }
 
 impl OpenAiPassiveQuotaObservation {
-    pub(super) fn new(headers: Vec<(String, String)>) -> Self {
+    pub(super) fn new(
+        headers: &[(String, String)],
+        observed_at: Option<std::time::SystemTime>,
+    ) -> Self {
         Self {
-            rate_limits: parse_rate_limit_headers(&headers).into_iter().collect(),
+            rate_limits: CodexRateLimitObservation::from_headers(headers, observed_at)
+                .into_iter()
+                .collect(),
         }
     }
 
-    pub(super) fn observe(&mut self, updates: &[ParsedRateLimits]) {
+    pub(super) fn observe(&mut self, updates: &[CodexRateLimitObservation]) {
         self.rate_limits.extend_from_slice(updates);
     }
 
-    pub(super) fn rate_limits(&self) -> &[ParsedRateLimits] {
+    pub(super) fn rate_limits(&self) -> &[CodexRateLimitObservation] {
         &self.rate_limits
     }
 }
@@ -523,17 +529,19 @@ pub(super) fn insert_first_timing(target: &mut Option<u64>, started_at: Instant)
 
 pub(super) async fn take_rate_limit_updates(
     updates: Option<&CodexRateLimitUpdates>,
-) -> Vec<ParsedRateLimits> {
+) -> Vec<CodexRateLimitObservation> {
     let Some(updates) = updates else {
         return Vec::new();
     };
     std::mem::take(&mut *updates.lock().await)
 }
 
-pub(super) fn rate_limit_update_headers(updates: &[ParsedRateLimits]) -> Vec<(String, String)> {
+pub(super) fn rate_limit_update_headers(
+    updates: &[CodexRateLimitObservation],
+) -> Vec<(String, String)> {
     updates
         .iter()
-        .flat_map(rate_limits_to_header_pairs)
+        .flat_map(|observation| rate_limits_to_header_pairs(&observation.rate_limits))
         .collect()
 }
 
@@ -562,13 +570,13 @@ pub(super) fn terminal_response_is_incomplete(events: &[ProviderEvent]) -> bool 
 pub(super) async fn synchronize_passive_quota(
     quota: &CodexCredentialQuotaService,
     account: &ProviderAccount,
-    rate_limits: &[ParsedRateLimits],
+    rate_limits: &[CodexRateLimitObservation],
 ) {
     if rate_limits.is_empty() {
         return;
     }
     if let Err(error) = quota
-        .synchronize_passive_rate_limits(account, rate_limits)
+        .synchronize_passive_observations(account, rate_limits)
         .await
     {
         tracing::warn!(
@@ -583,11 +591,11 @@ pub(super) async fn synchronize_passive_quota_headers(
     quota: &CodexCredentialQuotaService,
     account: &ProviderAccount,
     headers: &[(String, String)],
+    observed_at: Option<std::time::SystemTime>,
 ) {
-    let Some(rate_limits) = parse_rate_limit_headers(headers) else {
-        return;
-    };
-    synchronize_passive_quota(quota, account, std::slice::from_ref(&rate_limits)).await;
+    if let Some(observation) = CodexRateLimitObservation::from_headers(headers, observed_at) {
+        synchronize_passive_quota(quota, account, std::slice::from_ref(&observation)).await;
+    }
 }
 
 pub(super) const fn actual_transport_name(transport: CodexBackendTransport) -> &'static str {

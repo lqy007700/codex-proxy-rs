@@ -886,7 +886,8 @@ credential 与 quota 是两组独立事实：credential refresh 不等于 quota 
   手工和后台 credential refresh 仍不隐式刷新 quota
 - quota refresh、正常推理返回的 rate-limit headers 和后台健康任务汇入同一额度事实；套餐只用于展示与
   目录 cache 隔离，不创建套餐专属状态机。
-  OpenAI Provider 将其中明确的套餐变更与额度原子提交，共用凭据版本和观察时间保护；
+  OpenAI Provider 在响应头或流内额度事件到达时记录观测时间，合并及冲突重读均排除不晚于已保存快照的事实。
+  明确的套餐变更与额度原子提交，共用凭据版本和观察时间保护；
   空值及 `unknown` 不覆盖套餐，同族泛化值保留具体子类型。Token 刷新保留提交时的账号资料
 
 OpenAI Provider 的额度快照统一解释点数可用性，主动查询、耗尽恢复与失败后回读复用同一规则。

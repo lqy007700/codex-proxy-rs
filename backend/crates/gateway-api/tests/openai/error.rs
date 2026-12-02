@@ -19,7 +19,7 @@ async fn ordinary_upstream_rejections_preserve_status_body_and_client_retry_advi
     use gateway_core::error::ClientVisibleUpstreamResponse;
     use gateway_core::event::ProviderResponseHeader;
 
-    let body = Bytes::from_static(br#"{ "error":{"code":"Vendor.Future.v2","type":"server_error","message":"original failure","future":9007199254740993} }"#);
+    let body = Bytes::from_static(br#"{ "error":{"code":"Vendor.Future.v2","type":"server_error","message":"original failure","future":9007199254740993,"headers":{"Retry-After":"32","retry-after-ms":17000,"x-ignored":"drop"}} }"#);
     for status in [400, 409, 500, 503, 504] {
         let error = EngineError::Provider(
             ProviderError::new(ProviderErrorKind::Unavailable, UpstreamSendState::NotSent)
@@ -43,6 +43,8 @@ async fn ordinary_upstream_rejections_preserve_status_body_and_client_retry_advi
             "application/problem+json"
         );
         assert_eq!(response.headers()["retry-after"], "17");
+        assert_eq!(response.headers()["retry-after-ms"], "17000");
+        assert!(!response.headers().contains_key("x-ignored"));
         assert_eq!(to_bytes(response.into_body(), 4096).await.unwrap(), body);
     }
 }

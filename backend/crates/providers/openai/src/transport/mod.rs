@@ -71,7 +71,7 @@ pub use self::{
         CodexRateLimitResetCredit, CodexRateLimitResetCredits,
         CodexRateLimitResetCreditsConsumeResult, MAX_CODEX_RESET_CREDITS_BODY_BYTES,
     },
-    response_meta::CodexResponseMetadata,
+    response_meta::{CodexRateLimitObservation, CodexResponseMetadata},
     usage::{
         MAX_CODEX_USAGE_BODY_BYTES, OpenAiBillingUsage, openai_billing_breakdown,
         openai_billing_breakdown_with_override,

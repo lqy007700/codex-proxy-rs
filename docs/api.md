@@ -836,7 +836,7 @@ HTTP 瞬时建连失败（含 TLS 握手 EOF），或 WebSocket 新请求在发�
 `/v1/responses` 流式请求尚未发出数据或心跳时，若上游 WS `error` 明确返回 400，
 且网关判定为普通请求参数错误，客户端收到 HTTP 400 和原始 `error` 对象。
 已发出数据或心跳时，同一错误通过 SSE `response.failed` 和 `[DONE]` 结束。
-上游 WS `error` 转为 SSE `response.failed` 时，事件级的有效 `Retry-After` 同时放入
+上游 WS `error` 转为 SSE `response.failed` 时，事件级的有效 `Retry-After` 和 `retry-after-ms` 同时放入
 `response.error.headers`，供客户端读取；错误对象已有有效重试头时优先保留
 
 Responses 的 HTTP/SSE 与 WebSocket 按顺序即时交付正常事件，不暂存前导等待后续输出。
@@ -850,7 +850,7 @@ Responses 的 HTTP/SSE 与 WebSocket 按顺序即时交付正常事件，不暂�
 WebSocket 独立 Ping 保活；上游 WS 每 25 秒发送 Ping 并回复 Pong，Ping/Pong 不跨段转发，也不转换为 SSE 事件；Responses HTTP 流式请求完成准入后，执行仍在等待且连续 15 秒无输出时提交 `200`
 和 SSE 注释心跳，此后的等待继续每 15 秒保活，包括请求中间件等待和上游尚未返回事件。
 首次心跳前仍保留最终 HTTP 状态与响应头；心跳发出后发生的失败使用 `response.failed` 和 `[DONE]`，
-后续取得的上游响应头无法再补发，`Retry-After` 转入流内错误的 `response.error.headers`。
+后续取得的重试等待头转入流内错误的 `response.error.headers`。
 心跳不代表业务输出，不关闭已有的安全重试窗口。
 SSE 注释和 WebSocket Ping/Pong 不重置官方 Codex 客户端的事件空闲超时，
 其 `stream_idle_timeout_ms` 默认是 300 秒；长请求需持续收到真实事件，
@@ -902,7 +902,8 @@ M 为 0 时直接进入保底；换号后不重新获得 N 次预算。N 与 M �
 有界重试。Provider 已确认容量不足的初始失败，即使没有这两个错误码，也返回 `503`。
 SSE/WS 的 `response.failed` 保留原消息、响应 ID 与其他业务字段；客户端无法消费的裸 `error`
 继续按现有规则投影为 `response.failed`。容量错误的 `Retry-After`、`retry-after-ms` 从响应头及错误事件的
-headers 中移除，避免客户端再次等待旧账号；关联 ID 等其他响应头保留，其他错误码不受影响。
+headers 中移除，避免客户端再次等待旧账号；关联 ID 等其他响应头保留。
+普通初始错误的 HTTP 与 WS 包装可从错误正文补齐缺少的等待头，已有响应头优先
 内部上游状态、等待提示、错误码、原始事件及计量事实保持不变；已开始输出的请求由
 客户端决定如何恢复，代理不因此重放已提交的请求。
 `flex_unavailable` 是当前请求的终止拒绝，保留原始错误，不自动重试、切换传输或冷却账号
@@ -1451,8 +1452,9 @@ OAuth 等待回调期间不持有保护；提交仍拒绝已删除或连接配�
   `unreachable` 表示无法连接代理端点，`tunnel_failed` 表示代理隧道协商失败。
   `check_proxy` 表示本次使用代理且建连失败，不能据此判定故障在代理；无提示时为 `null`
 - `sendState` 为 `not_sent`、`sent`、`ambiguous`，非 Provider 错误为 `null`
-- `error`、`providerErrorCode`、`providerErrorType`、`upstreamStatus`、`upstreamContentType` 和
-  `upstreamBody` 是实际捕获的原始诊断字段；缺失时为 `null`，不会由本地猜测或翻译
+- `upstreamStatus` 可单独返回；`upstreamContentType` 和 `upstreamBody` 取自可展示的上游响应，缺失时为 `null`
+- Antigravity 的 `providerErrorCode` 取 Google ErrorInfo 的 `reason`，`providerErrorType` 取 Google 的 `status`。
+  `error` 优先使用可安全展示的上游消息，缺失时使用网关提示。连接测试省略 Google 验证链接
 
 ### 降智测试
 

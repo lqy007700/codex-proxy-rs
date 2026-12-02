@@ -39,5 +39,6 @@ pub use guardian::{
     codex_guardian_role,
 };
 pub use headers::{
-    is_transport_managed_request_header, parse_retry_after_seconds, response_header_is_forwardable,
+    RETRY_AFTER_HEADERS, is_transport_managed_request_header, parse_retry_after_seconds,
+    response_header_is_forwardable,
 };

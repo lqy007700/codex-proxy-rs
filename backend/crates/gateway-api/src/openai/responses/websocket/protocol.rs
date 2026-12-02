@@ -6,6 +6,7 @@ use axum::http::{HeaderName, HeaderValue, StatusCode};
 use gateway_core::engine::EngineError;
 use gateway_core::error::ProviderErrorKind;
 use gateway_core::event::ProviderResponseHeader;
+use gateway_protocol::openai::{RETRY_AFTER_HEADERS, events::error_event_header};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 
@@ -170,6 +171,19 @@ pub(super) fn initial_engine_error_event(
     // 最终失败响应优先于会话快照，避免混入先前 attempt 或 opening 的关联头
     let mut headers =
         response_event_headers(upstream.map_or(response_headers, |response| response.headers()));
+    if provider.is_some_and(|error| error.kind() != ProviderErrorKind::UpstreamCapacityUnavailable)
+        && let Some(upstream) = upstream
+        && let Ok(body) = serde_json::from_slice::<Value>(upstream.body())
+    {
+        for name in RETRY_AFTER_HEADERS {
+            if !headers.contains_key(name)
+                && let Some(value) = error_event_header(&body, name)
+                && let Ok(value) = value.to_str()
+            {
+                headers.insert(name.to_owned(), Value::String(value.to_owned()));
+            }
+        }
+    }
     if upstream.is_none() {
         // 会话 opening 身份不证明当前失败属于该请求；仅保留其他允许的会话头
         headers.remove("x-request-id");

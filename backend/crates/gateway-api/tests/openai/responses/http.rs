@@ -2460,7 +2460,8 @@ async fn streaming_upstream_error_event_should_be_translated_to_response_failed_
         if keeps_retry_after {
             expected["headers"]["Retry-After"] = json!("24");
             expected["headers"]["retry-after-ms"] = json!("24000");
-            expected["response"]["error"]["headers"] = json!({"retry-after": "24"});
+            expected["response"]["error"]["headers"] =
+                json!({"retry-after": "24", "retry-after-ms": "24000"});
         }
 
         assert_eq!(
