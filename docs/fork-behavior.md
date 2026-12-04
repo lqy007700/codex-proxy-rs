@@ -150,6 +150,7 @@ Responses、Chat 与 Messages 文本生成统一向客户端投影入口请求�
 请求中间件看到 Chat 合同，Provider 和 attempt 中间件使用选中账号的上游协议合同
 
 消息、图片、文件、音频输入、函数与自定义工具、拒答、JSON 输出和公开推理的范围见 [Chat Completions](api.md#chat-completions)。
+Chat 空指令按[请求字段](api.md#请求字段)处理，`stop` 仍遵循 Responses 兼容入口的语义。
 `max_tokens` 和 `max_completion_tokens` 映射为 `max_output_tokens`，同时提供时后者优先，Codex 路径按自身合同移除该字段，不能把它当成费用上限。
 明确不支持的执行模式按字段返回 `400`；无对应 Responses 控制的选项按协议说明处理，Chat 响应 ID 不用于 Responses 原生续接。
 SSE 等待复用注释心跳，流开始后的错误保留 Chat 错误表达，不补造成功终态

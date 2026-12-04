@@ -229,9 +229,6 @@ fn stream_options(value: Option<Value>, stream: bool) -> Result<bool, ChatReques
 
 fn messages(value: Value) -> Result<Vec<Value>, ChatRequestError> {
     let messages = array(value, "messages")?;
-    if messages.is_empty() {
-        return Err(request_error("messages", "This field must not be empty."));
-    }
     let mut input = Vec::with_capacity(messages.len());
     let mut custom_calls = HashSet::new();
     for (index, value) in messages.into_iter().enumerate() {
@@ -263,6 +260,12 @@ fn messages(value: Value) -> Result<Vec<Value>, ChatRequestError> {
             if role != allowed_role && message.get(field).is_some_and(|value| !value.is_null()) {
                 return Err(invalid(&format!("{path}.{field}")));
             }
+        }
+        // 部分 Chat 客户端用显式 null 表示没有指令，省略占位以免生成上游输入项
+        if matches!(role.as_str(), "system" | "developer")
+            && message.get("content") == Some(&Value::Null)
+        {
+            continue;
         }
         if role == "tool" {
             let call_id = required_string(
@@ -330,6 +333,9 @@ fn messages(value: Value) -> Result<Vec<Value>, ChatRequestError> {
             }
             input.push(call);
         }
+    }
+    if input.is_empty() {
+        return Err(request_error("messages", "This field must not be empty."));
     }
     Ok(input)
 }

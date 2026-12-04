@@ -305,7 +305,10 @@ async fn preserves_chat_endpoint_and_converts_images_before_starting_execution()
     let trace = Arc::new(Trace::default());
     let app = app(session(trace.clone(), false, events()), None).await;
     let mut body = request(false);
-    body["messages"][0]["content"] = json!([{"type":"text","text":"describe"},{"type":"image_url","image_url":{"url":"https://example.invalid/image.png"}}]);
+    body["messages"] = json!([
+        {"role":"system","content":null},
+        {"role":"user","content":[{"type":"text","text":"describe"},{"type":"image_url","image_url":{"url":"https://example.invalid/image.png"}}]}
+    ]);
     let response = app.oneshot(http_request(body)).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
@@ -319,6 +322,7 @@ async fn preserves_chat_endpoint_and_converts_images_before_starting_execution()
     let observed = trace.observed.lock().unwrap();
     let (path, body) = observed.as_ref().unwrap();
     assert_eq!(path, PATH);
+    assert_eq!(body["input"].as_array().unwrap().len(), 1);
     assert_eq!(
         body["input"][0]["content"][1],
         json!({"type":"input_image","image_url":"https://example.invalid/image.png","detail":"auto"})

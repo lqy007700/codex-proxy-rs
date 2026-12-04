@@ -32,6 +32,38 @@ fn preserves_ordered_instruction_messages_and_image_parts() {
 }
 
 #[test]
+fn skips_only_explicit_null_instruction_messages() {
+    let result = convert(json!({"model":"model-a","messages":[
+        {"role":"system","content":null},
+        {"role":"developer","content":"keep this instruction"},
+        {"role":"developer","content":null},
+        {"role":"user","content":"hello"}
+    ]}));
+    assert_eq!(
+        result["input"],
+        json!([
+            {"type":"message","role":"developer","content":[{"type":"input_text","text":"keep this instruction"}]},
+            {"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}
+        ])
+    );
+
+    for (messages, param) in [
+        (json!([{"role":"developer","content":null}]), "messages"),
+        (json!([{"role":"system"}]), "messages[0].content"),
+        (
+            json!([{"role":"user","content":null}]),
+            "messages[0].content",
+        ),
+    ] {
+        let request = json!({"model":"model-a","messages":messages});
+        let error = decode_chat_request(request.to_string().as_bytes())
+            .err()
+            .expect("invalid messages");
+        assert_eq!(error.param, param);
+    }
+}
+
+#[test]
 fn translates_parallel_function_history_using_call_id() {
     let result = convert(json!({"model":"model-a","messages":[
         {"role":"assistant","content":null,"tool_calls":[
