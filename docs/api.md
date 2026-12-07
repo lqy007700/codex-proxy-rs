@@ -271,7 +271,7 @@ GenAI 短路径使用 `Authorization: Bearer <Client Key>` 或 `x-goog-api-key: 
 - 使用基础模型名调用 `generateContent` 时，唯一工具为 `googleSearch`（兼容 `google_search`）且未提供 `thinkingConfig` 的非流式请求可直接使用目录中的专用搜索型号，搜索选项随请求发送。同一个账号和授权该账号的同一个分组均须允许调用至少一个分组成员与专用搜索型号
 - 客户端以 `gemini-3.1-flash-lite-preview` 发起相同的独立搜索时，优先采用显式映射或已有的 GenAI 原生型号；否则使用账号目录 `webSearchModelIds` 的首个型号，账号和授权分组均须允许实际搜索型号
 - 常规生成与 Token 计数将 Antigravity 画像的系统提示放在客户端指令之前，保留客户端规则、工具说明和系统指令扩展字段。出站统一使用 `systemInstruction`，两种拼写同时出现时优先使用驼峰名称。独立联网搜索使用专用提示
-- 原生生成会移除可识别的异家族思考历史，保留同家族或来源未知的签名。Claude 工具调用与结果在相邻轮次可唯一配对时补齐缺失 ID；已有 ID 或配对歧义沿用输入
+- 原生生成会移除可识别的异家族思考历史，保留同家族或来源未知的签名。Claude 原生生成按相邻 `model`／`user` 轮次的工具名补齐缺失 ID。同名并行调用和结果数量一致且全部缺 ID 时，按各自出现顺序配对。混有现有 ID 的同名并行组、数量不匹配或有歧义的历史由上游校验
 - GenAI 模型列表按当前 Key 可调用的上游目录顺序展示，目录项可包含可用的上游模型描述与限制。原生 SSE 在两帧之间保持静默，首帧前失败沿用 HTTP 错误状态
 - Responses 显式选择联网搜索时，使用当前 Key 与账号均可调用的搜索模型。正文引用可随 JSON 或 SSE 返回，`include` 可请求完整来源列表
 - Antigravity 的 Responses WebSocket 预热在网关内完成。生成成功后客户端重连，并在下一轮携带完整上下文
@@ -1981,7 +1981,7 @@ HTTP 返回 `403` 和 `image_generation_disabled`，WebSocket 每个 `response.c
 
 金额字段为非负十进制字符串，最多 10 位整数与 10 位小数，`"0"` 表示不限额。
 创建时省略金额字段默认为零；更新时省略或 `null` 保留当前值，修改限额不会清空已用金额。
-`maxConcurrency` 和 `requestsPerMinute` 是非负整数，零表示不限
+`maxConcurrency` 限制同一 Key 的执行中请求数，`requestsPerMinute` 限制同一 Key 在最近 60 秒内成功准入的请求数。API 接受非负 64 位有符号整数，零表示不限。管理端表单的上限为 JavaScript 的 `Number.MAX_SAFE_INTEGER`
 
 列表返回 `dailyLimitUsd`、`weeklyLimitUsd`、`dailyUsedUsd`、`weeklyUsedUsd`（均为字符串）、
 `dailyResetsAt`、`weeklyResetsAt`（RFC3339 或 `null`）。

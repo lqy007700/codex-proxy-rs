@@ -155,6 +155,11 @@ Chat 空指令按[请求字段](api.md#请求字段)处理，`stop` 仍遵循 Re
 明确不支持的执行模式按字段返回 `400`；无对应 Responses 控制的选项按协议说明处理，Chat 响应 ID 不用于 Responses 原生续接。
 SSE 等待复用注释心跳，流开始后的错误保留 Chat 错误表达，不补造成功终态
 
+### Antigravity 工具历史
+
+缺失工具 ID 的补齐仅用于 Claude 原生生成，保留工具参数、结果和思考签名的原始表达。
+配对合同见 [Antigravity 原生生成](api.md#antigravity-原生生成)，回归覆盖同名并行顺序、重试稳定性和转换入口隔离，见 [tool_ids.rs](../backend/crates/providers/antigravity/tests/transport/tool_ids.rs)
+
 ### Messages 与上游协议
 
 `POST /v1/messages` 与输入计数复用既有 Client Key、冻结账号范围、模型映射、并发、额度及结算，不另建 Claude 调度链。
