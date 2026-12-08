@@ -85,6 +85,65 @@ fn translates_parallel_function_history_using_call_id() {
 }
 
 #[test]
+fn pairs_anonymous_tool_results_with_unanswered_calls_in_order() {
+    let result = convert(json!({"model":"model-a","messages":[
+        {"role":"assistant","tool_calls":[
+            {"id":"call_a","type":"function","function":{"name":"weather","arguments":"{}"}},
+            {"id":"call_b","type":"function","function":{"name":"weather","arguments":"{}"}},
+            {"id":"call_c","type":"custom","custom":{"name":"patch","input":"change"}}
+        ]},
+        {"role":"tool","tool_call_id":"call_b","content":"rain"},
+        {"role":"tool","tool_call_id":null,"content":"sun"},
+        {"role":"tool","content":"patched"},
+        {"role":"user","content":"continue"},
+        {"role":"tool","tool_call_id":"call_c","content":"explicit history"}
+    ]}));
+    let input = result["input"].as_array().unwrap();
+    assert_eq!(
+        input[3..6],
+        [
+            json!({"type":"function_call_output","call_id":"call_b","output":"rain"}),
+            json!({"type":"function_call_output","call_id":"call_a","output":"sun"}),
+            json!({"type":"custom_tool_call_output","call_id":"call_c","output":"patched"}),
+        ]
+    );
+    assert_eq!(
+        input[7],
+        json!({"type":"custom_tool_call_output","call_id":"call_c","output":"explicit history"})
+    );
+}
+
+#[test]
+fn rejects_ambiguous_or_invalid_tool_result_ids_without_dropping_results() {
+    let call = json!({"role":"assistant","tool_calls":[
+        {"id":"call_a","type":"function","function":{"name":"weather","arguments":"{}"}}
+    ]});
+    for message in [
+        json!({"role":"tool","tool_call_id":"","content":"empty ID"}),
+        json!({"role":"tool","tool_call_id":42,"content":"invalid ID"}),
+        json!({"role":"tool","name":"weather","content":"named result"}),
+    ] {
+        let body = json!({"model":"model-a","messages":[call, message]});
+        let error = decode_chat_request(body.to_string().as_bytes())
+            .err()
+            .unwrap();
+        assert_eq!(error.param, "messages[1].tool_call_id");
+    }
+    for message in [
+        json!({"role":"user","content":"different turn"}),
+        json!({"role":"tool","tool_call_id":"call_a","content":"already answered"}),
+    ] {
+        let body = json!({"model":"model-a","messages":[
+            call, message, {"role":"tool","content":"unmatched result"}
+        ]});
+        let error = decode_chat_request(body.to_string().as_bytes())
+            .err()
+            .unwrap();
+        assert_eq!(error.param, "messages[2].tool_call_id");
+    }
+}
+
+#[test]
 fn preserves_non_strict_tools_and_maps_named_choice_and_json_schema() {
     let result = convert(
         json!({"model":"model-a","messages":[{"role":"user","content":"hello"}],

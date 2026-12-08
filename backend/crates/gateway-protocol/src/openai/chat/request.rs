@@ -229,8 +229,10 @@ fn stream_options(value: Option<Value>, stream: bool) -> Result<bool, ChatReques
 
 fn messages(value: Value) -> Result<Vec<Value>, ChatRequestError> {
     let messages = array(value, "messages")?;
-    let mut input = Vec::with_capacity(messages.len());
+    let mut input: Vec<Value> = Vec::with_capacity(messages.len());
     let mut custom_calls = HashSet::new();
+    let mut pending_calls = 0..0;
+    let mut replied_calls = HashSet::new();
     for (index, value) in messages.into_iter().enumerate() {
         let path = format!("messages[{index}]");
         let mut message = object(value, &path)?;
@@ -268,12 +270,28 @@ fn messages(value: Value) -> Result<Vec<Value>, ChatRequestError> {
             continue;
         }
         if role == "tool" {
-            let call_id = required_string(
-                &mut message,
-                "tool_call_id",
-                &format!("{path}.tool_call_id"),
-                false,
-            )?;
+            // 只从紧邻批次补齐匿名结果，显式 ID 始终沿用原有校验和映射
+            let inferred_id =
+                if name.is_none() && message.get("tool_call_id").is_none_or(Value::is_null) {
+                    pending_calls.find_map(|position| {
+                        let id = input[position]["call_id"].as_str()?;
+                        (!replied_calls.contains(id)).then(|| id.to_owned())
+                    })
+                } else {
+                    None
+                };
+            let call_id = match inferred_id {
+                Some(id) => id,
+                None => required_string(
+                    &mut message,
+                    "tool_call_id",
+                    &format!("{path}.tool_call_id"),
+                    false,
+                )?,
+            };
+            if !pending_calls.is_empty() {
+                replied_calls.insert(call_id.clone());
+            }
             let content_path = format!("{path}.content");
             let content = required(&mut message, "content", &content_path)?;
             let output = if content.is_string() {
@@ -324,6 +342,8 @@ fn messages(value: Value) -> Result<Vec<Value>, ChatRequestError> {
             }
             input.push(item);
         }
+        replied_calls.clear();
+        pending_calls = input.len()..input.len() + calls.len();
         for call in calls {
             let id = string(&call["call_id"], &format!("{path}.tool_calls.id"), false)?.to_owned();
             if call["type"] == "custom_tool_call" {

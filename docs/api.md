@@ -316,7 +316,7 @@ print(completion.choices[0].message.content)
 | `file` 内容块 | `file.file_id`、`file.file_data`、`file.file_url` 至少提供一种，保留可选 `filename`；URL 和非 PDF 文件为网关的 Responses 扩展，实际支持由上游判断 |
 | `input_audio` 内容块 | Chat 的 `data` 和 `format` 转为 Responses `audio_url` data URL；原生音频引用与 `input_text`、`input_image`、`input_file` 内容块也可携带 |
 | `messages[].refusal`、assistant 的 `refusal` 内容块 | 保留拒绝历史；assistant 同时有工具调用或拒绝内容时，`content` 可省略或为 `null` |
-| `messages[].tool_calls`、`messages[].tool_call_id` | function 和 custom 调用分别映射到对应 Responses 调用及结果；保留 ID、参数或输入字符串，不解析或执行工具；custom 结果须携带前序调用历史 |
+| `messages[].tool_calls`、`messages[].tool_call_id` | function 和 custom 调用及结果映射为对应的 Responses 项，保留参数或输入字符串。无工具名且调用 ID 缺失或为 `null` 时，按顺序匹配紧邻 assistant 批次中尚未回复的调用。找不到匹配、显式空 ID 或 ID 类型无效时返回 `400`。带显式 ID 的结果继续按该 ID 映射，custom 结果须携带前序调用历史 |
 | `messages[].name` | tool 消息的工具名随结果携带；其他角色的名称作为辅助信息忽略 |
 | `tools` | 展开 function/custom 定义，保留 schema、format 及原生工具对象；function 的 `strict` 省略或 `null` 时使用 `false` |
 | `tool_choice`、`parallel_tool_calls` | 展开指定 function/custom 和 `allowed_tools` 选择；原生选择与并行布尔值交给上游 |
