@@ -105,15 +105,25 @@ pub(crate) async fn usage_records<S>(
 where
     S: SessionState + Send + Sync,
 {
-    let time = crate::time::TimePresenter::new(state.admin_services().timezone());
-    let command =
-        usage_command(&query, state.admin_services().timezone()).map_err(map_wire_error)?;
-    let result = state
-        .admin_services()
-        .observability()
-        .usage_records(command)
-        .await
-        .map_err(map_service_error)?;
+    let timezone = state.admin_services().timezone();
+    let time = crate::time::TimePresenter::new(timezone);
+    let (current_page, page_size) = query.validate_pagination().map_err(map_wire_error)?;
+    let command = usage_records_command(&query, (current_page, page_size), timezone)
+        .map_err(map_wire_error)?;
+    let result = match command {
+        Some(command) => state
+            .admin_services()
+            .observability()
+            .usage_records(command)
+            .await
+            .map_err(map_service_error)?,
+        None => domain::UsagePage {
+            items: Vec::new(),
+            current_page,
+            page_size,
+            total: 0,
+        },
+    };
     let data = usage_page_view(result, time);
     Ok(AdminResponse::new(StatusCode::OK, AdminEnvelope::ok(data)))
 }

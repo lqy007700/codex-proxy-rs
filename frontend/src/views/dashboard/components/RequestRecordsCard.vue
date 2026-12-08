@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import type { TableColumn } from '@codex-proxy/ui'
-import type { UsageListRecord } from '@/api'
+import type { DashboardHealthTimelinePoint, UsageListRecord } from '@/api'
 import { defineTableColumns, useTableColumns, ZButton, ZCard, ZDatePicker, ZIconButton, ZInput, ZPagination, ZSegmented, ZSelect, ZTableColumnSettings } from '@codex-proxy/ui'
 import { CloudRain, Eye, List, Sun } from '@lucide/vue'
 
-import { computed, shallowRef, watch } from 'vue'
+import { computed, shallowRef, useTemplateRef, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { usageRecordColumns } from '@/components/usage/shared/columns'
 import UsageRecordsTable from '@/components/usage/UsageRecordsTable.vue'
@@ -52,6 +52,21 @@ const errorOriginOptions = [
 ]
 const { timeRange, disabledDate, latestTimeRangeParams }
   = useUsageTimeRange()
+const healthPoint = defineModel<DashboardHealthTimelinePoint | null>('healthPoint', { required: true })
+const recordsSection = useTemplateRef<HTMLElement>('recordsSection')
+const recordsHeading = useTemplateRef<HTMLElement>('recordsHeading')
+
+function focusRecords() {
+  recordsHeading.value?.focus({ preventScroll: true })
+  recordsSection.value?.scrollIntoView({ block: 'start' })
+}
+
+function clearHealthPoint() {
+  healthPoint.value = null
+  recordsHeading.value?.focus({ preventScroll: true })
+}
+
+defineExpose({ focusRecords })
 
 const {
   searchQuery,
@@ -68,7 +83,17 @@ const {
   handlePageSizeChange,
 } = useUsageRecordsTable({
   callerFilters,
-  latestTimeRangeParams,
+  latestTimeRangeParams: () => {
+    const point = healthPoint.value
+    if (!point)
+      return latestTimeRangeParams()
+
+    return {
+      startTime: new Date(point.bucketStart).toISOString(),
+      endTime: new Date(Date.parse(point.bucketStart) + 15 * 60_000).toISOString(),
+      searchWithinRange: true,
+    }
+  },
 })
 
 const jumpPage = shallowRef('1')
@@ -104,20 +129,20 @@ const detailComponent = computed(() => detailIsError.value
   ? UsageErrorDetailModal
   : UsageRecordDetailModal)
 
-watch(timeRange, () => {
+watch([timeRange, healthPoint], () => {
   void loadUsageRecords()
 })
 </script>
 
 <template>
-  <section class="@container w-full" aria-label="请求明细">
+  <section ref="recordsSection" class="@container w-full" aria-label="请求明细">
     <ZCard
       class="flex flex-col"
     >
       <template #header>
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 class="m-0 text-xl leading-[1.15] font-heavy text-z-text">
+            <h2 ref="recordsHeading" tabindex="-1" class="m-0 text-xl leading-[1.15] font-heavy text-z-text">
               请求明细
             </h2>
             <p
@@ -147,7 +172,14 @@ watch(timeRange, () => {
               :refreshing="refreshingList"
               @refresh="refreshUsageRecords"
             >
+              <div v-if="healthPoint" class="flex flex-wrap items-center gap-2 text-z-sm text-z-text-secondary">
+                <span>{{ healthPoint.time }} 起 · 15 分钟</span>
+                <ZButton size="small" variant="text" @click="clearHealthPoint">
+                  清除时段
+                </ZButton>
+              </div>
               <ZDatePicker
+                v-else
                 v-model="timeRange"
                 type="daterange"
                 :clearable="false"

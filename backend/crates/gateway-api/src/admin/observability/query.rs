@@ -67,6 +67,7 @@ pub struct UsageQuery {
     pub response_id: Option<String>,
     pub upstream_request_id: Option<String>,
     pub search: Option<String>,
+    pub search_within_range: Option<bool>,
     pub period: Option<String>,
     pub as_of: Option<i64>,
     pub start_time: Option<String>,
@@ -348,6 +349,9 @@ pub(crate) fn analytics_filter(
     if query.search.is_some() {
         return Err(WireValidationError::new("search"));
     }
+    if query.search_within_range.is_some() {
+        return Err(WireValidationError::new("searchWithinRange"));
+    }
     if query.account_search.is_some() {
         return Err(WireValidationError::new("accountSearch"));
     }
@@ -357,11 +361,12 @@ pub(crate) fn analytics_filter(
     usage_filter(query)
 }
 
-pub(crate) fn usage_command(
+/// 时间搜索命令在交集为空时直接返回空分页信号
+pub(crate) fn usage_records_command(
     query: &UsageQuery,
+    (current_page, page_size): (u32, u16),
     timezone: gateway_core::time::DeploymentTimeZone,
-) -> Result<domain::UsageQuery, WireValidationError> {
-    let (current_page, page_size) = query.validate_pagination()?;
+) -> Result<Option<domain::UsageQuery>, WireValidationError> {
     let page_size_value =
         DomainPageSize::new(page_size).map_err(|_| WireValidationError::new("pageSize"))?;
     let mut command = domain::UsageQuery {
@@ -387,11 +392,21 @@ pub(crate) fn usage_command(
         return Err(WireValidationError::new("errorOrigin"));
     }
     if let Some(range) = usage_search_range(command.filter.search.as_deref(), timezone)? {
-        // 时间关键词取代日期选择范围，不再参与账号或模型的文本匹配
-        command.range = range;
+        command.range = if query.search_within_range == Some(true) {
+            let start = command.range.start.max(range.start);
+            let end = command.range.end.min(range.end);
+            if start >= end {
+                return Ok(None);
+            }
+            domain::TimeRange::new(start, end)
+                .map_err(|_| WireValidationError::new("searchWithinRange"))?
+        } else {
+            range
+        };
+        // 已按时间处理的关键词不再参与账号或模型的文本匹配
         command.filter.search = None;
     }
-    Ok(command)
+    Ok(Some(command))
 }
 
 /// 完整时间关键词按部署时区转换为整秒范围，未完成或无效输入保留普通搜索

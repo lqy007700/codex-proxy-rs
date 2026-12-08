@@ -557,6 +557,7 @@ export type UsageRecordScope = 'all' | 'success' | 'error'
 
 type UsagePageQuery = UsageRangeQuery & PageQuery & {
   search?: string
+  searchWithinRange?: boolean
   scope?: UsageRecordScope
   accountSearch?: string
   errorOrigin?: UsageErrorOrigin

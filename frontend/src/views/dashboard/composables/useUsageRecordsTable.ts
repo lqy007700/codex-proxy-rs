@@ -9,7 +9,7 @@ import { withMinimumDuration } from '@/utils/operation'
 
 interface UseUsageRecordsTableOptions {
   callerFilters: Readonly<Ref<CallerUsageFilters>>
-  latestTimeRangeParams: () => UsageTimeRangeParams
+  latestTimeRangeParams: () => UsageTimeRangeParams & { searchWithinRange?: boolean }
 }
 
 export function useUsageRecordsTable(options: UseUsageRecordsTableOptions) {

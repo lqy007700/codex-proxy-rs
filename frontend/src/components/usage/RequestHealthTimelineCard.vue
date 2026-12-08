@@ -4,13 +4,14 @@ import { ZButton, ZCard, ZPopover } from '@codex-proxy/ui'
 
 import { usePreferredReducedMotion, useResizeObserver } from '@vueuse/core'
 import { gsap } from 'gsap'
-import { computed, onBeforeUnmount, shallowRef, useTemplateRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, shallowRef, useTemplateRef, watch } from 'vue'
 import HealthTimelinePointPopover from '@/components/usage/HealthTimelinePointPopover.vue'
 import { formatHealthCount, healthEligibleRequestCount, healthLegend, healthObservedRequestCount, healthStatusMeta } from '@/components/usage/shared/health'
 
 const props = defineProps<{
   timeline: DashboardHealthTimeline
   compact?: boolean
+  viewRequests?: (point: DashboardHealthTimelinePoint) => void
 }>()
 
 const healthPopoverArrowSurfaceClasses = {
@@ -21,6 +22,7 @@ const healthPopoverArrowSurfaceClasses = {
 const timelineGrid = useTemplateRef<HTMLElement>('timelineGrid')
 const popoverAnchor = useTemplateRef<HTMLElement>('popoverAnchor')
 const pointPopover = useTemplateRef<InstanceType<typeof ZPopover>>('pointPopover')
+const viewRequestsButton = useTemplateRef<InstanceType<typeof ZButton>>('viewRequestsButton')
 const preferredMotion = usePreferredReducedMotion()
 const points = computed(() => props.timeline.points)
 
@@ -53,6 +55,25 @@ function activatePoint(point: DashboardHealthTimelinePoint, pointIndex: number, 
 
   positionPointAnchor(anchor, opening)
   popoverOpen.value = true
+}
+
+async function clickPoint(point: DashboardHealthTimelinePoint, pointIndex: number, event: MouseEvent) {
+  activatePoint(point, pointIndex, event)
+  if (!props.viewRequests || event.detail !== 0 || !isInteractivePoint(point))
+    return
+
+  // 浮层挂在页面末尾，键盘激活时间格时直接把焦点移到浮层操作
+  await nextTick()
+  viewRequestsButton.value?.focus()
+}
+
+function viewActivePointRequests() {
+  if (!activePoint.value || !props.viewRequests)
+    return
+
+  const point = activePoint.value
+  closePointPopover()
+  props.viewRequests(point)
 }
 
 function positionPointAnchor(button: HTMLElement, immediate: boolean) {
@@ -275,7 +296,7 @@ onBeforeUnmount(() => {
           :arrow-surface-class="healthPopoverArrowSurfaceClasses"
           @closed="activePoint = undefined"
         >
-          <template #reference>
+          <template #reference="{ id }">
             <div class="relative flex w-full flex-col">
               <!-- 同一锚点连续追向各时间格，避免切换原生锚点时的位置跳变 -->
               <span ref="popoverAnchor" aria-hidden="true" class="pointer-events-none absolute left-0 top-0 h-5 w-px opacity-0" />
@@ -291,13 +312,14 @@ onBeforeUnmount(() => {
                   :aria-disabled="!isInteractivePoint(point)"
                   :tabindex="isInteractivePoint(point) ? 0 : -1"
                   :aria-expanded="isActivePoint(point)"
+                  :aria-controls="isActivePoint(point) ? id : undefined"
                   aria-haspopup="dialog"
                   :aria-label="pointAccessibilityLabel(point)"
                   class="group relative h-5! w-full min-w-0.5 bg-transparent! p-0! [&>span]:w-full"
                   :class="isInteractivePoint(point) ? 'cursor-pointer' : 'cursor-default'"
                   @mouseenter="activatePoint(point, pointIndex, $event)"
                   @focus="activatePoint(point, pointIndex, $event)"
-                  @click="activatePoint(point, pointIndex, $event)"
+                  @click="clickPoint(point, pointIndex, $event)"
                 >
                   <span
                     data-health-timeline-cell
@@ -316,7 +338,13 @@ onBeforeUnmount(() => {
             </div>
           </template>
           <div data-health-timeline-popover class="w-72 overflow-hidden rounded-z-lg">
-            <HealthTimelinePointPopover v-if="activePoint" :point="activePoint" />
+            <HealthTimelinePointPopover v-if="activePoint" :point="activePoint">
+              <template v-if="viewRequests" #actions>
+                <ZButton ref="viewRequestsButton" size="small" type="primary" variant="plain" class="w-full" @click="viewActivePointRequests">
+                  查看请求明细
+                </ZButton>
+              </template>
+            </HealthTimelinePointPopover>
           </div>
         </ZPopover>
         <span

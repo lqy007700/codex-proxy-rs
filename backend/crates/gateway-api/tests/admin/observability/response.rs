@@ -1436,6 +1436,16 @@ async fn observability_queries_reject_group_filters_and_analytics_search() {
     let router = observability::router::<AdminTestState>().with_state(fixture.state());
     for (path, parameter) in [
         ("/api/admin/usage/records", "routingGroupRefs=group-a"),
+        ("/api/admin/usage/records/summary", "searchWithinRange=true"),
+        (
+            "/api/admin/usage/insights/overview",
+            "searchWithinRange=true",
+        ),
+        (
+            "/api/admin/usage/insights/diagnostics",
+            "searchWithinRange=true",
+        ),
+        ("/api/admin/operations/errors", "searchWithinRange=true"),
         ("/api/admin/operations/errors", "routingGroupRefs=group-a"),
         (
             "/api/admin/usage/records/summary",
@@ -1480,6 +1490,118 @@ async fn observability_queries_reject_group_filters_and_analytics_search() {
     let observations = fixture.observations.lock().unwrap();
     assert!(observations.records.is_empty());
     assert!(observations.errors.is_empty());
+}
+
+#[tokio::test]
+async fn usage_records_should_intersect_time_search_only_when_explicitly_opted_in() {
+    use crate::admin::{AdminTestFixture, AdminTestState};
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode, header},
+    };
+    use gateway_api::admin::observability;
+    use tower::ServiceExt as _;
+
+    let fixture = AdminTestFixture::with_timezone("UTC".parse().unwrap()).await;
+    fixture.auth.insert_session("valid-session");
+    let router = observability::router::<AdminTestState>().with_state(fixture.state());
+    let request = |uri: &str| {
+        Request::builder()
+            .uri(uri)
+            .header(header::COOKIE, "cpr_session=valid-session")
+            .header("x-request-id", "req_usage_search_within_range")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let bucket_start = "2026-10-20T14:55:30Z"
+        .parse::<chrono::DateTime<Utc>>()
+        .unwrap();
+    let selected_start = "2026-10-20T14:55:00Z"
+        .parse::<chrono::DateTime<Utc>>()
+        .unwrap();
+    let selected_end = "2026-10-20T14:56:00Z"
+        .parse::<chrono::DateTime<Utc>>()
+        .unwrap();
+
+    let response = router
+        .clone()
+        .oneshot(request("/api/admin/usage/records?scope=all&provider=openai&currentPage=2&pageSize=10&startTime=2026-10-20T14:55:00Z&endTime=2026-10-20T14:56:00Z&search=2026-10-20%2014:55:30&searchWithinRange=true"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    {
+        let observations = fixture.observations.lock().unwrap();
+        let query = observations.records.last().unwrap();
+        assert_eq!(query.range.start, bucket_start);
+        assert_eq!(query.range.end, bucket_start + chrono::Duration::seconds(1));
+        assert!(query.filter.search.is_none());
+        assert_eq!(query.filter.provider_kind.as_deref(), Some("openai"));
+        assert_eq!((query.current_page, query.page_size.get()), (2, 10));
+    }
+
+    let response = router
+        .clone()
+        .oneshot(request("/api/admin/usage/records?scope=all&startTime=2026-10-20T14:55:00Z&endTime=2026-10-20T14:56:00Z&search=request-prefix&searchWithinRange=true"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    {
+        let observations = fixture.observations.lock().unwrap();
+        let query = observations.records.last().unwrap();
+        assert_eq!(query.range.start, selected_start);
+        assert_eq!(query.range.end, selected_end);
+        assert_eq!(query.filter.search.as_deref(), Some("request-prefix"));
+    }
+
+    for search_within_range in [Some("false"), None] {
+        let suffix = search_within_range
+            .map(|value| format!("&searchWithinRange={value}"))
+            .unwrap_or_default();
+        let response = router
+            .clone()
+            .oneshot(request(&format!(
+                "/api/admin/usage/records?scope=all&startTime=2026-10-20T14:55:00Z&endTime=2026-10-20T14:56:00Z&search=2026-10-20%2014:55:30{suffix}"
+            )))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let observations = fixture.observations.lock().unwrap();
+        let query = observations.records.last().unwrap();
+        assert_eq!(query.range.start, bucket_start);
+        assert_eq!(query.range.end, bucket_start + chrono::Duration::seconds(1));
+    }
+
+    let observations_before = fixture.observations.lock().unwrap().records.len();
+    for (selected_range, label) in [
+        (
+            "startTime=2026-10-20T14:55:31Z&endTime=2026-10-20T14:56:00Z",
+            "upper boundary",
+        ),
+        (
+            "startTime=2026-10-20T14:54:00Z&endTime=2026-10-20T14:55:00Z",
+            "outside bucket",
+        ),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(request(&format!(
+                "/api/admin/usage/records?scope=all&currentPage=3&pageSize=10&{selected_range}&search=2026-10-20%2014:55:30&searchWithinRange=true"
+            )))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{label}");
+        let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["data"]["items"], json!([]), "{label}");
+        assert_eq!(value["data"]["currentPage"], 3, "{label}");
+        assert_eq!(value["data"]["pageSize"], 10, "{label}");
+        assert_eq!(value["data"]["total"], 0, "{label}");
+    }
+    assert_eq!(
+        fixture.observations.lock().unwrap().records.len(),
+        observations_before,
+        "empty intersections must not query the store"
+    );
 }
 
 #[tokio::test]

@@ -2762,7 +2762,8 @@ request/response/upstream ID、outcome 与搜索文本。`search` 仅供明细�
 
 `/api/admin/usage/records` 的 `search` 支持完整时间关键词：`HH:mm:ss` 查询部署时区今天的对应时间，
 `YYYY-MM-DD HH:mm:ss` 查询指定日期的对应时间。按请求开始时间匹配整秒，包含该秒内的毫秒记录，
-时间关键词优先于查询的日期范围，其他筛选继续生效，不改变统计概览。未完成或无效的时间输入仍按普通文本搜索
+默认使用整秒范围。`searchWithinRange=true` 时，整秒范围与查询时间范围取交集，无交集时返回空分页。
+其他筛选继续生效，未完成或无效的时间输入仍按普通文本搜索
 
 列表与详情的 `callerIdentity` 为入口冻结的调用方：直连 `{mode:"direct",keyId}`，
 New API `{mode:"newApi",sourceId,userId,tokenId}`，无身份探测 `{mode:"unidentified",requestId}`；

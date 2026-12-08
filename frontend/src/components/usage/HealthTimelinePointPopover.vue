@@ -123,6 +123,8 @@ const metricItems = outcomeMeta
           </strong>
         </div>
       </div>
+
+      <slot name="actions" />
     </div>
   </section>
 </template>

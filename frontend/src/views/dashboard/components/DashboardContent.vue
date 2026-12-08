@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import type { DashboardHealthTimelinePoint } from '@/api'
 import type { dashboardSnapshotView } from '@/components/usage/shared/dashboard'
 import RequestHealthTimelineCard from '@/components/usage/RequestHealthTimelineCard.vue'
 
@@ -9,6 +10,7 @@ withDefaults(
     analytics: DashboardSnapshotView['analytics']
     analyticsError?: string
     healthTimeline: DashboardSnapshotView['healthTimeline']
+    viewRequests?: (point: DashboardHealthTimelinePoint) => void
   }>(),
   {
     analyticsError: '',
@@ -22,7 +24,7 @@ withDefaults(
       {{ analytics ? '刷新失败，显示上次统计' : '统计暂不可用，请稍后重试' }}
     </p>
 
-    <RequestHealthTimelineCard v-if="!analyticsError || analytics" :timeline="healthTimeline" compact />
+    <RequestHealthTimelineCard v-if="!analyticsError || analytics" :timeline="healthTimeline" :view-requests="viewRequests" compact />
 
     <slot name="requests" />
   </div>
