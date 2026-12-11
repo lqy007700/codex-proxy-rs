@@ -175,6 +175,7 @@ Claude 会话标识沿用调用方隔离范围，可信 Token 主绑定、恢复
 ### 出站安装身份
 
 保留 `x-codex-installation-id` 请求头，与正文使用同一生效身份；账号持久身份、Key 安装种子与固定覆盖继续参与解析。
+定时预热使用当前账号的持久化安装 ID，见[账号预热](api.md#账号预热)与[预热回归](../backend/crates/providers/openai/tests/credential/quota/warmup.rs)。
 关联 ID 的映射边界见 [OpenAI 透传](api.md#openai-透传)，回归入口为[关联身份合同](../backend/crates/providers/openai/tests/provider/contract/correlation.rs)
 
 ### 三方模型目录格式
