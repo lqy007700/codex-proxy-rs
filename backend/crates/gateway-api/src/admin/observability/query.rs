@@ -375,6 +375,7 @@ pub(crate) fn usage_records_command(
             Some("all") => domain::UsageRecordScope::All,
             Some("success") => domain::UsageRecordScope::Success,
             Some("error") => domain::UsageRecordScope::Error,
+            Some("retry") => domain::UsageRecordScope::Retry,
             Some(_) => return Err(WireValidationError::new("scope")),
         },
         range: usage_range(

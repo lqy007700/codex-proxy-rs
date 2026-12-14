@@ -553,17 +553,19 @@ interface PageQuery {
   pageSize: number
 }
 
-export type UsageRecordScope = 'all' | 'success' | 'error'
+export type UsageRecordScope = 'all' | 'success' | 'error' | 'retry'
+export type UsageErrorOutcome = 'failed' | 'incomplete'
 
 type UsagePageQuery = UsageRangeQuery & PageQuery & {
   search?: string
   searchWithinRange?: boolean
   scope?: UsageRecordScope
+  outcome?: UsageErrorOutcome
   accountSearch?: string
   errorOrigin?: UsageErrorOrigin
 }
 
-type OpsErrorPageQuery = Omit<UsagePageQuery, 'scope' | 'accountSearch' | 'errorOrigin'>
+type OpsErrorPageQuery = Omit<UsagePageQuery, 'scope' | 'outcome' | 'accountSearch' | 'errorOrigin'>
 
 interface UsageDetailQuery {
   id: string

@@ -2756,6 +2756,8 @@ request/response/upstream ID、outcome 与搜索文本。`search` 仅供明细�
 
 `/api/admin/usage/records` 的 `scope` 省略时只返回完整交付且有用量证据的成功记录
 `all` 返回全部模型请求审计（含进行中），`success` 返回成功请求，`error` 返回失败、取消和未完成请求
+`scope=error` 可配合 `outcome=failed` 或 `outcome=incomplete` 单独查询失败或未完成请求
+`scope=retry` 返回总尝试次数大于 1 的请求，不限最终结果
 明细支持 `accountSearch`，按请求发生时保存的账号名称、邮箱及当前自定义显示名称做不区分大小写的字面量包含匹配。
 `scope=error` 可用 `errorOrigin` 筛选上游响应（`upstream`）、代理处理（`proxy`）、上游连接（`connection`）或未知来源（`unknown`）。
 错误来源筛选需要 PostgreSQL 16 或更高版本。

@@ -1764,12 +1764,14 @@ async fn usage_request_scope_is_validated_and_forwarded_without_changing_default
     let fixture = AdminTestFixture::new().await;
     fixture.auth.insert_session("valid-session");
     let router = observability::router::<AdminTestState>().with_state(fixture.state());
-    for (suffix, expected) in [
+    let cases = [
         ("", UsageRecordScope::Usage),
         ("?scope=all", UsageRecordScope::All),
         ("?scope=success", UsageRecordScope::Success),
         ("?scope=error", UsageRecordScope::Error),
-    ] {
+        ("?scope=retry", UsageRecordScope::Retry),
+    ];
+    for (suffix, expected) in cases {
         let response = router
             .clone()
             .oneshot(
@@ -1814,7 +1816,10 @@ async fn usage_request_scope_is_validated_and_forwarded_without_changing_default
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
     }
-    assert_eq!(fixture.observations.lock().unwrap().records.len(), 4);
+    assert_eq!(
+        fixture.observations.lock().unwrap().records.len(),
+        cases.len()
+    );
 }
 
 pub(super) fn ops_error_record() -> gateway_admin::model::observability::OpsError {

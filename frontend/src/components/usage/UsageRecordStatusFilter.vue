@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import type { UsageRecordScope } from '@/api/modules/usage'
+import type { KeyUsageRecordKind } from '@/api/modules/key-usage'
 import { ZSegmented } from '@codex-proxy/ui'
 import { CloudRain, List, Sun } from '@lucide/vue'
 
-const model = defineModel<UsageRecordScope>({ required: true })
+const model = defineModel<KeyUsageRecordKind>({ required: true })
 const options = [
   { label: '成功', value: 'success', icon: Sun },
   { label: '错误', value: 'error', icon: CloudRain },

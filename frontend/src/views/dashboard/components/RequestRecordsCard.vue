@@ -2,7 +2,7 @@
 import type { TableColumn } from '@codex-proxy/ui'
 import type { DashboardHealthTimelinePoint, UsageListRecord } from '@/api'
 import { defineTableColumns, useTableColumns, ZButton, ZCard, ZDatePicker, ZIconButton, ZInput, ZPagination, ZSegmented, ZSelect, ZTableColumnSettings } from '@codex-proxy/ui'
-import { CloudRain, Eye, List, Sun } from '@lucide/vue'
+import { Eye } from '@lucide/vue'
 
 import { computed, shallowRef, useTemplateRef, watch } from 'vue'
 import { useRouter } from 'vue-router'
@@ -39,9 +39,12 @@ const requestColumns = defineTableColumns<UsageListRecord>([
   ...usageRecordColumns,
 ])
 const recordViewOptions = [
-  { label: '所有请求', value: 'all', icon: List },
-  { label: '成功', value: 'success', icon: Sun },
-  { label: '错误', value: 'error', icon: CloudRain },
+  { label: '所有请求', value: 'all' },
+  { label: '成功', value: 'success' },
+  { label: '失败', value: 'failed' },
+  { label: '未完成', value: 'incomplete' },
+  { label: '重试', value: 'retry' },
+  { label: '全部错误', value: 'error' },
 ]
 const errorOriginOptions = [
   { label: '全部来源', value: '' },
@@ -71,7 +74,8 @@ defineExpose({ focusRecords })
 const {
   searchQuery,
   errorOrigin,
-  recordScope,
+  recordView,
+  isErrorView,
   usagePagination,
   loading,
   error,
@@ -108,7 +112,7 @@ function jumpToPage() {
   handlePageChange(page)
 }
 
-const recordColumns = computed<TableColumn<UsageListRecord>[]>(() => recordScope.value === 'error'
+const recordColumns = computed<TableColumn<UsageListRecord>[]>(() => isErrorView.value
   ? requestColumns.flatMap(column => column.key === 'route'
       ? [
           column,
@@ -151,7 +155,7 @@ watch([timeRange, healthPoint], () => {
               查看请求结果、用量与错误详情
             </p>
           </div>
-          <ZSegmented v-model="recordScope" aria-label="请求结果筛选" :options="recordViewOptions" display="icon" class="w-30 shrink-0" />
+          <ZSegmented v-model="recordView" aria-label="请求结果筛选" :options="recordViewOptions" class="max-w-full" />
         </div>
       </template>
 
@@ -190,7 +194,7 @@ watch([timeRange, healthPoint], () => {
                 class="w-60 max-w-full"
               />
               <ZSelect
-                v-if="recordScope === 'error'"
+                v-if="isErrorView"
                 v-model="errorOrigin"
                 class="w-36"
                 aria-label="错误来源"
@@ -217,7 +221,7 @@ watch([timeRange, healthPoint], () => {
               :empty-text="error ? `加载失败：${error}` : '当前筛选下暂无请求'"
             >
               <template #logicalOutcome="{ row }">
-                <UsageOutcomeCell :record="row" :show-message="recordScope !== 'error'" />
+                <UsageOutcomeCell :record="row" :show-message="!isErrorView" />
               </template>
               <template #accountEmail="{ row }">
                 <UsageAccountAttemptsCell :record="row" />

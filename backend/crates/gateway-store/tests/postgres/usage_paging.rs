@@ -299,7 +299,7 @@ async fn request_scopes_page_all_outcomes_without_changing_usage_facts() {
         "running",
         "succeeded",
     ];
-    let attempt_counts = [1_u32, 3, 2, 0, 1, 1];
+    let attempt_counts = [1_u32, 3, 2, 0, 1, 2];
     for (index, outcome) in outcomes.iter().enumerate() {
         let id = format!("scope_{index}");
         seed(
@@ -330,6 +330,10 @@ async fn request_scopes_page_all_outcomes_without_changing_usage_facts() {
                 ],
             ),
             (UsageRecordScope::Success, vec!["scope_5", "scope_0"]),
+            (
+                UsageRecordScope::Retry,
+                vec!["scope_5", "scope_2", "scope_1"],
+            ),
             (
                 UsageRecordScope::Error,
                 vec!["scope_3", "scope_2", "scope_1"],
@@ -370,6 +374,23 @@ async fn request_scopes_page_all_outcomes_without_changing_usage_facts() {
                     assert_eq!(row.error_message.as_deref(), Some("demo error"));
                 }
             }
+        }
+        for (outcome, id) in [("failed", "scope_1"), ("incomplete", "scope_3")] {
+            let page = repository
+                .list_usage_records(UsageRecordQuery {
+                    scope: UsageRecordScope::Error,
+                    range,
+                    filter: UsageRecordFilter {
+                        outcome: Some(outcome.into()),
+                        ..Default::default()
+                    },
+                    current_page: 1,
+                    page_size: ObservabilityPageSize::new(2).unwrap(),
+                })
+                .await
+                .unwrap();
+            assert_eq!(page.total, 1);
+            assert_eq!(page.items[0].id, id);
         }
         let searched = repository
             .list_usage_records(UsageRecordQuery {

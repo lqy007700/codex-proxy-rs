@@ -188,6 +188,8 @@ pub enum UsageRecordScope {
     All,
     Success,
     Error,
+    /// 总尝试次数大于一次，不限最终结果
+    Retry,
     /// 最终失败与未完成，不包含用户取消，供密钥请求日志使用
     FailedOrIncomplete,
 }

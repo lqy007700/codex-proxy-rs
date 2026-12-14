@@ -550,6 +550,9 @@ fn push_usage_list_scope(
         UsageRecordScope::Error => {
             query.push(" and mr.outcome in ('failed', 'cancelled', 'incomplete')");
         }
+        UsageRecordScope::Retry => {
+            query.push(" and mr.attempt_count > 1");
+        }
         UsageRecordScope::FailedOrIncomplete => {
             query.push(" and mr.outcome in ('failed', 'incomplete')");
         }

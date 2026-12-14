@@ -1,5 +1,5 @@
 import type { Ref } from 'vue'
-import type { UsageErrorOrigin, UsageRecordScope } from '@/api'
+import type { UsageErrorOrigin, UsageErrorOutcome, UsageRecordScope } from '@/api'
 import type { CallerUsageFilters } from '@/api/modules/usage'
 import type { UsageTimeRangeParams } from '@/composables/useUsageTimeRange'
 import { computed, onMounted, shallowRef, watch } from 'vue'
@@ -16,7 +16,14 @@ export function useUsageRecordsTable(options: UseUsageRecordsTableOptions) {
   const searchQuery = shallowRef('')
   const search = computed(() => searchQuery.value.trim() || undefined)
   const errorOrigin = shallowRef<UsageErrorOrigin | ''>('')
-  const recordScope = shallowRef<UsageRecordScope>('all')
+  const recordView = shallowRef<UsageRecordScope | UsageErrorOutcome>('all')
+  const recordFilter = computed(() => {
+    const view = recordView.value
+    return view === 'failed' || view === 'incomplete'
+      ? { scope: 'error' as const, outcome: view }
+      : { scope: view }
+  })
+  const isErrorView = computed(() => recordFilter.value.scope === 'error')
   let tableParams = snapshot()
   const table = useStablePagedQuery({
     initialPageSize: 10,
@@ -38,10 +45,10 @@ export function useUsageRecordsTable(options: UseUsageRecordsTableOptions) {
       ...options.latestTimeRangeParams(),
       ...options.callerFilters.value,
       search: search.value,
-      errorOrigin: recordScope.value === 'error'
+      errorOrigin: isErrorView.value
         ? errorOrigin.value || undefined
         : undefined,
-      scope: recordScope.value,
+      ...recordFilter.value,
     }
   }
 
@@ -85,7 +92,7 @@ export function useUsageRecordsTable(options: UseUsageRecordsTableOptions) {
   })
   watch([
     options.callerFilters,
-    recordScope,
+    recordView,
     errorOrigin,
   ], () => {
     void loadUsageRecords()
@@ -101,7 +108,8 @@ export function useUsageRecordsTable(options: UseUsageRecordsTableOptions) {
   return {
     searchQuery,
     errorOrigin,
-    recordScope,
+    recordView,
+    isErrorView,
     usagePagination,
     loading,
     error,
