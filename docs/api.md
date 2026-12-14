@@ -448,7 +448,7 @@ multipart 的 `image` 和 `image[]` 上传按出现顺序组成 `images` 数组�
 
 | 表单字段 | JSON 类型 |
 | --- | --- |
-| `n`、`output_compression`、`partial_images` | JSON 数字，不经浮点数中转 |
+| `n`、`output_compression`、`partial_images`、`frame_count`、`frame_duration_ms` | JSON 数字，不经浮点数中转 |
 | `stream` | JSON 布尔值 `true` 或 `false`；转换不增加流式响应支持 |
 | 其余文本字段，包括未知字段 | 字符串，保留字段名、空白与原值 |
 
@@ -562,12 +562,12 @@ Responses 也不透传 `x-stainless-*`、`Origin`、`Referer`、`sec-ch-ua*` 和
 `traceparent`、`tracestate`、`sentry-trace`、`baggage` 及 WS metadata 中对应的
 `ws_request_header_*` 副本在未确认换号时保持原值；明确换号时清除这些追踪字段与 `x-openai-fedramp` 的各 wire 副本
 
-会话、线程、窗口及父子线程引用在出站时按本次安装身份稳定映射；
+会话、线程、窗口、父子线程及预测来源线程 `prediction_source_thread_id` 在出站时按本次安装身份稳定映射；
 默认使用账号安装身份，同账号保留引用关系，换账号使用不同标识。HTTP 请求头、正文 metadata、WS 副本及
 已识别的 Desktop 自动 Git 上下文使用一致映射。
 UUIDv7 保留原始创建时间，复合窗口标识保留窗口序号；这些信息对上游可见。
 轮次及父子轮次引用保留客户端原值，包括输入项的 `internal_chat_message_metadata_passthrough.turn_id`、
-请求 metadata 中的 `turn_id`、`parent_turn_id`、`root_turn_id`，以及 `x-client-turn-id`、
+请求 metadata 中的 `turn_id`、`parent_turn_id`、`root_turn_id`、`prediction_source_turn_id`，以及 `x-client-turn-id`、
 Images 的 `x-codex-image-turn-id` 和 Desktop 自动 Git 上下文的 `clientUserMessageId`。
 输入项元数据保持不变。Search 的会话 `id` 按同一安装身份域映射，只替换该值的原始字节，其余正文保持不变。
 `prompt_cache_key` 同样按安装身份映射，保留同一身份内的缓存共享关系；未提供时不补造。
@@ -819,7 +819,7 @@ xAI 的 `reasoning.effort` 接受 `none / minimal / low / medium / high / xhigh 
 #### 容量拒绝与重试
 
 OpenAI HTTP 与 WebSocket 在单请求内共享最多 4 次建连、30 秒预算。
-HTTP 瞬时建连失败（含 TLS 握手 EOF），或 WebSocket 新请求在发送前遇到连接拒绝、网络不可达等瞬时建连失败时，使用同一换号规则：
+HTTP 瞬时建连失败（含原生 TLS 握手期间的连接重置和 EOF），或 WebSocket 新请求在发送前遇到连接拒绝、网络不可达等瞬时建连失败时，使用同一换号规则：
 先在原账号上退避重试；允许换号且至少还能建连两次时，这次重试最多使用一半剩余时间，给重选账号留一次建连机会。
 再次建连失败才按调度规则重选账号。如果确认连不上账号绑定的代理入口，本请求后续选号会跳过绑定同一主机和端口的账号；没有其他可用账号时返回原错误。新请求重新按正常规则选号。
 其他瞬时建连失败在没有替代账号时仍可使用原账号的剩余预算；固定账号或换号预算不足时仅在原账号恢复。
@@ -2387,7 +2387,9 @@ Token，范围 0～1000000、最多四位小数。`"0"` 表示免费，缺少整
 
 `bands` 可用键为 `standard`、`fast`、`ultrafast`、`flex`、`long_standard`、`long_fast`、`long_ultrafast`、`long_flex`、`image`。
 OpenAI 长上下文为输入超过 272000 Token，xAI 为输入达到 200000 Token；仍按 Provider 支持的
-模型与服务档位判断是否能估算。OpenAI 内置 Ultrafast 价目覆盖 `gpt-6-astra`、`gpt-6.1-sol`、
+模型与服务档位判断是否能估算。
+`gpt-6.3-astra` 内置标准和 Fast（含 `priority`）的常规及长上下文价目。
+OpenAI 内置 Ultrafast 价目覆盖 `gpt-6-astra`、`gpt-6.1-sol`、
 `gpt-6.2-astra` 和 `gpt-6.2-sol`，按对应上下文标准价的 6 倍估算。
 xAI 不接受 `flex`、`long_flex`、`ultrafast`、`long_ultrafast`、`image`。图像端点的 `standard`
 用于文本输入，`image` 用于图像 Token；不能用文本输出单价替代图像输出单价。用量无法完整拆分时不估算

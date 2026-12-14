@@ -32,6 +32,8 @@ OpenAI 容量拒绝与可恢复服务故障使用 `RetryThenRotateAccountWithBud
 服务故障包括 HTTP `500` / `503`、无 HTTP 状态码的 `server_error` / `server_busy`，以及符合[通用 HTTP `400` 拒绝合同](api.md#容量拒绝与重试)的请求。
 Core 统一负责退避、阶段推进和安全重放，Provider 负责错误分类及重放资格，不将所有 `5xx` 一概换号
 
+原生 TLS 握手期间的瞬时网络错误仅在 HTTP 请求尚未发送时进入建连恢复，沿用共享建连预算和原账号优先策略，见[恢复回归](../backend/crates/providers/openai/tests/provider/contract/recovery.rs)
+
 容量错误、普通服务错误和通用 HTTP `400` 拒绝共用请求预算，切换错误码、账号或传输方式不重新获得一份业务重试次数。
 普通服务错误和通用 HTTP `400` 拒绝保留同轮次失败抑制，容量拒绝不受该失败标记抑制。
 上游 `Retry-After` 在请求冻结的等待上限内优先；超限时提前结束原账号阶段，按既有预算尝试其他普通账号及保底。
@@ -176,7 +178,7 @@ Claude 会话标识沿用调用方隔离范围，可信 Token 主绑定、恢复
 
 保留 `x-codex-installation-id` 请求头，与正文使用同一生效身份；账号持久身份、Key 安装种子与固定覆盖继续参与解析。
 定时预热使用当前账号的持久化安装 ID，见[账号预热](api.md#账号预热)与[预热回归](../backend/crates/providers/openai/tests/credential/quota/warmup.rs)。
-关联 ID 的映射边界见 [OpenAI 透传](api.md#openai-透传)，回归入口为[关联身份合同](../backend/crates/providers/openai/tests/provider/contract/correlation.rs)
+预测来源线程按生效安装身份隔离，来源轮次保持原值。关联 ID 的映射边界见 [OpenAI 透传](api.md#openai-透传)，回归入口为[关联身份合同](../backend/crates/providers/openai/tests/provider/contract/correlation.rs)
 
 ### 三方模型目录格式
 
