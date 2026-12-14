@@ -422,6 +422,63 @@ async fn fixed_target_unavailable_never_uses_another_account() {
 }
 
 #[tokio::test]
+async fn disabled_fixed_target_falls_back_and_recovers() {
+    for disable_after_switch in [false, true] {
+        let store = Arc::new(MemoryAccountStore::default());
+        for id in ["acct_first", "acct_second"] {
+            create_account(&store, id, "token");
+        }
+        store.set_scheduling("acct_first", None, AccountWeight::new(100).unwrap());
+        let affinity = Arc::new(MemorySessionAffinity::default());
+        let selector = selector_with_affinity(
+            &store,
+            Arc::new(TestLeaseCoordinator::default()),
+            affinity.clone(),
+        );
+        let session = ProviderSessionAffinityKey::try_new("disabled-fixed-target").unwrap();
+        let first = select_for(
+            &selector,
+            &counted_attempt("disabled-first", 1, None, 1),
+            &session,
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.account_id().as_str(), "acct_first");
+        drop(first);
+        if disable_after_switch {
+            let switched = select_for(
+                &selector,
+                &counted_attempt("disabled-switch", 1, None, 1),
+                &session,
+            )
+            .await
+            .unwrap();
+            assert_eq!(switched.account_id().as_str(), "acct_second");
+            drop(switched);
+        }
+        let target = ProviderAccountId::new("acct_second").unwrap();
+        store.set_enabled(&target, false).await.unwrap();
+        for id in ["disabled-next", "disabled-again"] {
+            let lease = select_for(&selector, &counted_attempt(id, 1, None, 1), &session)
+                .await
+                .unwrap();
+            assert_eq!(lease.account_id().as_str(), "acct_first");
+            let (_, binding) = affinity.binding_for_scope(ProviderAffinityScope::Token);
+            assert_eq!(binding.account_id().as_str(), "acct_first");
+        }
+        store.set_enabled(&target, true).await.unwrap();
+        let recovered = select_for(
+            &selector,
+            &counted_attempt("disabled-recovered", 1, None, 1),
+            &session,
+        )
+        .await
+        .unwrap();
+        assert_eq!(recovered.account_id().as_str(), "acct_second");
+    }
+}
+
+#[tokio::test]
 async fn manual_directive_pauses_counting_and_automatic_switch() {
     for defer in [false, true] {
         let store = Arc::new(MemoryAccountStore::default());

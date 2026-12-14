@@ -79,7 +79,8 @@ Core 统一负责退避、阶段推进和安全重放，Provider 负责错误分
 
 ### New API Token 切换规则
 
-规则可按本轮首次绑定账号判断资格。管理端成功改绑 Token 主绑定后，本轮停止计数和自动切换，下一轮沿用已保存的规则重新判定。
+规则可按本轮首次绑定账号判断资格。停用目标账号调度时，普通新请求恢复常规选号，保留本轮资格与计数。
+管理端成功改绑 Token 主绑定后，本轮停止计数和自动切换，下一轮沿用已保存的规则重新判定。
 完整合同见[账号亲和与换号](api.md#账号亲和与换号)，回归入口为 [Token 选号测试](../backend/crates/providers/openai/tests/credential/contract/token_count.rs)和 [Redis 绑定测试](../backend/crates/gateway-store/tests/redis/provider_session_affinity.rs)
 
 ### 点数支出开关

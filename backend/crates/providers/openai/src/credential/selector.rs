@@ -867,17 +867,32 @@ impl CodexCredentialSelector {
                 .as_ref()
                 .and_then(|_| healthy_binding.map(ProviderSessionBinding::account_id));
             let projection_started = std::time::Instant::now();
-            let accounts = if let Some(target) = pinned_account
+            let single_target = pinned_account
                 .as_ref()
                 .or(queued_account.as_ref())
                 .or(rule_target)
-                .or(projected_account)
-            {
+                .or(projected_account);
+            let selected_account = if let Some(target) = single_target {
                 self.repository
                     .store()
                     .get_account(target)
                     .await
                     .map_err(|source| CredentialSelectionError::Store(ErrorSource::new(source)))?
+            } else {
+                None
+            };
+            // 仅普通新链可绕过已明确停用调度的规则目标，保留本轮计数和切换资格
+            let disabled_target = token_selection
+                && rule_target.is_some()
+                && request_switched.is_none()
+                && selected_account
+                    .as_ref()
+                    .is_some_and(|account| !account.enabled());
+            let rule_target = rule_target.filter(|_| !disabled_target);
+            let switched = rule_target.is_some();
+            *rule_target_selected = switched;
+            let accounts = if single_target.is_some() && !disabled_target {
+                selected_account
                     .filter(|account| diagnostic || account.enabled())
                     .into_iter()
                     .collect()
