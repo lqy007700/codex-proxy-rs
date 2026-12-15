@@ -56,6 +56,7 @@ export function useSettingsForm() {
     maxAccountRotations: null as number | null,
     recoveryAttempts: null as number | null,
     recoveryRotationAttempts: null as number | null,
+    apiKeySessionResetRecovery: false,
     openaiSessionAffinityTtlHours: null as number | null,
     maxWaitingPerKey: null as number | null,
     maxWaitingPerAccount: null as number | null,
@@ -167,6 +168,7 @@ export function useSettingsForm() {
     form.maxAccountRotations = data.maxAccountRotations
     form.recoveryAttempts = data.recoveryAttempts
     form.recoveryRotationAttempts = data.recoveryRotationAttempts
+    form.apiKeySessionResetRecovery = data.apiKeySessionResetRecovery
     form.openaiSessionAffinityTtlHours = data.openaiSessionAffinityTtlHours
     form.maxWaitingPerKey = data.maxWaitingPerKey
     form.maxWaitingPerAccount = data.maxWaitingPerAccount
@@ -444,6 +446,7 @@ export function useSettingsForm() {
         maxAccountRotations,
         recoveryAttempts,
         recoveryRotationAttempts,
+        apiKeySessionResetRecovery: form.apiKeySessionResetRecovery,
         openaiSessionAffinityTtlHours,
         maxWaitingPerKey,
         maxWaitingPerAccount,

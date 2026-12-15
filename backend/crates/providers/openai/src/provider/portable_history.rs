@@ -8,6 +8,8 @@ use gateway_core::provider_ports::{
 use gateway_core::upstream::RequestRecoveryData;
 use sha2::{Digest, Sha256};
 
+use crate::session_reset::{CodexSessionResetState, SessionResetScope};
+
 use super::*;
 
 const CACHE_TIMEOUT: Duration = Duration::from_millis(100);
@@ -17,6 +19,7 @@ struct HistoryRecovery {
     target: ProviderSessionAffinityKey,
     account_id: String,
     fingerprints: BTreeSet<String>,
+    session_epoch: Option<u64>,
 }
 
 pub(super) struct HistoryAttempt {
@@ -25,15 +28,63 @@ pub(super) struct HistoryAttempt {
     candidates: BTreeSet<String>,
     eligibility: Result<(), &'static str>,
     incremental: bool,
-    pending_commit: bool,
+    portable_history_enabled: bool,
+    session_reset_enabled: bool,
+    session_reset_scope: Option<SessionResetScope>,
+    active_session_epoch: u64,
+    pending_history_commit: bool,
+    pending_session_commit: bool,
     ttl: Duration,
 }
 
-fn enabled(context: &AttemptContext) -> bool {
+fn portable_history_enabled(context: &AttemptContext) -> bool {
     !context.is_diagnostic_required_account()
         && context
             .account_scope()
             .is_some_and(|scope| scope.portable_history())
+}
+
+fn session_reset_enabled(context: &AttemptContext, lease: &CodexCredentialLease) -> bool {
+    !context.is_diagnostic_required_account()
+        && matches!(
+            lease.authentication(),
+            crate::credential::CodexRuntimeAuthentication::ApiKey(_)
+        )
+        && context
+            .account_selection_policy()
+            .api_key_session_reset_recovery()
+}
+
+fn is_api_key_session_unavailable(error: &ProviderError) -> bool {
+    let Some(fields) = error.upstream_failure_fields() else {
+        return false;
+    };
+    let status_matches = fields.status == Some(409);
+    let code_matches = fields
+        .code
+        .as_deref()
+        .is_some_and(|code| code.trim().eq_ignore_ascii_case("request_rejected"));
+    let type_matches = fields
+        .error_type
+        .as_deref()
+        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("invalid_request_error"));
+    if !(status_matches && code_matches && type_matches) {
+        return false;
+    }
+    let message = fields.message.as_deref().or_else(|| {
+        error
+            .client_visible_upstream_error()
+            .map(ClientVisibleUpstreamError::message)
+    });
+    message.is_some_and(contains_session_unavailable_signal)
+}
+
+fn contains_session_unavailable_signal(message: &str) -> bool {
+    if message.contains("会话") {
+        return true;
+    }
+    let lower = message.to_ascii_lowercase();
+    lower.contains("session") || lower.contains("conversation")
 }
 
 struct DigestWriter(Sha256);
@@ -112,6 +163,13 @@ fn replay_eligibility(
     {
         return Err("conversation_reference");
     }
+    if let Some(Value::String(text)) = request.body().get("input") {
+        return if text.trim().is_empty() {
+            Err("readable_history_missing")
+        } else {
+            Ok(())
+        };
+    }
     let input = request
         .body()
         .get("input")
@@ -177,20 +235,26 @@ fn replay_eligibility(
 }
 
 impl HistoryAttempt {
+    #[expect(clippy::too_many_arguments)]
     pub(super) async fn prepare(
         request: &mut CodexResponsesRequest,
         context: &AttemptContext,
         lease: &CodexCredentialLease,
         response_origin: &Url,
         cache: &dyn ProviderHistoryExclusionPort,
+        session_reset: &CodexSessionResetState,
+        session_key: Option<&ProviderSessionAffinityKey>,
         thread: Option<&str>,
     ) -> Result<Option<Self>, ProviderError> {
-        if !enabled(context) {
+        let portable_enabled = portable_history_enabled(context);
+        let reset_enabled = session_reset_enabled(context, lease);
+        if !portable_enabled && !reset_enabled {
             return Ok(None);
         }
         let initial_candidates = candidates(request);
-        // 正常无密文输入不访问 Redis，也不复制整份请求
-        if initial_candidates.is_empty()
+        // 仅开启可移植历史且无密文输入时不访问 Redis，也不复制整份请求
+        if !reset_enabled
+            && initial_candidates.is_empty()
             && context.request_recovery().is_none()
             && request.previous_response_id().is_none()
             && context.continuation().is_none()
@@ -242,11 +306,35 @@ impl HistoryAttempt {
         } else {
             cache_scope.clone()
         };
+        let session_reset_scope = reset_enabled
+            .then(|| {
+                let anchor = session_key
+                    .map(ProviderSessionAffinityKey::expose_to_store)
+                    .or(thread)?;
+                let reset_fields = (
+                    "codex-session-reset-scope-v1",
+                    session_namespace.as_str(),
+                    PROVIDER_NAME,
+                    anchor,
+                    lease.account_id().as_str(),
+                    account.revision().get(),
+                    endpoint,
+                );
+                let key = ProviderSessionAffinityKey::try_new(digest_json(
+                    b"codex-session-reset-scope-v1\0",
+                    &reset_fields,
+                )?)
+                .ok()?;
+                Some(session_reset.scope(lease.account_id(), &key))
+            })
+            .flatten();
         let eligibility = replay_eligibility(request, context);
-        context.trace().record_evidence(
-            "provider.history_prepared",
-            json!({"eligible":eligibility.is_ok(), "reason":eligibility.err(), "candidateItems":initial_candidates.len(), "requestRecovery":context.request_recovery().is_some()}),
-        );
+        if portable_enabled {
+            context.trace().record_evidence(
+                "provider.history_prepared",
+                json!({"eligible":eligibility.is_ok(), "reason":eligibility.err(), "candidateItems":initial_candidates.len(), "requestRecovery":context.request_recovery().is_some()}),
+            );
+        }
         let ttl = context
             .account_selection_policy()
             .openai_session_affinity_ttl()
@@ -255,42 +343,68 @@ impl HistoryAttempt {
             .request_recovery()
             .and_then(RequestRecoveryData::downcast_ref::<HistoryRecovery>);
         let mut excluded = BTreeSet::new();
-        let mut pending_commit = false;
-        if let Some(approved) = approved {
+        let mut pending_history_commit = false;
+        let mut pending_session_commit = false;
+        let active_session_epoch = if let Some(approved) = approved {
             if approved.account_id == lease.account_id().as_str() && approved.target != target {
                 return Err(unavailable("history_target_changed"));
             }
             eligibility.map_err(unavailable)?;
             // 转换归当前逻辑请求，合法换号后仍须沿用；成功缓存仍使用本次目标的作用域
             excluded.clone_from(&approved.fingerprints);
-            pending_commit = true;
-        } else if eligibility.is_ok() && initial_candidates.len() <= MAX_HISTORY_EXCLUSIONS {
-            let result = tokio::select! {
-                biased;
-                () = context.cancellation().cancelled() => return Err(provider_error(ProviderErrorKind::Cancelled, UpstreamSendState::NotSent)),
-                result = tokio::time::timeout(CACHE_TIMEOUT, cache.matching(&cache_scope, &initial_candidates, ttl)) => result,
-            };
-            match result {
-                Ok(Ok(matching)) => excluded = matching,
-                _ => context.trace().record_evidence(
-                    "provider.history_cache",
-                    json!({"operation":"matching", "available":false}),
-                ),
+            pending_history_commit = !excluded.is_empty();
+            if reset_enabled
+                && let Some(epoch) = approved.session_epoch
+                && epoch > 0
+            {
+                pending_session_commit = true;
+                epoch
+            } else {
+                0
             }
-        }
+        } else {
+            let epoch = session_reset_scope
+                .as_ref()
+                .map_or(0, |scope| session_reset.current_epoch(scope));
+            if eligibility.is_ok()
+                && !initial_candidates.is_empty()
+                && initial_candidates.len() <= MAX_HISTORY_EXCLUSIONS
+                && (portable_enabled || epoch > 0)
+            {
+                let result = tokio::select! {
+                    biased;
+                    () = context.cancellation().cancelled() => return Err(provider_error(ProviderErrorKind::Cancelled, UpstreamSendState::NotSent)),
+                    result = tokio::time::timeout(CACHE_TIMEOUT, cache.matching(&cache_scope, &initial_candidates, ttl)) => result,
+                };
+                match result {
+                    Ok(Ok(matching)) => excluded = matching,
+                    _ => context.trace().record_evidence(
+                        "provider.history_cache",
+                        json!({"operation":"matching", "available":false}),
+                    ),
+                }
+            }
+            epoch
+        };
         let removed = if excluded.is_empty() {
             0
         } else {
             filter(request, &excluded)
         };
-        if pending_commit {
+        if approved.is_some() {
             // 后续 attempt 仍从原始输入编码，必须同时重用已批准的排除集和新链边界
             clear_request_turn_state(request);
         }
         if removed > 0 {
             context.trace().record_evidence(
                 "provider.request.portable_history",
-                json!({"removedReasoningItems":removed, "requestRecovery":pending_commit}),
+                json!({"removedReasoningItems":removed, "requestRecovery":pending_history_commit}),
+            );
+        }
+        if active_session_epoch > 0 {
+            context.trace().record_evidence(
+                "provider.request.session_reset",
+                json!({"epoch":active_session_epoch, "requestRecovery":pending_session_commit}),
             );
         }
         let candidates = initial_candidates.difference(&excluded).cloned().collect();
@@ -299,15 +413,25 @@ impl HistoryAttempt {
                 target,
                 account_id: lease.account_id().as_str().to_owned(),
                 fingerprints: excluded,
+                session_epoch: None,
             },
             cache_scope,
             candidates,
             eligibility,
             incremental: request.previous_response_id().is_some()
                 || context.continuation().is_some(),
-            pending_commit,
+            portable_history_enabled: portable_enabled,
+            session_reset_enabled: reset_enabled,
+            session_reset_scope,
+            active_session_epoch,
+            pending_history_commit,
+            pending_session_commit,
             ttl,
         }))
+    }
+
+    pub(super) const fn session_epoch(&self) -> u64 {
+        self.active_session_epoch
     }
 
     fn map_error(
@@ -316,15 +440,29 @@ impl HistoryAttempt {
         replay_closed: bool,
         context: &AttemptContext,
     ) -> ProviderError {
-        let explicit_rejection = error.upstream_failure_fields().is_some_and(|fields| {
-            fields.code.as_deref().is_some_and(|code| {
-                code.trim()
-                    .eq_ignore_ascii_case("invalid_encrypted_content")
-            }) && matches!(fields.status, None | Some(200 | 400 | 409 | 422))
-        });
-        if !explicit_rejection {
-            return error;
+        if self.portable_history_enabled {
+            let explicit_rejection = error.upstream_failure_fields().is_some_and(|fields| {
+                fields.code.as_deref().is_some_and(|code| {
+                    code.trim()
+                        .eq_ignore_ascii_case("invalid_encrypted_content")
+                }) && matches!(fields.status, None | Some(200 | 400 | 409 | 422))
+            });
+            if explicit_rejection {
+                return self.map_history_rejection(error, replay_closed, context);
+            }
         }
+        if self.session_reset_enabled && is_api_key_session_unavailable(&error) {
+            return self.map_session_unavailable(error, replay_closed, context);
+        }
+        error
+    }
+
+    fn map_history_rejection(
+        &self,
+        error: ProviderError,
+        replay_closed: bool,
+        context: &AttemptContext,
+    ) -> ProviderError {
         let blocker = [
             (replay_closed, "output_delivered"),
             (
@@ -378,11 +516,66 @@ impl HistoryAttempt {
         error.with_request_recovery(RequestRecoveryData::new(recovery))
     }
 
+    fn map_session_unavailable(
+        &self,
+        error: ProviderError,
+        replay_closed: bool,
+        context: &AttemptContext,
+    ) -> ProviderError {
+        let blocker = [
+            (replay_closed, "output_delivered"),
+            (
+                error.send_state() == UpstreamSendState::Ambiguous,
+                "send_ambiguous",
+            ),
+            (context.cancellation().is_cancelled(), "cancelled"),
+            (context.deadline().is_elapsed(), "deadline_elapsed"),
+            (
+                context.request_recovery().is_some(),
+                "recovery_already_attempted",
+            ),
+            (self.session_reset_scope.is_none(), "session_scope_missing"),
+        ]
+        .into_iter()
+        .find_map(|(blocked, reason)| blocked.then_some(reason));
+        if let Some(reason) = blocker {
+            context.trace().record_evidence(
+                "provider.session_reset",
+                json!({"eligible":false,"reason":reason}),
+            );
+            return error;
+        }
+        if self.incremental {
+            context.trace().record_evidence("provider.session_reset", json!({"eligible":false,"reason":"incremental_history","action":"client_full_replay"}));
+            return project_continuation_replay_error(
+                error,
+                "upstream_session_unavailable_requires_full_input",
+            );
+        }
+        if let Err(reason) = self.eligibility {
+            context.trace().record_evidence(
+                "provider.session_reset",
+                json!({"eligible":false,"reason":reason}),
+            );
+            return error;
+        }
+        let next_epoch = self.active_session_epoch.saturating_add(1);
+        let mut recovery = self.recovery.clone();
+        recovery.session_epoch = Some(next_epoch);
+        // 切换新会话代次时同步剔除旧加密推理项，避免二次撞上跨会话密文拒收
+        recovery
+            .fingerprints
+            .extend(self.candidates.iter().cloned());
+        context.trace().record_evidence("provider.session_reset", json!({"eligible":true,"action":"same_account_session_reset","fromEpoch":self.active_session_epoch,"toEpoch":next_epoch,"excludedItems":recovery.fingerprints.len()}));
+        error.with_approved_request_recovery(RequestRecoveryData::new(recovery))
+    }
+
     pub(super) fn wrap(
         self,
         mut events: EventStream,
         context: AttemptContext,
         cache: Arc<dyn ProviderHistoryExclusionPort>,
+        session_reset: CodexSessionResetState,
     ) -> EventStream {
         Box::pin(async_stream::try_stream! {
             let mut state = self;
@@ -398,15 +591,24 @@ impl HistoryAttempt {
                         && wire.data().pointer("/response/id").and_then(Value::as_str).is_some_and(|id| !id.is_empty())
                         && wire.data().pointer("/response/status").and_then(Value::as_str) == Some("completed"));
                 replay_closed |= event.has_client_event() && !event.is_replayable_prelude();
-                if state.pending_commit && (semantic_output || completed) {
-                    state.pending_commit = false;
-                    let result = tokio::select! {
-                        biased;
-                        () = context.cancellation().cancelled() => None,
-                        result = tokio::time::timeout(CACHE_TIMEOUT, cache.merge(&state.cache_scope, &state.recovery.fingerprints, state.ttl)) => Some(result),
-                    };
-                    let stored = matches!(result, Some(Ok(Ok(true))));
-                    context.trace().record_evidence("provider.history_cache", json!({"operation":"merge", "stored":stored, "excludedItems":state.recovery.fingerprints.len()}));
+                if semantic_output || completed {
+                    if state.pending_session_commit {
+                        state.pending_session_commit = false;
+                        if let Some(scope) = state.session_reset_scope.as_ref() {
+                            let stored = session_reset.commit_epoch(scope, state.active_session_epoch, state.ttl);
+                            context.trace().record_evidence("provider.session_reset_cache", json!({"operation":"commit", "stored":stored, "epoch":state.active_session_epoch}));
+                        }
+                    }
+                    if state.pending_history_commit {
+                        state.pending_history_commit = false;
+                        let result = tokio::select! {
+                            biased;
+                            () = context.cancellation().cancelled() => None,
+                            result = tokio::time::timeout(CACHE_TIMEOUT, cache.merge(&state.cache_scope, &state.recovery.fingerprints, state.ttl)) => Some(result),
+                        };
+                        let stored = matches!(result, Some(Ok(Ok(true))));
+                        context.trace().record_evidence("provider.history_cache", json!({"operation":"merge", "stored":stored, "excludedItems":state.recovery.fingerprints.len()}));
+                    }
                 }
                 yield event;
             }

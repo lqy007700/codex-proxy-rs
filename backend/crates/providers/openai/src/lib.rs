@@ -5,6 +5,7 @@ pub mod config;
 mod jitter;
 mod provider;
 mod request_identity;
+mod session_reset;
 mod session_transport;
 
 /// 持久账号使用的 API Key 认证种类，凭据与账号传输隔离共用
@@ -27,6 +28,7 @@ use crate::credential::{
     CodexCredentialRefreshService, CodexCredentialRepository, CodexCredentialSelector,
     CodexOAuthAdmin, CodexOAuthAdminService,
 };
+use crate::session_reset::CodexSessionResetState;
 use crate::session_transport::CodexSessionTransportRecovery;
 use crate::transport::profile::{
     CodexArtifactProfileCache, CodexDesktopReleaseService, OfficialCodexDesktopReleaseTransport,
@@ -183,6 +185,7 @@ pub async fn initialize(
         CodexCookiePolicy::official().map_err(|_| OpenAiInitializeError::CookiePolicy)?,
     ));
     let session_transport_recovery = CodexSessionTransportRecovery::default();
+    let session_reset_state = CodexSessionResetState::default();
     let core_provider: Arc<dyn Provider> = Arc::new(
         CodexProvider::new(
             selector,
@@ -198,6 +201,7 @@ pub async fn initialize(
         .map_err(OpenAiInitializeError::Provider)?
         .with_history_exclusions(ports.history_exclusions())
         .with_session_transport_recovery(session_transport_recovery.clone())
+        .with_session_reset_state(session_reset_state.clone())
         .with_session_identity(session_identity)
         .with_timezone(config.timezone)
         .with_live_support(repository.clone()),
@@ -253,6 +257,7 @@ pub async fn initialize(
             quota: Arc::clone(&quota),
             catalog: Arc::clone(&catalog),
             session_transport_recovery,
+            session_reset_state,
         },
         websocket_pool,
         desktop_release_status,

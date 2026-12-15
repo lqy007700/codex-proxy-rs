@@ -390,6 +390,7 @@ impl SettingsService for DefaultSettingsService {
     ) -> Result<RuntimeSettings, AdminError> {
         // 省略可选字段时保留持久值，最终写入仍由 revision 防止并发覆盖
         if command.values.recovery_rotation_attempts.is_none()
+            || command.values.api_key_session_reset_recovery.is_none()
             || command.values.quota_reset_window_weights.is_none()
         {
             let current = self
@@ -400,6 +401,10 @@ impl SettingsService for DefaultSettingsService {
                 .values;
             if command.values.recovery_rotation_attempts.is_none() {
                 command.values.recovery_rotation_attempts = current.recovery_rotation_attempts;
+            }
+            if command.values.api_key_session_reset_recovery.is_none() {
+                command.values.api_key_session_reset_recovery =
+                    current.api_key_session_reset_recovery;
             }
             if command.values.quota_reset_window_weights.is_none() {
                 command.values.quota_reset_window_weights = current.quota_reset_window_weights;

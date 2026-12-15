@@ -416,6 +416,7 @@ struct RawJsonEndpointRequest {
 pub(super) struct ColdResponse {
     pub(super) client: CodexBackendClient,
     pub(super) installation_id: String,
+    pub(super) session_epoch: u64,
     pub(super) response_origin: Url,
     pub(super) request: CodexResponsesRequest,
     pub(super) upstream_model: UpstreamModelId,
@@ -833,6 +834,7 @@ pub(super) fn cold_response_stream(response: ColdResponse) -> EventStream {
     let ColdResponse {
         client,
         installation_id,
+        session_epoch,
         response_origin,
         request,
         upstream_model,
@@ -893,7 +895,10 @@ pub(super) fn cold_response_stream(response: ColdResponse) -> EventStream {
                 &authorization,
                 cookie_header.as_ref(),
                 account_selection,
-            ).with_trace(&trace).with_response_control(context.response_control()),
+            )
+            .with_session_epoch(session_epoch)
+            .with_trace(&trace)
+            .with_response_control(context.response_control()),
             active_account.id().as_str(),
             context.deadline(),
             &cancellation,

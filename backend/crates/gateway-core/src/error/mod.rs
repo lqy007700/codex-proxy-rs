@@ -761,6 +761,17 @@ impl ProviderError {
         self
     }
 
+    /// 批准一次专项同账号请求恢复；解除终止标记但不伪造通用重放安全证明，
+    /// 避免触发普通退避重试或跨账号换号
+    #[must_use]
+    pub fn with_approved_request_recovery(
+        mut self,
+        data: crate::upstream::RequestRecoveryData,
+    ) -> Self {
+        self.retry_prohibited = false;
+        self.with_request_recovery(data)
+    }
+
     #[must_use]
     pub fn request_recovery(&self) -> Option<&crate::upstream::RequestRecoveryData> {
         self.pre_delivery_retry.as_ref()?.data.as_ref()

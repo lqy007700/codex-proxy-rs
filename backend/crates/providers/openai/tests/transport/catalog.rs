@@ -443,6 +443,7 @@ fn context() -> CodexRequestContext<'static> {
         parent_thread_id: None,
         cookie_header: None,
         installation_id: Some("installation-123"),
+        session_epoch: 0,
         session_id: None,
         thread_id: None,
         client_request_id: None,

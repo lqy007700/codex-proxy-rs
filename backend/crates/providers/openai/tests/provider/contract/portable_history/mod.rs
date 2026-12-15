@@ -3,6 +3,7 @@
 use super::*;
 
 mod rotation;
+mod session_reset;
 
 fn mixed_history() -> Value {
     json!({

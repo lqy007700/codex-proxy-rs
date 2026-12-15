@@ -103,6 +103,7 @@ export interface RuntimeSettings {
   maxAccountRotations: number
   recoveryAttempts: number
   recoveryRotationAttempts: number
+  apiKeySessionResetRecovery: boolean
   openaiSessionAffinityTtlHours: number
   maxWaitingPerKey: number
   maxWaitingPerAccount: number

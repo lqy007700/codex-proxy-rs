@@ -77,6 +77,9 @@ pub struct RuntimeSettingsValues {
     /// 省略时由持久层保留当前业务换号预算
     #[serde(default, skip_serializing)]
     pub recovery_rotation_attempts: Option<u32>,
+    /// 省略时由持久层保留当前 API Key 会话失效重置开关
+    #[serde(default, skip_serializing)]
+    pub api_key_session_reset_recovery: Option<bool>,
     pub openai_session_affinity_ttl_hours: u32,
     pub responses_max_decompressed_body_bytes: u64,
     pub smart_scheduling: gateway_core::account::SmartSchedulingConfig,

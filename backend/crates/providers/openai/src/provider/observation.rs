@@ -743,6 +743,7 @@ pub(super) fn codex_request_context<'a>(
         parent_thread_id: request.parent_thread_id.as_deref(),
         cookie_header: cookie_header.map(ExposeSecret::expose_secret),
         installation_id: Some(installation_id),
+        session_epoch: 0,
         session_id: request.client_session_id.as_deref(),
         thread_id: request.client_thread_id.as_deref(),
         client_request_id: request.client_request_id.as_deref(),

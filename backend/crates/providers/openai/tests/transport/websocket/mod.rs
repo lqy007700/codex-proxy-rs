@@ -2318,6 +2318,7 @@ async fn codex_backend_client_should_use_websocket_when_previous_response_id_is_
                 parent_thread_id: None,
                 cookie_header: None,
                 installation_id: None,
+                session_epoch: 0,
                 session_id: None,
                 thread_id: None,
                 client_request_id: None,

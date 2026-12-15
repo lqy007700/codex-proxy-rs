@@ -115,6 +115,7 @@ impl CompiledSettings {
         .with_max_account_rotations(settings.max_account_rotations)
         .with_recovery_attempts(settings.recovery_attempts)
         .with_recovery_rotation_attempts(settings.recovery_rotation_attempts)
+        .with_api_key_session_reset_recovery(settings.api_key_session_reset_recovery)
         .with_openai_session_affinity_ttl(Duration::from_secs(
             u64::from(settings.openai_session_affinity_ttl_hours) * 3600,
         ))

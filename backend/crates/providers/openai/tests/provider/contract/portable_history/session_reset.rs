@@ -1,0 +1,515 @@
+//! API Key 上游 409 会话失效时的同账号重置恢复、跨轮次代次保持与安全边界合同测试
+
+use super::*;
+
+fn session_unavailable_409(message: &str) -> ResponseTemplate {
+    ResponseTemplate::new(409).set_body_json(json!({
+        "error": {
+            "code": "request_rejected",
+            "message": message,
+            "type": "invalid_request_error",
+        }
+    }))
+}
+
+fn header_value(request: &wiremock::Request, name: &str) -> Option<String> {
+    request
+        .headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(ToOwned::to_owned)
+}
+
+fn session_operation(body: Value, window_id: Option<&str>) -> Operation {
+    let mut context = Map::from_iter([
+        ("use_websocket".to_owned(), json!(false)),
+        ("responses_lite".to_owned(), json!("false")),
+    ]);
+    if let Some(window_id) = window_id {
+        context.insert("codex_window_id".to_owned(), json!(window_id));
+    }
+    Operation::Generate(GenerateRequest::from_protocol_payload(
+        ProtocolPayload::json_object("openai", body.as_object().unwrap().clone())
+            .unwrap()
+            .with_context(context),
+    ))
+}
+
+fn provider_error_from_engine(error: EngineError) -> gateway_core::error::ProviderError {
+    match error {
+        EngineError::Provider(error) => error,
+        other => panic!("expected ProviderError, got {other:?}"),
+    }
+}
+
+async fn run_session_reset(
+    provider: Arc<CodexProvider>,
+    operation: Operation,
+    session_reset_enabled: bool,
+    portable_history_enabled: bool,
+) -> Result<Vec<ProviderEvent>, EngineError> {
+    start_session_reset(
+        provider,
+        operation,
+        session_reset_enabled,
+        portable_history_enabled,
+    )
+    .await?
+    .collect_uncommitted()
+    .await
+}
+
+async fn start_session_reset(
+    provider: Arc<CodexProvider>,
+    operation: Operation,
+    session_reset_enabled: bool,
+    portable_history_enabled: bool,
+) -> Result<
+    gateway_core::engine::ResponseExecutionSession<
+        super::super::selection_retry::NoopExecutionStore,
+    >,
+    EngineError,
+> {
+    let kind = ProviderKind::new("openai").unwrap();
+    let settings = SettingsValues::new(4, "sticky", Default::default(), None, None)
+        .with_api_key_session_reset_recovery(session_reset_enabled);
+    let snapshot = RuntimeSnapshot::new(
+        ConfigRevision::new(1).unwrap(),
+        settings,
+        vec![kind.clone()],
+        vec![ProviderModel::new(
+            kind,
+            UpstreamModelId::new("gpt-5.4").unwrap(),
+            ModelCapabilities::new(BTreeSet::from([operation.kind()]), Some(32_000))
+                .with_upstream_feature_validation(),
+        )],
+        Vec::new(),
+    )
+    .unwrap();
+    let plan = snapshot
+        .plan(
+            &PublicModelId::new("gpt-5.4").unwrap(),
+            &operation,
+            Arc::new(
+                contract_account_scope()
+                    .as_ref()
+                    .clone()
+                    .with_portable_history(portable_history_enabled),
+            ),
+            &RoutingContext::default(),
+        )
+        .unwrap();
+    let registry = ProviderRegistry::new([provider as Arc<dyn Provider>]).unwrap();
+    let coordinator = AttemptCoordinator::new(GatewayEngine::new(
+        Arc::new(super::super::selection_retry::NoopExecutionStore),
+        registry,
+    ));
+    let mut request = super::super::selection_retry::execution_request(
+        "req_session_reset_contract",
+        &operation,
+        Duration::from_secs(30),
+    );
+    request.client_api_key_ref = ClientApiKeyId::new("key_openai_contract").unwrap();
+    coordinator
+        .start(
+            request,
+            operation,
+            plan,
+            None,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn api_key_session_reset_recovers_on_same_account_and_persists_new_session_epoch() {
+    let server = MockServer::start().await;
+    let rejected_session = Arc::new(Mutex::new(None::<String>));
+    let rejected_for_mock = Arc::clone(&rejected_session);
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(move |request: &wiremock::Request| {
+            let sid = header_value(request, "session-id").unwrap_or_default();
+            let mut rejected = rejected_for_mock.lock().unwrap();
+            let first = rejected.get_or_insert_with(|| sid.clone()).clone();
+            if sid == first {
+                session_unavailable_409("当前会话不可用，请新开会话。")
+            } else {
+                ResponseTemplate::new(200).set_body_raw(CAPTURE_COMPLETED_SSE, "text/event-stream")
+            }
+        })
+        .expect(3)
+        .mount(&server)
+        .await;
+
+    let accounts = Arc::new(MemoryAccountStore::default());
+    accounts
+        .seed_api_key(
+            "acct_provider_contract",
+            server.uri(),
+            provider_openai::credential::ResponsesTransport::Http,
+        )
+        .await;
+    let cache = Arc::new(HistoryCache::default());
+    let provider = with_cache(
+        provider_with_base_url(&accounts, server.uri()),
+        cache.clone(),
+    );
+
+    let mut body = mixed_history();
+    body["session_id"] = json!("01a277c6-7de8-7523-84f4-712780e6829e");
+    body["thread_id"] = json!("01a277c6-7de8-7523-84f4-712780e6829e");
+    body["prompt_cache_key"] = json!("01a277c6-7de8-7523-84f4-712780e6829e");
+    body["client_metadata"]["x-codex-window-id"] = json!("01a277c6-7de8-7523-84f4-712780e6829e:0");
+    body["x-client-request-id"] = json!("01a277c6-7de8-7523-84f4-712780e6829e");
+
+    // 即使 Client Key 未开启 portableHistory，开启会话重置开关后也能单次同账号恢复
+    let window_id = "01a277c6-7de8-7523-84f4-712780e6829e:0";
+    run_session_reset(
+        provider.clone(),
+        session_operation(body.clone(), Some(window_id)),
+        true,
+        false,
+    )
+    .await
+    .expect("first turn should recover seamlessly on same account");
+
+    // 同一窗口继续下一轮：应直接沿用新会话代次并继续剔除已记录的旧加密推理项
+    let mut turn2 = body.clone();
+    turn2["input"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"message","role":"user","content":"Follow up in same window"}));
+    run_session_reset(
+        provider.clone(),
+        session_operation(turn2, Some(window_id)),
+        true,
+        false,
+    )
+    .await
+    .expect("second turn should reuse committed session epoch without 409");
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 3);
+
+    let sid0 = header_value(&requests[0], "session-id").unwrap();
+    let tid0 = header_value(&requests[0], "thread-id").unwrap();
+    let win0 = header_value(&requests[0], "x-codex-window-id").unwrap();
+    let creq0 = header_value(&requests[0], "x-client-request-id").unwrap();
+    let pck0 = captured_request_body(&requests[0])["prompt_cache_key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let sid1 = header_value(&requests[1], "session-id").unwrap();
+    let tid1 = header_value(&requests[1], "thread-id").unwrap();
+    let win1 = header_value(&requests[1], "x-codex-window-id").unwrap();
+    let creq1 = header_value(&requests[1], "x-client-request-id").unwrap();
+    let pck1 = captured_request_body(&requests[1])["prompt_cache_key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    assert_eq!(sid0, tid0);
+    assert_eq!(sid1, tid1);
+    assert_ne!(sid0, sid1);
+    assert_ne!(win0, win1);
+    assert_ne!(creq0, creq1);
+    assert_ne!(pck0, pck1);
+    assert!(win1.ends_with(":0"));
+    assert!(header_value(&requests[1], "x-codex-turn-state").is_none());
+
+    // 重放与后续轮次都已移除旧加密 reasoning，同时完整保留可读消息与工具调用
+    let input1 = captured_request_body(&requests[1])["input"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(!input1.iter().any(|item| item["type"] == "reasoning"));
+    assert!(input1.iter().any(|item| item["call_id"] == "call_original"));
+    assert!(
+        input1
+            .iter()
+            .any(|item| item["content"] == "What was the value?")
+    );
+
+    let sid2 = header_value(&requests[2], "session-id").unwrap();
+    let pck2 = captured_request_body(&requests[2])["prompt_cache_key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(sid2, sid1);
+    assert_eq!(pck2, pck1);
+    let input2 = captured_request_body(&requests[2])["input"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(!input2.iter().any(|item| item["id"] == "rs_channel_a"));
+    assert!(
+        input2
+            .iter()
+            .any(|item| item["content"] == "Follow up in same window")
+    );
+    assert_eq!(cache.writes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn api_key_session_reset_disabled_by_default_does_not_retry_409() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(session_unavailable_409("当前会话不可用，请新开会话。"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let accounts = Arc::new(MemoryAccountStore::default());
+    accounts
+        .seed_api_key(
+            "acct_provider_contract",
+            server.uri(),
+            provider_openai::credential::ResponsesTransport::Http,
+        )
+        .await;
+    let provider = provider_with_base_url(&accounts, server.uri());
+
+    let mut body = mixed_history();
+    body["session_id"] = json!("01a277c6-7de8-7523-84f4-712780e6829e");
+    let err = provider_error_from_engine(
+        run_session_reset(
+            provider,
+            history_operation(body, false, false),
+            false,
+            false,
+        )
+        .await
+        .unwrap_err(),
+    );
+    assert_eq!(err.upstream_status(), Some(409));
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn api_key_session_reset_stops_after_single_retry_without_committing_epoch() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(session_unavailable_409("当前会话不可用，请新开会话。"))
+        .expect(4)
+        .mount(&server)
+        .await;
+
+    let accounts = Arc::new(MemoryAccountStore::default());
+    accounts
+        .seed_api_key(
+            "acct_affinity_switch_a",
+            server.uri(),
+            provider_openai::credential::ResponsesTransport::Http,
+        )
+        .await;
+    accounts
+        .seed_api_key(
+            "acct_affinity_switch_b",
+            server.uri(),
+            provider_openai::credential::ResponsesTransport::Http,
+        )
+        .await;
+    let provider = provider_with_base_url(&accounts, server.uri());
+
+    let mut body = mixed_history();
+    body["session_id"] = json!("01a277c6-7de8-7523-84f4-712780e6829f");
+    body["thread_id"] = json!("01a277c6-7de8-7523-84f4-712780e6829f");
+
+    // 首次请求：仅同账号重试 1 次（共 2 次），不跨账号轮换，也不提交未成功的代次
+    let err1 = provider_error_from_engine(
+        run_session_reset(
+            provider.clone(),
+            history_operation(body.clone(), false, false),
+            true,
+            false,
+        )
+        .await
+        .unwrap_err(),
+    );
+    assert_eq!(err1.upstream_status(), Some(409));
+
+    // 再次请求：因上次未提交，仍应从 epoch=0 起步再尝试一次 epoch=1
+    let err2 = provider_error_from_engine(
+        run_session_reset(provider, history_operation(body, false, false), true, false)
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(err2.upstream_status(), Some(409));
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(
+        header_value(&requests[0], "session-id"),
+        header_value(&requests[2], "session-id")
+    );
+    assert_eq!(
+        header_value(&requests[1], "session-id"),
+        header_value(&requests[3], "session-id")
+    );
+    assert_ne!(
+        header_value(&requests[0], "session-id"),
+        header_value(&requests[1], "session-id")
+    );
+}
+
+#[tokio::test]
+async fn api_key_session_reset_ignores_oauth_and_non_session_409() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(session_unavailable_409("当前会话不可用，请新开会话。"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(session_unavailable_409("并发写入冲突，请稍后重试。"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // 1. OAuth 账号即使开关开启也不触发 API Key 会话重置
+    let oauth_accounts = Arc::new(MemoryAccountStore::default());
+    create_account(&oauth_accounts, "acct_provider_contract").await;
+    let oauth_provider = provider_with_base_url(&oauth_accounts, server.uri());
+    let mut body = mixed_history();
+    body["session_id"] = json!("01a277c6-7de8-7523-84f4-712780e68300");
+    let oauth_err = provider_error_from_engine(
+        run_session_reset(
+            oauth_provider,
+            history_operation(body.clone(), false, false),
+            true,
+            false,
+        )
+        .await
+        .unwrap_err(),
+    );
+    assert_eq!(oauth_err.upstream_status(), Some(409));
+
+    // 2. API Key 账号收到非会话语义的 409 request_rejected 不重试
+    let api_accounts = Arc::new(MemoryAccountStore::default());
+    api_accounts
+        .seed_api_key(
+            "acct_provider_contract",
+            server.uri(),
+            provider_openai::credential::ResponsesTransport::Http,
+        )
+        .await;
+    let api_provider = provider_with_base_url(&api_accounts, server.uri());
+    let api_err = provider_error_from_engine(
+        run_session_reset(
+            api_provider,
+            history_operation(body, false, false),
+            true,
+            false,
+        )
+        .await
+        .unwrap_err(),
+    );
+    assert_eq!(api_err.upstream_status(), Some(409));
+}
+
+#[tokio::test]
+async fn api_key_session_reset_supports_plain_string_input_and_incremental_requests_full_replay() {
+    let server = MockServer::start().await;
+    let calls = AtomicUsize::new(0);
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(move |request: &wiremock::Request| {
+            let body = captured_request_body(request);
+            if body.get("previous_response_id").is_some() {
+                return session_unavailable_409(
+                    "Session is unavailable, please start a new session.",
+                );
+            }
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                session_unavailable_409("Session is unavailable, please start a new session.")
+            } else {
+                ResponseTemplate::new(200).set_body_raw(CAPTURE_COMPLETED_SSE, "text/event-stream")
+            }
+        })
+        .expect(3)
+        .mount(&server)
+        .await;
+
+    let accounts = Arc::new(MemoryAccountStore::default());
+    accounts
+        .seed_api_key(
+            "acct_provider_contract",
+            server.uri(),
+            provider_openai::credential::ResponsesTransport::Http,
+        )
+        .await;
+    let provider = provider_with_base_url(&accounts, server.uri());
+
+    // 1. 普通 Agent 的字符串输入（无加密 reasoning、无显式 thread-id）也能重置会话标识恢复
+    let plain_body = json!({
+        "model": "gpt-5.4",
+        "input": "Hello from another agent",
+        "prompt_cache_key": "agent-custom-cache-key",
+    });
+    run_session_reset(
+        provider.clone(),
+        history_operation(plain_body, false, false),
+        true,
+        false,
+    )
+    .await
+    .expect("plain string input should recover via session reset");
+
+    // 2. 增量续接请求不能擅自丢弃 previous_response_id 重放，应投影客户端全量重放信号
+    let incremental_body = json!({
+        "model": "gpt-5.4",
+        "previous_response_id": "resp_old_chain",
+        "input": [{"type": "message", "role": "user", "content": "next turn"}],
+        "session_id": "01a277c6-7de8-7523-84f4-712780e68301",
+    });
+    let owner = ProviderAccountStateOwner::new(
+        ProviderKind::new("openai").expect("provider"),
+        ProviderAccountId::new("acct_provider_contract").expect("owner account id"),
+    );
+    let context = AttemptContext::new(
+        RequestAttemptContext::new(
+            ModelRequestId::new("req_incremental_session_reset").expect("request id"),
+            ClientApiKeyId::new("key_openai_contract").expect("client key id"),
+        ),
+        NonZeroU32::new(1).expect("attempt"),
+        SystemTime::now() + Duration::from_secs(30),
+        account_policy().with_api_key_session_reset_recovery(true),
+        AccountAttemptContext::new(BTreeSet::new(), None, Some(owner))
+            .with_account_scope(contract_account_scope()),
+        None,
+        CancellationToken::new(),
+    );
+    let mut stream = provider
+        .execute(
+            planned_request("openai", history_operation(incremental_body, false, false)),
+            context,
+        )
+        .await
+        .unwrap();
+    let err = loop {
+        match stream.next().await {
+            Some(Err(error)) => break error,
+            Some(Ok(_)) => (),
+            None => panic!("expected upstream rejection"),
+        }
+    };
+    assert_eq!(err.upstream_status(), Some(409));
+    assert_eq!(
+        err.continuation_recovery_disposition(),
+        Some(ContinuationRecoveryDisposition::ClientReplayRequired)
+    );
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 3);
+    assert_ne!(
+        captured_request_body(&requests[0])["prompt_cache_key"],
+        captured_request_body(&requests[1])["prompt_cache_key"]
+    );
+}

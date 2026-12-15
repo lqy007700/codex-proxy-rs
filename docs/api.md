@@ -2140,7 +2140,7 @@ Redis 操作回执保留 30 天；预览日志在到期 30 天后随新预览按
 | 凭据刷新 | `refreshMarginSeconds`、`refreshConcurrency` |
 | [并发与排队](#并发与排队) | `maxConcurrentPerAccount`、`maxWaitingPerKey`、`maxWaitingPerAccount`、`openaiGuardianReservedConcurrency`、`concurrencyWaitTimeoutSeconds` |
 | [上游重试等待](#容量拒绝与重试) | `maxRetryAfterSeconds` |
-| [亲和与换号](#账号亲和与换号) | `openaiAccountAffinity`、`openaiSessionAffinityTtlHours`、`maxAccountRotations`、`recoveryAttempts`、`recoveryRotationAttempts` |
+| [亲和与换号](#账号亲和与换号) | `openaiAccountAffinity`、`openaiSessionAffinityTtlHours`、`maxAccountRotations`、`recoveryAttempts`、`recoveryRotationAttempts`、`apiKeySessionResetRecovery` |
 | [调度策略](#智能调度) | `rotationStrategy`、`smartScheduling`、`quotaResetWindowWeights` |
 | [请求解压](#请求解压上限) | `responsesMaxDecompressedBodyBytes` |
 | [客户端门禁](#1-鉴权与公共约定) | `minCodexDesktopVersion`、`minCodexCliVersion` |
@@ -2324,7 +2324,10 @@ New API 已识别 Token 在 `preferred` 与 `strict` 下额外保留一个主账
 总路由尝试仍最多 32 次，其他恢复占用路由次数时可提前结束普通阶段，为保底保留最后一次机会。
 提高任何预算都不放宽安全重放或交付后的重试限制。
 设置更新请求须包含账号亲和、亲和时长与其他恢复换号上限；未提供 `recoveryAttempts` 时使用默认值 4，
-省略 `recoveryRotationAttempts` 时保留已有值。
+省略 `recoveryRotationAttempts` 或 `apiKeySessionResetRecovery` 时保留已有值。
+`apiKeySessionResetRecovery` 默认 `false`，显式 `null` 按参数校验拒绝。
+开启后，仅对 OpenAI API Key 账号生效：当上游返回 HTTP `409`、`code: "request_rejected"`、`type: "invalid_request_error"` 且错误消息指向会话不可用时，全量历史请求在当前账号递增会话代次并重新派生出站会话标识、清除旧 turn state 与加密推理项后静默重试 1 次，成功后在会话有效期内沿用新代次；增量续接请求则投影客户端完整重放信号，不跳过 `previous_response_id`。
+二次尝试仍失败时不提交新代次，也不触发跨账号换号；账号「恢复状态」会同时清除该账号的进程内会话代次。
 保存后对新请求生效，执行中请求及其重试沿用冻结值
 
 ### 请求解压上限

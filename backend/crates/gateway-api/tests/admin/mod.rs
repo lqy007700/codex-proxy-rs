@@ -679,6 +679,10 @@ impl SettingsStore for MemorySettingsStore {
                     .values
                     .recovery_rotation_attempts
                     .or(settings.values.recovery_rotation_attempts),
+                api_key_session_reset_recovery: command
+                    .values
+                    .api_key_session_reset_recovery
+                    .or(settings.values.api_key_session_reset_recovery),
                 openai_session_affinity_ttl_hours: command.values.openai_session_affinity_ttl_hours,
                 responses_max_decompressed_body_bytes: command
                     .values
@@ -1932,6 +1936,7 @@ fn test_runtime_settings() -> RuntimeSettings {
             recovery_rotation_attempts: Some(
                 gateway_core::account::default_recovery_rotation_attempts(),
             ),
+            api_key_session_reset_recovery: Some(false),
             openai_session_affinity_ttl_hours: 24,
             responses_max_decompressed_body_bytes: 64 * 1024 * 1024,
             smart_scheduling: gateway_core::account::SmartSchedulingConfig::default(),

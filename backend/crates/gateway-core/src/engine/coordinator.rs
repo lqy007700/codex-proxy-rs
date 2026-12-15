@@ -327,6 +327,7 @@ where
                     "maxAccountRotations": plan.account_selection_policy().max_account_rotations(),
                     "recoveryAttempts": plan.account_selection_policy().recovery_attempts(),
                     "recoveryRotationAttempts": plan.account_selection_policy().recovery_rotation_attempts(),
+                    "apiKeySessionResetRecovery": plan.account_selection_policy().api_key_session_reset_recovery(),
                     "maxRoutingAttempts": plan.max_attempts().get(),
                     "maxConcurrentPerAccount": plan.account_selection_policy().max_concurrent_per_account().get(),
                     "queueMaxWaiting": plan.account_selection_policy().queue_policy().max_waiting,

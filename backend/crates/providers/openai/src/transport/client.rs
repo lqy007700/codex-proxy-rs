@@ -492,6 +492,8 @@ pub struct CodexRequestContext<'a> {
     pub cookie_header: Option<&'a str>,
     /// 本次请求生效的安装 ID
     pub installation_id: Option<&'a str>,
+    /// API Key 会话失效恢复后的出站会话代次，0 表示沿用原始映射
+    pub session_epoch: u64,
     /// 客户端 session ID
     pub session_id: Option<&'a str>,
     /// 客户端 thread ID
@@ -527,6 +529,7 @@ impl<'a> CodexRequestContext<'a> {
             parent_thread_id: None,
             cookie_header: None,
             installation_id,
+            session_epoch: 0,
             session_id: None,
             thread_id: None,
             client_request_id: None,
@@ -538,6 +541,12 @@ impl<'a> CodexRequestContext<'a> {
     #[must_use]
     pub const fn with_trace(mut self, trace: &'a gateway_core::diagnostics::TraceContext) -> Self {
         self.trace = Some(trace);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_session_epoch(mut self, session_epoch: u64) -> Self {
+        self.session_epoch = session_epoch;
         self
     }
 

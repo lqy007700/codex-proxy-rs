@@ -45,6 +45,8 @@ Core 统一负责退避、阶段推进和安全重放，Provider 负责错误分
 
 明确的 OpenAI API 支出上限拒绝直接结束本次请求，详见[额度耗尽与续写](api.md#额度耗尽与续写)。
 
+开启 `apiKeySessionResetRecovery` 时，OpenAI API Key 账号收到 HTTP `409` 会话不可用拒绝（`request_rejected` / `invalid_request_error`）会按`(账号, 逻辑会话)`递增进程内会话代次并走同账号 `SameAccountRequestRecovery` 重放 1 次，同时剔除旧加密推理项；成功后提交新代次供同一会话后续轮次复用，详见[账号亲和与换号](api.md#账号亲和与换号)
+
 上述顺序是预算允许且候选可用时的恢复路径，不保证每次请求走满次数。
 任意一次成功即结束；原账号明确不可用可提前换号，没有其他普通账号时可进入保底，没有保底时返回最后一次上游错误。
 同账号退避后若原账号已不可用，允许在原有安全门禁和预算内重新选号，不因固定重试账号失效直接丢失恢复机会。
@@ -64,6 +66,7 @@ Core 统一负责退避、阶段推进和安全重放，Provider 负责错误分
 | 职责 | 代码与回归入口 |
 | --- | --- |
 | 错误分类和重放资格 | [diagnostics.rs](../backend/crates/providers/openai/src/transport/diagnostics/mod.rs)、[failure.rs](../backend/crates/providers/openai/src/provider/failure.rs)、[Provider 恢复测试](../backend/crates/providers/openai/tests/provider/contract/selection_retry.rs) |
+| API Key 会话代次重置 | [session_reset.rs](../backend/crates/providers/openai/src/session_reset.rs)、[portable_history.rs](../backend/crates/providers/openai/src/provider/portable_history.rs)、[correlation.rs](../backend/crates/providers/openai/src/transport/correlation.rs)、[会话重置测试](../backend/crates/providers/openai/tests/provider/contract/portable_history/session_reset.rs) |
 | 共享预算、退避、换号和终态 | [coordinator.rs](../backend/crates/gateway-core/src/engine/coordinator.rs)、[recovery.rs](../backend/crates/gateway-core/src/engine/recovery.rs)、[协调器测试](../backend/crates/gateway-core/tests/engine/coordinator.rs) |
 
 ## 账号调度与额度

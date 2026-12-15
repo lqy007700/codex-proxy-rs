@@ -70,7 +70,11 @@ impl CodexBackendClient {
             );
         }
         self.append_middleware_headers(&mut headers)?;
-        super::correlation::scope_headers(&mut headers, context.installation_id);
+        super::correlation::scope_headers(
+            &mut headers,
+            context.installation_id,
+            context.session_epoch,
+        );
         Ok(headers)
     }
 

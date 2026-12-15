@@ -67,6 +67,7 @@ use crate::credential::{
 use crate::credential::{
     CodexCredentialCodec, CodexOAuthSecret, oauth_owner_ref, parse_access_token_expiration,
 };
+use crate::session_reset::CodexSessionResetState;
 use crate::session_transport::CodexSessionTransportRecovery;
 use crate::transport::CodexWebSocketPool;
 use crate::transport::profile::{
@@ -90,6 +91,7 @@ pub(crate) struct OpenAiAdminProvider {
     quota: Arc<CodexCredentialQuotaService>,
     catalog: Arc<CodexCredentialCatalogService>,
     session_transport_recovery: CodexSessionTransportRecovery,
+    session_reset_state: CodexSessionResetState,
     websocket_pool: Arc<CodexWebSocketPool>,
     desktop_release: CodexDesktopReleaseStatus,
 }
@@ -101,6 +103,7 @@ pub(crate) struct OpenAiAdminServices {
     pub(crate) quota: Arc<CodexCredentialQuotaService>,
     pub(crate) catalog: Arc<CodexCredentialCatalogService>,
     pub(crate) session_transport_recovery: CodexSessionTransportRecovery,
+    pub(crate) session_reset_state: CodexSessionResetState,
 }
 
 impl OpenAiAdminProvider {
@@ -123,6 +126,7 @@ impl OpenAiAdminProvider {
             quota: services.quota,
             catalog: services.catalog,
             session_transport_recovery: services.session_transport_recovery,
+            session_reset_state: services.session_reset_state,
             websocket_pool,
             desktop_release,
         }
@@ -226,6 +230,7 @@ impl ProviderAdmin for OpenAiAdminProvider {
 
     fn recover_account_runtime_state(&self, account_id: &ProviderAccountId) {
         self.session_transport_recovery.recover_account(account_id);
+        self.session_reset_state.recover_account(account_id);
     }
 
     fn pricing_catalog(&self) -> gateway_admin::model::pricing::ProviderPricingCatalog {

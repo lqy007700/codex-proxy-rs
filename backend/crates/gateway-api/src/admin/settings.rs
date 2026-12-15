@@ -73,6 +73,12 @@ pub struct RuntimeSettingsFields {
         deserialize_with = "deserialize_rotation_attempts"
     )]
     pub recovery_rotation_attempts: Option<u32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_bool_option"
+    )]
+    pub api_key_session_reset_recovery: Option<bool>,
     pub openai_session_affinity_ttl_hours: u32,
     pub responses_max_decompressed_body_bytes: u64,
     pub smart_scheduling: gateway_core::account::SmartSchedulingConfig,
@@ -100,6 +106,12 @@ fn deserialize_rotation_attempts<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<u32>, D::Error> {
     u32::deserialize(deserializer).map(Some)
+}
+
+fn deserialize_bool_option<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(deserializer).map(Some)
 }
 
 fn deserialize_quota_reset_weights<'de, D: serde::Deserializer<'de>>(
@@ -817,6 +829,7 @@ impl RuntimeSettingsFields {
             prompt_rewrite_rules: self.prompt_rewrite_rules,
             recovery_attempts: self.recovery_attempts,
             recovery_rotation_attempts: self.recovery_rotation_attempts,
+            api_key_session_reset_recovery: self.api_key_session_reset_recovery,
             openai_session_affinity_ttl_hours: self.openai_session_affinity_ttl_hours,
             responses_max_decompressed_body_bytes: self.responses_max_decompressed_body_bytes,
             smart_scheduling: self.smart_scheduling,
@@ -865,6 +878,7 @@ impl From<gateway_admin::model::settings::RuntimeSettingsValues> for RuntimeSett
             prompt_rewrite_rules: Some(settings.prompt_rewrite_rules.unwrap_or_default()),
             recovery_attempts: settings.recovery_attempts,
             recovery_rotation_attempts: settings.recovery_rotation_attempts,
+            api_key_session_reset_recovery: settings.api_key_session_reset_recovery,
             openai_session_affinity_ttl_hours: settings.openai_session_affinity_ttl_hours,
             responses_max_decompressed_body_bytes: settings.responses_max_decompressed_body_bytes,
             smart_scheduling: settings.smart_scheduling,
@@ -899,6 +913,7 @@ fn settings_validation_error(field: &'static str) -> WireValidationError {
         "recovery_attempts" => "recoveryAttempts",
         "prompt_rewrite_rules" => "promptRewriteRules",
         "recovery_rotation_attempts" => "recoveryRotationAttempts",
+        "api_key_session_reset_recovery" => "apiKeySessionResetRecovery",
         "max_concurrent_per_account" => "maxConcurrentPerAccount",
         "max_waiting_per_account" => "maxWaitingPerAccount",
         "max_waiting_per_key" => "maxWaitingPerKey",

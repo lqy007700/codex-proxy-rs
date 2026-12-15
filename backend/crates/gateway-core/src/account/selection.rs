@@ -112,6 +112,7 @@ pub struct AccountSelectionPolicy {
     max_account_rotations: u32,
     recovery_attempts: u32,
     recovery_rotation_attempts: u32,
+    api_key_session_reset_recovery: bool,
     openai_session_affinity_ttl: Duration,
 }
 
@@ -131,6 +132,7 @@ impl AccountSelectionPolicy {
             max_account_rotations: 3,
             recovery_attempts: default_recovery_attempts(),
             recovery_rotation_attempts: default_recovery_rotation_attempts(),
+            api_key_session_reset_recovery: false,
             openai_session_affinity_ttl: Duration::from_secs(24 * 3600),
             queue_policy: ConcurrencyQueuePolicy {
                 max_waiting: 0,
@@ -193,6 +195,17 @@ impl AccountSelectionPolicy {
     #[must_use]
     pub const fn recovery_rotation_attempts(self) -> u32 {
         self.recovery_rotation_attempts
+    }
+
+    #[must_use]
+    pub const fn with_api_key_session_reset_recovery(mut self, enabled: bool) -> Self {
+        self.api_key_session_reset_recovery = enabled;
+        self
+    }
+
+    #[must_use]
+    pub const fn api_key_session_reset_recovery(self) -> bool {
+        self.api_key_session_reset_recovery
     }
 
     #[must_use]

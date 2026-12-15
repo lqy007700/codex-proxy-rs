@@ -113,6 +113,7 @@ impl SettingsStore for AdminSettingsStoreAdapter {
                     "recovery_attempts".to_owned(),
                     "prompt_rewrite_rules".to_owned(),
                     "recovery_rotation_attempts".to_owned(),
+                    "api_key_session_reset_recovery".to_owned(),
                     "openai_session_affinity_ttl_hours".to_owned(),
                     "responses_max_decompressed_body_bytes".to_owned(),
                     "rotation_strategy".to_owned(),

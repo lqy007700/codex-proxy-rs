@@ -202,6 +202,7 @@ watch(section, (value) => {
             v-model:max-account-rotations="maxAccountRotationsValue"
             v-model:recovery-attempts="recoveryAttemptsValue"
             v-model:recovery-rotation-attempts="recoveryRotationAttemptsValue"
+            v-model:api-key-session-reset-recovery="form.apiKeySessionResetRecovery"
             :disabled="disabled"
           />
           <ConcurrencyPolicyCard

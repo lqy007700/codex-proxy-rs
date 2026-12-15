@@ -59,7 +59,11 @@ impl CodexBackendClient {
             context.turn_metadata,
         );
         self.append_middleware_headers(&mut headers)?;
-        super::correlation::scope_headers(&mut headers, context.installation_id);
+        super::correlation::scope_headers(
+            &mut headers,
+            context.installation_id,
+            context.session_epoch,
+        );
         let body = if self.privacy.is_some() {
             let mut value: serde_json::Value =
                 serde_json::from_slice(&body).map_err(CodexClientError::RequestBodyEncode)?;

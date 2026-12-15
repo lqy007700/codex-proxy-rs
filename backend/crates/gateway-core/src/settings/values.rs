@@ -39,6 +39,8 @@ pub struct SettingsValues {
     pub(crate) recovery_attempts: u32,
     #[serde(default = "crate::account::default_recovery_rotation_attempts")]
     pub(crate) recovery_rotation_attempts: u32,
+    #[serde(default)]
+    pub(crate) api_key_session_reset_recovery: bool,
     pub(crate) openai_session_affinity_ttl_hours: u32,
     pub(crate) responses_max_decompressed_body_bytes: u64,
     pub(crate) smart_scheduling: crate::account::SmartSchedulingConfig,
@@ -175,6 +177,17 @@ impl SettingsValues {
     }
 
     #[must_use]
+    pub const fn with_api_key_session_reset_recovery(mut self, enabled: bool) -> Self {
+        self.api_key_session_reset_recovery = enabled;
+        self
+    }
+
+    #[must_use]
+    pub const fn api_key_session_reset_recovery(&self) -> bool {
+        self.api_key_session_reset_recovery
+    }
+
+    #[must_use]
     pub const fn with_openai_guardian_reserved_concurrency(mut self, reserved: u32) -> Self {
         self.openai_guardian_reserved_concurrency = reserved;
         self
@@ -282,6 +295,7 @@ impl SettingsValues {
             max_account_rotations: 3,
             recovery_attempts: crate::account::default_recovery_attempts(),
             recovery_rotation_attempts: crate::account::default_recovery_rotation_attempts(),
+            api_key_session_reset_recovery: false,
             openai_session_affinity_ttl_hours: 24,
             responses_max_decompressed_body_bytes: 64 * 1024 * 1024,
             smart_scheduling: crate::account::SmartSchedulingConfig::default(),

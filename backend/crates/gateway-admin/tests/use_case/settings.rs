@@ -287,6 +287,7 @@ async fn settings_should_reject_zero_refresh_margin_before_store_call() {
                     recovery_rotation_attempts: Some(
                         gateway_core::account::default_recovery_rotation_attempts(),
                     ),
+                    api_key_session_reset_recovery: Some(false),
                     openai_session_affinity_ttl_hours: 24,
                     responses_max_decompressed_body_bytes: 64 * 1024 * 1024,
                     smart_scheduling: gateway_core::account::SmartSchedulingConfig::default(),

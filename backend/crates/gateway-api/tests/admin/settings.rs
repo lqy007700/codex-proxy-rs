@@ -551,6 +551,7 @@ fn settings_response_should_cover_the_full_runtime_settings_contract() {
             recovery_rotation_attempts: Some(
                 gateway_core::account::default_recovery_rotation_attempts(),
             ),
+            api_key_session_reset_recovery: Some(false),
             openai_session_affinity_ttl_hours: 24,
             responses_max_decompressed_body_bytes: 64 * 1024 * 1024,
             smart_scheduling: gateway_core::account::SmartSchedulingConfig::default(),
@@ -619,6 +620,7 @@ fn settings_response_should_cover_the_full_runtime_settings_contract() {
     expected["promptRewriteRules"] = json!([]);
     expected["recoveryAttempts"] = json!(4);
     expected["recoveryRotationAttempts"] = json!(1);
+    expected["apiKeySessionResetRecovery"] = json!(false);
     expected["maxRetryAfterSeconds"] = json!(240);
     expected["openaiOauthGuardianReviewModel"] = json!(true);
     expected["openaiRequestCountry"] = json!({"mode": "follow_location"});
@@ -632,8 +634,10 @@ fn settings_service_contract_stays_flat_and_rejects_unknown_fields() {
     let mut current = super::test_runtime_settings();
     let host_wire = serde_json::to_value(&current).unwrap();
     assert!(host_wire.get("recovery_rotation_attempts").is_none());
+    assert!(host_wire.get("api_key_session_reset_recovery").is_none());
     // 旧插件继续读取原合同，省略的新值在回写时由服务保留
     current.values.recovery_rotation_attempts = None;
+    current.values.api_key_session_reset_recovery = None;
     assert_eq!(
         serde_json::from_slice::<RuntimeSettings>(&serde_json::to_vec(&current).unwrap()).unwrap(),
         current
@@ -1933,6 +1937,73 @@ async fn recovery_rotation_attempts_round_trip_preserve_omissions_and_validate_c
             .unwrap();
         assert_eq!(response.status(), status);
     }
+}
+
+#[tokio::test]
+async fn api_key_session_reset_recovery_round_trip_preserves_omitted_and_rejects_null() {
+    let fixture = AdminTestFixture::new().await;
+    fixture.auth.insert_session("valid-session");
+    for enabled in [true, false] {
+        let current = response_json(
+            app(fixture.state())
+                .oneshot(request(Method::GET, "/api/admin/settings", None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let mut body = update_body();
+        body["configRevision"] = current["data"]["configRevision"].clone();
+        body["apiKeySessionResetRecovery"] = json!(enabled);
+        let response = app(fixture.state())
+            .oneshot(request(
+                Method::POST,
+                "/api/admin/settings/update",
+                Some(body.clone()),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(response).await["data"]["apiKeySessionResetRecovery"],
+            enabled
+        );
+        let current = response_json(
+            app(fixture.state())
+                .oneshot(request(Method::GET, "/api/admin/settings", None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(current["data"]["apiKeySessionResetRecovery"], enabled);
+        body["configRevision"] = current["data"]["configRevision"].clone();
+        body.as_object_mut()
+            .unwrap()
+            .remove("apiKeySessionResetRecovery");
+        let response = app(fixture.state())
+            .oneshot(request(
+                Method::POST,
+                "/api/admin/settings/update",
+                Some(body),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(response).await["data"]["apiKeySessionResetRecovery"],
+            enabled
+        );
+    }
+    let mut body = update_body();
+    body["apiKeySessionResetRecovery"] = Value::Null;
+    let response = app(fixture.state())
+        .oneshot(request(
+            Method::POST,
+            "/api/admin/settings/update",
+            Some(body),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 #[tokio::test]

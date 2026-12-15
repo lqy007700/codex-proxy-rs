@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { AccountAffinity } from '@/api'
-import { ZCard, ZForm, ZFormItem, ZIconButton, ZInput, ZPopover, ZSegmented } from '@codex-proxy/ui'
+import { ZCard, ZForm, ZFormItem, ZIconButton, ZInput, ZPopover, ZSegmented, ZSwitch } from '@codex-proxy/ui'
 import { CircleAlert } from '@lucide/vue'
 
 const props = defineProps<{ disabled: boolean }>()
@@ -9,6 +9,7 @@ const affinityTtlHours = defineModel<string>('ttlHours', { required: true })
 const maxAccountRotations = defineModel<string>('maxAccountRotations', { required: true })
 const recoveryAttempts = defineModel<string>('recoveryAttempts', { required: true })
 const recoveryRotationAttempts = defineModel<string>('recoveryRotationAttempts', { required: true })
+const apiKeySessionResetRecovery = defineModel<boolean>('apiKeySessionResetRecovery', { required: true })
 const affinityOptions = [
   { label: '宽松', value: 'relaxed' },
   { label: '优先', value: 'preferred' },
@@ -83,6 +84,32 @@ const affinityOptions = [
           </ZPopover>
         </template>
         <ZInput v-model="recoveryRotationAttempts" aria-label="换号重试次数" type="number" min="0" max="30" step="1" :disabled="props.disabled" />
+      </ZFormItem>
+      <ZFormItem label="API Key 会话失效重置" description="上游返回 409 会话不可用时重置会话标识并同账号重试">
+        <template #label-extra>
+          <ZPopover class="-my-1" trigger="hover-click" placement="top-start">
+            <template #reference="{ open }">
+              <ZIconButton aria-label="API Key 会话失效重置说明" :title="undefined" :aria-expanded="open" class="size-6! hover:bg-transparent! active:bg-transparent!">
+                <CircleAlert class="size-3.5" aria-hidden="true" />
+              </ZIconButton>
+            </template>
+            <div class="max-w-72 space-y-2 px-3 py-2 text-z-sm leading-relaxed text-z-text-secondary">
+              <p>仅对 OpenAI API Key 账号生效，不影响官方 OAuth 协议合同</p>
+              <p>命中 409 request_rejected 且错误提示指向会话不可用时触发，单次请求最多重置重试 1 次</p>
+              <p>全量历史请求自动派生新会话标识并剔除旧加密推理项，保留全部可读消息与工具记录</p>
+              <p>成功后同一窗口后续轮次沿用新会话标识，增量续接请求提示客户端回发完整历史</p>
+            </div>
+          </ZPopover>
+        </template>
+        <ZSwitch
+          v-model="apiKeySessionResetRecovery"
+          aria-label="API Key 会话失效重置"
+          active-text="开启"
+          inactive-text="关闭"
+          inline-prompt
+          :width="56"
+          :disabled="props.disabled"
+        />
       </ZFormItem>
     </ZForm>
   </ZCard>

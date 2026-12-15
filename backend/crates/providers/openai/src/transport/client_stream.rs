@@ -88,6 +88,7 @@ impl CodexBackendClient {
             &mut upstream_body,
             &mut headers,
             context.installation_id,
+            context.session_epoch,
             (self.protocol == OpenAiUpstreamProtocol::Codex)
                 .then_some(upstream_request.guardian_role)
                 .flatten(),
@@ -281,6 +282,7 @@ impl CodexBackendClient {
             &mut body,
             &mut headers,
             context.installation_id,
+            context.session_epoch,
             (self.protocol == OpenAiUpstreamProtocol::Codex)
                 .then_some(request.guardian_role)
                 .flatten(),
@@ -698,13 +700,20 @@ impl CodexBackendClient {
             .local_conversation_id
             .as_deref()
             .or(request.previous_response_id())?;
-        let mut key = CodexWebSocketPoolKey::new(&self.base_url, account_id, conversation_id)
-            .with_egress_key(&self.egress_key)
-            .with_outbound_proxy(self.outbound_proxy.as_ref())
-            .with_connection_profile(connection_profile)
-            .with_fedramp_routing(self.fedramp_routing)
-            .with_response_exclusions(opening_headers)
-            .with_installation_id(context.installation_id);
+        // 重置会话代次后必须隔离 WS 连接池键，避免复用绑定旧会话的上游连接
+        let scoped_conversation = if context.session_epoch > 0 {
+            std::borrow::Cow::Owned(format!("{conversation_id}:epoch:{}", context.session_epoch))
+        } else {
+            std::borrow::Cow::Borrowed(conversation_id)
+        };
+        let mut key =
+            CodexWebSocketPoolKey::new(&self.base_url, account_id, scoped_conversation.as_ref())
+                .with_egress_key(&self.egress_key)
+                .with_outbound_proxy(self.outbound_proxy.as_ref())
+                .with_connection_profile(connection_profile)
+                .with_fedramp_routing(self.fedramp_routing)
+                .with_response_exclusions(opening_headers)
+                .with_installation_id(context.installation_id);
         key = key.with_routing_affinity(self.routing_affinity.as_ref().map(|pin| pin.id()));
         if let Some(connection_id) = request.downstream_websocket_connection_id.as_deref() {
             key = key.with_downstream_connection_id(connection_id);

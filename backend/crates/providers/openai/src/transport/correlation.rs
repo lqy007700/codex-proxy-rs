@@ -35,10 +35,15 @@ const ID_HEADERS: &[&str] = &[
     "x-client-request-id",
 ];
 
-fn scoped_id(installation_id: &str, original: &str) -> String {
+fn scoped_id(installation_id: &str, session_epoch: u64, original: &str) -> String {
     let mut digest = Sha256::new();
     digest.update(b"codex-account-correlation-v1\0");
     digest.update(installation_id.as_bytes());
+    if session_epoch > 0 {
+        // 仅在显式重置代次后混入盐值，epoch=0 保持与既有派生字节一致
+        digest.update(b"\0session-epoch:");
+        digest.update(session_epoch.to_be_bytes());
+    }
     digest.update(b"\0");
     digest.update(original.as_bytes());
     let hash = digest.finalize();
@@ -59,7 +64,12 @@ fn scoped_id(installation_id: &str, original: &str) -> String {
     uuid::Uuid::from_bytes(bytes).to_string()
 }
 
-fn scoped_field_id(installation_id: &str, field: &str, original: &str) -> String {
+fn scoped_field_id(
+    installation_id: &str,
+    session_epoch: u64,
+    field: &str,
+    original: &str,
+) -> String {
     // context_window_id 是独立标识，仅官方复合窗口字段引用 thread_id
     if matches!(field, "window_id" | "x-codex-window-id" | "codexWindowId")
         && let Some((thread_id, number)) = original.split_once(':')
@@ -68,9 +78,12 @@ fn scoped_field_id(installation_id: &str, field: &str, original: &str) -> String
             .parse::<u64>()
             .is_ok_and(|value| value.to_string() == number)
     {
-        return format!("{}:{number}", scoped_id(installation_id, thread_id));
+        return format!(
+            "{}:{number}",
+            scoped_id(installation_id, session_epoch, thread_id)
+        );
     }
-    scoped_id(installation_id, original)
+    scoped_id(installation_id, session_epoch, original)
 }
 
 /// Search 的 id 是会话关联键，仅替换该值的原始字节，保留其他字段、重复键和空白
@@ -97,7 +110,7 @@ pub(super) fn scope_search_body(body: bytes::Bytes, installation_id: Option<&str
     }
     // from_slice 返回的 RawValue 借用原始正文，跨度不包含相邻键或分隔符
     let offset = raw.as_ptr() as usize - body.as_ptr() as usize;
-    let replacement = format!("\"{}\"", scoped_id(installation_id, &original));
+    let replacement = format!("\"{}\"", scoped_id(installation_id, 0, &original));
     let mut scoped = Vec::with_capacity(body.len() - raw.len() + replacement.len());
     scoped.extend_from_slice(&body[..offset]);
     scoped.extend_from_slice(replacement.as_bytes());
@@ -105,27 +118,32 @@ pub(super) fn scope_search_body(body: bytes::Bytes, installation_id: Option<&str
     scoped.into()
 }
 
-fn map_fields(object: &mut Map<String, Value>, installation_id: &str, fields: &[&str]) -> usize {
+fn map_fields(
+    object: &mut Map<String, Value>,
+    installation_id: &str,
+    session_epoch: u64,
+    fields: &[&str],
+) -> usize {
     let mut changed = 0;
     for key in fields {
         if let Some(Value::String(value)) = object.get_mut(*key)
             && !value.is_empty()
         {
-            *value = scoped_field_id(installation_id, key, value);
+            *value = scoped_field_id(installation_id, session_epoch, key, value);
             changed += 1;
         }
     }
     changed
 }
 
-fn scope_metadata(value: &mut Value, installation_id: &str) {
+fn scope_metadata(value: &mut Value, installation_id: &str, session_epoch: u64) {
     match value {
         Value::Object(object) => {
-            map_fields(object, installation_id, ID_FIELDS);
+            map_fields(object, installation_id, session_epoch, ID_FIELDS);
         }
         Value::String(raw) => {
             if let Ok(Value::Object(mut object)) = serde_json::from_str(raw)
-                && map_fields(&mut object, installation_id, ID_FIELDS) > 0
+                && map_fields(&mut object, installation_id, session_epoch, ID_FIELDS) > 0
                 && let Some(encoded) = serialize_ascii_turn_metadata(&Value::Object(object))
             {
                 *raw = encoded;
@@ -135,7 +153,11 @@ fn scope_metadata(value: &mut Value, installation_id: &str) {
     }
 }
 
-pub(super) fn scope_headers(headers: &mut HeaderMap, installation_id: Option<&str>) {
+pub(super) fn scope_headers(
+    headers: &mut HeaderMap,
+    installation_id: Option<&str>,
+    session_epoch: u64,
+) {
     let Some(installation_id) = installation_id else {
         return;
     };
@@ -149,7 +171,13 @@ pub(super) fn scope_headers(headers: &mut HeaderMap, installation_id: Option<&st
                     .ok()
                     .filter(|value| !value.is_empty())
                     .and_then(|value| {
-                        HeaderValue::from_str(&scoped_field_id(installation_id, name, value)).ok()
+                        HeaderValue::from_str(&scoped_field_id(
+                            installation_id,
+                            session_epoch,
+                            name,
+                            value,
+                        ))
+                        .ok()
                     })
                     .unwrap_or_else(|| value.clone())
             })
@@ -167,7 +195,7 @@ pub(super) fn scope_headers(headers: &mut HeaderMap, installation_id: Option<&st
                 return value.clone();
             };
             let mut metadata = Value::String(raw.to_owned());
-            scope_metadata(&mut metadata, installation_id);
+            scope_metadata(&mut metadata, installation_id, session_epoch);
             metadata
                 .as_str()
                 .and_then(|raw| HeaderValue::from_str(raw).ok())
@@ -185,6 +213,7 @@ fn guardian_cache_key(
     role: CodexGuardianRole,
     cache: &str,
     installation_id: &str,
+    session_epoch: u64,
 ) -> Option<String> {
     let (prefix, original) = cache.split_once(':')?;
     uuid::Uuid::parse_str(original).ok()?;
@@ -199,21 +228,27 @@ fn guardian_cache_key(
         }
         _ => return None,
     };
-    source.then(|| format!("{prefix}:{}", scoped_id(installation_id, original)))
+    source.then(|| {
+        format!(
+            "{prefix}:{}",
+            scoped_id(installation_id, session_epoch, original)
+        )
+    })
 }
 
 pub(super) fn scope_request(
     body: &mut Value,
     headers: &mut HeaderMap,
     installation_id: Option<&str>,
+    session_epoch: u64,
     guardian: Option<CodexGuardianRole>,
 ) {
-    scope_headers(headers, installation_id);
+    scope_headers(headers, installation_id, session_epoch);
     let Some(installation_id) = installation_id else {
         return;
     };
     if let Some(object) = body.as_object_mut() {
-        map_fields(object, installation_id, ID_FIELDS);
+        map_fields(object, installation_id, session_epoch, ID_FIELDS);
         // 官方 Guardian 的复合缓存键引用父线程；自定义键仍作为一个整体隔离
         if let Some(cache) = object
             .get("prompt_cache_key")
@@ -222,21 +257,27 @@ pub(super) fn scope_request(
         {
             let mapped = guardian
                 .and_then(|role| {
-                    guardian_cache_key(object.get("client_metadata")?, role, cache, installation_id)
+                    guardian_cache_key(
+                        object.get("client_metadata")?,
+                        role,
+                        cache,
+                        installation_id,
+                        session_epoch,
+                    )
                 })
-                .unwrap_or_else(|| scoped_id(installation_id, cache));
+                .unwrap_or_else(|| scoped_id(installation_id, session_epoch, cache));
             object.insert("prompt_cache_key".into(), Value::from(mapped));
         }
         for key in METADATA_FIELDS {
             if let Some(value) = object.get_mut(*key) {
-                scope_metadata(value, installation_id);
+                scope_metadata(value, installation_id, session_epoch);
             }
         }
         if let Some(Value::Object(metadata)) = object.get_mut("client_metadata") {
-            map_fields(metadata, installation_id, ID_FIELDS);
+            map_fields(metadata, installation_id, session_epoch, ID_FIELDS);
             for key in METADATA_FIELDS {
                 if let Some(value) = metadata.get_mut(*key) {
-                    scope_metadata(value, installation_id);
+                    scope_metadata(value, installation_id, session_epoch);
                 }
             }
         }
@@ -254,7 +295,12 @@ pub(super) fn scope_request(
         }
         let _ = rewrite_git_context(text, 1024 * 1024, |value| {
             Ok(value.as_object_mut().map_or(0, |object| {
-                map_fields(object, installation_id, &["sessionId", "threadId"])
+                map_fields(
+                    object,
+                    installation_id,
+                    session_epoch,
+                    &["sessionId", "threadId"],
+                )
             }))
         });
     }

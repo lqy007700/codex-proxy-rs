@@ -69,6 +69,7 @@ use crate::credential::{
     derive_previous_response_id_hash, derive_turn_alias,
 };
 use crate::request_identity::{account_session_with_headers, turn_id_with_headers};
+use crate::session_reset::CodexSessionResetState;
 use crate::session_transport::{CodexSessionTransportRecovery, SessionTransportScope};
 use crate::transport::canonical::{
     CodexCanonicalDecoder, CodexCanonicalError, CodexCanonicalOutcome,
@@ -160,6 +161,7 @@ pub struct CodexProvider {
     live_calls_url: Url,
     session_identity: Option<CodexSessionIdentity>,
     session_transport_recovery: CodexSessionTransportRecovery,
+    session_reset_state: CodexSessionResetState,
     guardian_routing: guardian::GuardianRouting,
     stream_max_retries: u32,
     history_exclusions: Arc<dyn gateway_core::provider_ports::ProviderHistoryExclusionPort>,
@@ -422,6 +424,7 @@ impl CodexProvider {
             live_calls_url,
             session_identity: None,
             session_transport_recovery: CodexSessionTransportRecovery::default(),
+            session_reset_state: CodexSessionResetState::default(),
             guardian_routing: guardian::GuardianRouting::default(),
             stream_max_retries,
             live_registry: Arc::new(CodexLiveRegistry::default()),
@@ -457,6 +460,11 @@ impl CodexProvider {
         recovery: CodexSessionTransportRecovery,
     ) -> Self {
         self.session_transport_recovery = recovery;
+        self
+    }
+
+    pub(crate) fn with_session_reset_state(mut self, state: CodexSessionResetState) -> Self {
+        self.session_reset_state = state;
         self
     }
 
@@ -1314,15 +1322,26 @@ impl CodexProvider {
             generate.protocol_payload().context(),
             &middleware_headers,
         );
+        let session_reset_key = session_transport_key.as_ref().or_else(|| {
+            processed
+                .session_affinity
+                .as_ref()
+                .map(CodexSessionAffinity::key)
+        });
         let history_attempt = portable_history::HistoryAttempt::prepare(
             &mut upstream_request,
             &context,
             &lease,
             &self.responses_url,
             self.history_exclusions.as_ref(),
+            &self.session_reset_state,
+            session_reset_key,
             history_thread.as_deref(),
         )
         .await?;
+        let session_epoch = history_attempt
+            .as_ref()
+            .map_or(0, portable_history::HistoryAttempt::session_epoch);
         let requirement = transport_requirement(&upstream_request);
         let http_only = lease.transport() == crate::credential::ResponsesTransport::Http;
         if http_only && requirement.requires_websocket() {
@@ -1424,6 +1443,7 @@ impl CodexProvider {
         let history_context = context.clone();
         let events = cold_response_stream(ColdResponse {
             installation_id,
+            session_epoch,
             client: lease
                 .authentication()
                 .model_client_for_account(&client, lease.account())
@@ -1467,6 +1487,7 @@ impl CodexProvider {
                 events,
                 history_context,
                 Arc::clone(&self.history_exclusions),
+                self.session_reset_state.clone(),
             ),
             None => events,
         };
