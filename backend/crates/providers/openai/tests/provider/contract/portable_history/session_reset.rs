@@ -12,6 +12,16 @@ fn session_unavailable_409(message: &str) -> ResponseTemplate {
     }))
 }
 
+fn first_output_attempt_ended_400(message: &str) -> ResponseTemplate {
+    ResponseTemplate::new(400).set_body_json(json!({
+        "error": {
+            "code": "first_output_attempt_ended",
+            "message": message,
+            "type": "invalid_request_error",
+        }
+    }))
+}
+
 fn header_value(request: &wiremock::Request, name: &str) -> Option<String> {
     request
         .headers
@@ -557,4 +567,278 @@ async fn api_key_session_reset_supports_plain_string_input_and_incremental_reque
         captured_request_body(&requests[0])["prompt_cache_key"],
         captured_request_body(&requests[1])["prompt_cache_key"]
     );
+}
+
+#[tokio::test]
+async fn api_key_session_reset_burns_epoch_on_first_output_attempt_ended_after_recovery() {
+    let server = MockServer::start().await;
+    let calls = AtomicUsize::new(0);
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(move |_request: &wiremock::Request| match calls.fetch_add(1, Ordering::SeqCst) {
+            0 => session_unavailable_409("当前会话不可用，请新开会话。"),
+            1 => first_output_attempt_ended_400(
+                "上一请求已结束且未完成输出，请停止重复重试；可在当前会话发送新的用户指令继续。",
+            ),
+            _ => ResponseTemplate::new(200).set_body_raw(CAPTURE_COMPLETED_SSE, "text/event-stream"),
+        })
+        .expect(3)
+        .mount(&server)
+        .await;
+
+    let accounts = Arc::new(MemoryAccountStore::default());
+    accounts
+        .seed_api_key(
+            "acct_provider_contract",
+            server.uri(),
+            provider_openai::credential::ResponsesTransport::Http,
+        )
+        .await;
+    let cache = Arc::new(HistoryCache::default());
+    let provider = with_cache(
+        provider_with_base_url(&accounts, server.uri()),
+        cache.clone(),
+    );
+
+    let mut body = mixed_history();
+    body["session_id"] = json!("01a27831-3503-7502-963b-2331521e8572");
+    body["thread_id"] = json!("01a27831-3503-7502-963b-2331521e8572");
+    body["prompt_cache_key"] = json!("01a27831-3503-7502-963b-2331521e8572");
+    body["client_metadata"]["x-codex-window-id"] = json!("01a27831-3503-7502-963b-2331521e8572:0");
+    body["x-client-request-id"] = json!("01a27831-3503-7502-963b-2331521e8572");
+    let window_id = "01a27831-3503-7502-963b-2331521e8572:0";
+
+    // 请求 1：epoch=0 命中 409 重置到 epoch=1，epoch=1 命中 400 first_output_attempt_ended 后停止单次重放并作废 epoch=1
+    let err = provider_error_from_engine(
+        run_session_reset(
+            provider.clone(),
+            session_operation(body.clone(), Some(window_id)),
+            true,
+            false,
+        )
+        .await
+        .unwrap_err(),
+    );
+    assert_eq!(err.upstream_status(), Some(400));
+
+    // 请求 2：用户原窗口重试应直接跳过已作废的 epoch=1，以全新 epoch=2 首次即成功并继续剔除旧加密推理项
+    run_session_reset(
+        provider,
+        session_operation(body, Some(window_id)),
+        true,
+        false,
+    )
+    .await
+    .expect("retry after burned epoch should start directly at epoch=2 and succeed");
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 3);
+
+    let sid0 = header_value(&requests[0], "session-id").unwrap();
+    let sid1 = header_value(&requests[1], "session-id").unwrap();
+    let sid2 = header_value(&requests[2], "session-id").unwrap();
+    let pck0 = captured_request_body(&requests[0])["prompt_cache_key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let pck1 = captured_request_body(&requests[1])["prompt_cache_key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let pck2 = captured_request_body(&requests[2])["prompt_cache_key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let win2 = header_value(&requests[2], "x-codex-window-id").unwrap();
+
+    assert_ne!(sid0, sid1);
+    assert_ne!(sid1, sid2);
+    assert_ne!(sid0, sid2);
+    assert_ne!(pck0, pck1);
+    assert_ne!(pck1, pck2);
+    assert_ne!(pck0, pck2);
+    assert!(win2.ends_with(":0"));
+
+    let input2 = captured_request_body(&requests[2])["input"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(!input2.iter().any(|item| item["type"] == "reasoning"));
+    assert!(input2.iter().any(|item| item["call_id"] == "call_original"));
+    assert!(
+        input2
+            .iter()
+            .any(|item| item["content"] == "What was the value?")
+    );
+    assert_eq!(cache.writes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn api_key_session_reset_recovers_on_initial_first_output_attempt_ended_and_respects_boundaries()
+ {
+    let server = MockServer::start().await;
+    let first_sid = Arc::new(Mutex::new(None::<String>));
+    let first_sid_for_mock = Arc::clone(&first_sid);
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(move |request: &wiremock::Request| {
+            let body = captured_request_body(request);
+            if body["input"]
+                .as_array()
+                .and_then(|items| items.last())
+                .and_then(|item| item.get("content"))
+                .and_then(Value::as_str)
+                == Some("non-session-400")
+            {
+                return ResponseTemplate::new(400).set_body_json(json!({
+                    "error": {
+                        "code": "invalid_value",
+                        "message": "Invalid parameter value.",
+                        "type": "invalid_request_error",
+                    }
+                }));
+            }
+            if body["input"]
+                .as_array()
+                .and_then(|items| items.last())
+                .and_then(|item| item.get("content"))
+                .and_then(Value::as_str)
+                == Some("disabled-400")
+            {
+                return first_output_attempt_ended_400(
+                    "上一请求已结束且未完成输出，请停止重复重试；可在当前会话发送新的用户指令继续。",
+                );
+            }
+            let sid = header_value(request, "session-id").unwrap_or_default();
+            let mut rejected = first_sid_for_mock.lock().unwrap();
+            let first = rejected.get_or_insert_with(|| sid.clone()).clone();
+            if sid == first {
+                first_output_attempt_ended_400(
+                    "上一请求已结束且未完成输出，请停止重复重试；可在当前会话发送新的用户指令继续。",
+                )
+            } else {
+                ResponseTemplate::new(200).set_body_raw(CAPTURE_COMPLETED_SSE, "text/event-stream")
+            }
+        })
+        .expect(5)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/codex/responses"))
+        .respond_with(first_output_attempt_ended_400(
+            "上一请求已结束且未完成输出，请停止重复重试；可在当前会话发送新的用户指令继续。",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let accounts = Arc::new(MemoryAccountStore::default());
+    accounts
+        .seed_api_key(
+            "acct_provider_contract",
+            server.uri(),
+            provider_openai::credential::ResponsesTransport::Http,
+        )
+        .await;
+    let cache = Arc::new(HistoryCache::default());
+    let provider = with_cache(
+        provider_with_base_url(&accounts, server.uri()),
+        cache.clone(),
+    );
+
+    let mut body = mixed_history();
+    body["session_id"] = json!("01a27832-11fc-7303-af8a-5e5ad670009c");
+    body["thread_id"] = json!("01a27832-11fc-7303-af8a-5e5ad670009c");
+    body["prompt_cache_key"] = json!("01a27832-11fc-7303-af8a-5e5ad670009c");
+    body["client_metadata"]["x-codex-window-id"] = json!("01a27832-11fc-7303-af8a-5e5ad670009c:0");
+    let window_id = "01a27832-11fc-7303-af8a-5e5ad670009c:0";
+
+    // 1. 首次请求直接命中 400 first_output_attempt_ended 时同账号立即重置到 epoch=1 并成功
+    run_session_reset(
+        provider.clone(),
+        session_operation(body.clone(), Some(window_id)),
+        true,
+        false,
+    )
+    .await
+    .expect("initial 400 first_output_attempt_ended should recover seamlessly");
+
+    // 后续轮次继续沿用已提交的 epoch=1，单次即成功
+    let mut turn2 = body.clone();
+    turn2["input"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"message","role":"user","content":"next turn after 400 recovery"}));
+    run_session_reset(
+        provider.clone(),
+        session_operation(turn2, Some(window_id)),
+        true,
+        false,
+    )
+    .await
+    .expect("next turn should reuse epoch=1 directly");
+
+    // 2. 开关关闭时不重试 400 first_output_attempt_ended
+    let mut disabled_body = body.clone();
+    disabled_body["input"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"message","role":"user","content":"disabled-400"}));
+    let disabled_err = provider_error_from_engine(
+        run_session_reset(
+            provider.clone(),
+            session_operation(disabled_body, Some(window_id)),
+            false,
+            false,
+        )
+        .await
+        .unwrap_err(),
+    );
+    assert_eq!(disabled_err.upstream_status(), Some(400));
+
+    // 3. 其他 400 invalid_request_error（如 invalid_value）不触发会话重置
+    let mut other_400_body = body.clone();
+    other_400_body["input"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"message","role":"user","content":"non-session-400"}));
+    let other_err = provider_error_from_engine(
+        run_session_reset(
+            provider,
+            session_operation(other_400_body, Some(window_id)),
+            true,
+            false,
+        )
+        .await
+        .unwrap_err(),
+    );
+    assert_eq!(other_err.upstream_status(), Some(400));
+
+    // 4. OAuth 账号收到 400 first_output_attempt_ended 也不触发 API Key 会话重置
+    let oauth_accounts = Arc::new(MemoryAccountStore::default());
+    create_account(&oauth_accounts, "acct_provider_contract").await;
+    let oauth_provider = provider_with_base_url(&oauth_accounts, server.uri());
+    let oauth_err = provider_error_from_engine(
+        run_session_reset(
+            oauth_provider,
+            history_operation(body, false, false),
+            true,
+            false,
+        )
+        .await
+        .unwrap_err(),
+    );
+    assert_eq!(oauth_err.upstream_status(), Some(400));
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 6);
+    assert_ne!(
+        header_value(&requests[0], "session-id"),
+        header_value(&requests[1], "session-id")
+    );
+    assert_eq!(
+        header_value(&requests[1], "session-id"),
+        header_value(&requests[2], "session-id")
+    );
+    assert_eq!(cache.writes.load(Ordering::SeqCst), 1);
 }

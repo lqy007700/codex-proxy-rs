@@ -56,28 +56,49 @@ fn session_reset_enabled(context: &AttemptContext, lease: &CodexCredentialLease)
             .api_key_session_reset_recovery()
 }
 
-fn is_api_key_session_unavailable(error: &ProviderError) -> bool {
-    let Some(fields) = error.upstream_failure_fields() else {
-        return false;
-    };
-    let status_matches = fields.status == Some(409);
-    let code_matches = fields
-        .code
-        .as_deref()
-        .is_some_and(|code| code.trim().eq_ignore_ascii_case("request_rejected"));
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ApiKeySessionResetRejection {
+    SessionUnavailable,
+    FirstOutputAttemptEnded,
+}
+
+impl ApiKeySessionResetRejection {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::SessionUnavailable => "session_unavailable",
+            Self::FirstOutputAttemptEnded => "first_output_attempt_ended",
+        }
+    }
+}
+
+fn classify_api_key_session_reset_rejection(
+    error: &ProviderError,
+) -> Option<ApiKeySessionResetRejection> {
+    let fields = error.upstream_failure_fields()?;
     let type_matches = fields
         .error_type
         .as_deref()
         .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("invalid_request_error"));
-    if !(status_matches && code_matches && type_matches) {
-        return false;
+    if !type_matches {
+        return None;
     }
-    let message = fields.message.as_deref().or_else(|| {
-        error
-            .client_visible_upstream_error()
-            .map(ClientVisibleUpstreamError::message)
-    });
-    message.is_some_and(contains_session_unavailable_signal)
+    let code = fields.code.as_deref()?.trim();
+    if fields.status == Some(409) && code.eq_ignore_ascii_case("request_rejected") {
+        let message = fields.message.as_deref().or_else(|| {
+            error
+                .client_visible_upstream_error()
+                .map(ClientVisibleUpstreamError::message)
+        });
+        return message
+            .is_some_and(contains_session_unavailable_signal)
+            .then_some(ApiKeySessionResetRejection::SessionUnavailable);
+    }
+    if matches!(fields.status, None | Some(200 | 400))
+        && code.eq_ignore_ascii_case("first_output_attempt_ended")
+    {
+        return Some(ApiKeySessionResetRejection::FirstOutputAttemptEnded);
+    }
+    None
 }
 
 fn contains_session_unavailable_signal(message: &str) -> bool {
@@ -449,11 +470,13 @@ impl HistoryAttempt {
         self.active_session_epoch
     }
 
-    fn map_error(
+    async fn map_error(
         &self,
         error: ProviderError,
         replay_closed: bool,
         context: &AttemptContext,
+        session_reset: &CodexSessionResetState,
+        cache: &dyn ProviderHistoryExclusionPort,
     ) -> ProviderError {
         if self.portable_history_enabled {
             let explicit_rejection = error.upstream_failure_fields().is_some_and(|fields| {
@@ -466,8 +489,19 @@ impl HistoryAttempt {
                 return self.map_history_rejection(error, replay_closed, context);
             }
         }
-        if self.session_reset_enabled && is_api_key_session_unavailable(&error) {
-            return self.map_session_unavailable(error, replay_closed, context);
+        if self.session_reset_enabled
+            && let Some(rejection) = classify_api_key_session_reset_rejection(&error)
+        {
+            return self
+                .map_session_unavailable(
+                    error,
+                    rejection,
+                    replay_closed,
+                    context,
+                    session_reset,
+                    cache,
+                )
+                .await;
         }
         error
     }
@@ -531,11 +565,48 @@ impl HistoryAttempt {
         error.with_request_recovery(RequestRecoveryData::new(recovery))
     }
 
-    fn map_session_unavailable(
+    async fn burn_session_epoch(
+        &self,
+        context: &AttemptContext,
+        session_reset: &CodexSessionResetState,
+        cache: &dyn ProviderHistoryExclusionPort,
+    ) {
+        let Some(scope) = self.session_reset_scope.as_ref() else {
+            return;
+        };
+        let next_epoch = self.active_session_epoch.saturating_add(1);
+        let stored = session_reset.commit_epoch(scope, next_epoch, self.ttl);
+        context.trace().record_evidence(
+            "provider.session_reset_cache",
+            json!({"operation":"burn_advance", "stored":stored, "fromEpoch":self.active_session_epoch, "epoch":next_epoch}),
+        );
+        // 同步记住当前已剥离与待剥离的旧加密推理项，避免下一笔跳到新代次时把旧密文再次发往上游
+        let mut burned_fingerprints = self.recovery.fingerprints.clone();
+        burned_fingerprints.extend(self.candidates.iter().cloned());
+        if !burned_fingerprints.is_empty()
+            && let Some(target_scope) = self.session_reset_cache_scope.as_ref()
+        {
+            let result = tokio::select! {
+                biased;
+                () = context.cancellation().cancelled() => None,
+                result = tokio::time::timeout(CACHE_TIMEOUT, cache.merge(target_scope, &burned_fingerprints, self.ttl)) => Some(result),
+            };
+            let stored = matches!(result, Some(Ok(Ok(true))));
+            context.trace().record_evidence(
+                "provider.history_cache",
+                json!({"operation":"merge", "stored":stored, "excludedItems":burned_fingerprints.len()}),
+            );
+        }
+    }
+
+    async fn map_session_unavailable(
         &self,
         error: ProviderError,
+        rejection: ApiKeySessionResetRejection,
         replay_closed: bool,
         context: &AttemptContext,
+        session_reset: &CodexSessionResetState,
+        cache: &dyn ProviderHistoryExclusionPort,
     ) -> ProviderError {
         let blocker = [
             (replay_closed, "output_delivered"),
@@ -554,14 +625,24 @@ impl HistoryAttempt {
         .into_iter()
         .find_map(|(blocked, reason)| blocked.then_some(reason));
         if let Some(reason) = blocker {
+            // 只要上游明确返回 first_output_attempt_ended，当前代次就已锁死，
+            // 推进并作废该代次可防止后续请求反复算回同一坏代次
+            if rejection == ApiKeySessionResetRejection::FirstOutputAttemptEnded
+                && reason != "session_scope_missing"
+            {
+                self.burn_session_epoch(context, session_reset, cache).await;
+            }
             context.trace().record_evidence(
                 "provider.session_reset",
-                json!({"eligible":false,"reason":reason}),
+                json!({"eligible":false,"reason":reason,"trigger":rejection.as_str()}),
             );
             return error;
         }
         if self.incremental {
-            context.trace().record_evidence("provider.session_reset", json!({"eligible":false,"reason":"incremental_history","action":"client_full_replay"}));
+            if rejection == ApiKeySessionResetRejection::FirstOutputAttemptEnded {
+                self.burn_session_epoch(context, session_reset, cache).await;
+            }
+            context.trace().record_evidence("provider.session_reset", json!({"eligible":false,"reason":"incremental_history","action":"client_full_replay","trigger":rejection.as_str()}));
             return project_continuation_replay_error(
                 error,
                 "upstream_session_unavailable_requires_full_input",
@@ -570,7 +651,7 @@ impl HistoryAttempt {
         if let Err(reason) = self.eligibility {
             context.trace().record_evidence(
                 "provider.session_reset",
-                json!({"eligible":false,"reason":reason}),
+                json!({"eligible":false,"reason":reason,"trigger":rejection.as_str()}),
             );
             return error;
         }
@@ -581,7 +662,7 @@ impl HistoryAttempt {
         recovery
             .fingerprints
             .extend(self.candidates.iter().cloned());
-        context.trace().record_evidence("provider.session_reset", json!({"eligible":true,"action":"same_account_session_reset","fromEpoch":self.active_session_epoch,"toEpoch":next_epoch,"excludedItems":recovery.fingerprints.len()}));
+        context.trace().record_evidence("provider.session_reset", json!({"eligible":true,"action":"same_account_session_reset","trigger":rejection.as_str(),"fromEpoch":self.active_session_epoch,"toEpoch":next_epoch,"excludedItems":recovery.fingerprints.len()}));
         error.with_approved_request_recovery(RequestRecoveryData::new(recovery))
     }
 
@@ -596,7 +677,16 @@ impl HistoryAttempt {
             let mut state = self;
             let mut replay_closed = false;
             while let Some(event) = events.next().await {
-                let event = event.map_err(|error| state.map_error(error, replay_closed, &context))?;
+                let event = match event {
+                    Ok(event) => event,
+                    Err(error) => {
+                        let error = state
+                            .map_error(error, replay_closed, &context, &session_reset, cache.as_ref())
+                            .await;
+                        Err(error)?;
+                        unreachable!()
+                    }
+                };
                 let semantic_output = event.wire_event().is_some_and(|wire| {
                     crate::transport::protocol::responses::response_event_signals(wire.event_type(), wire.data()).semantic_output
                 }) || event.canonical_facts().iter().any(|fact| matches!(fact,

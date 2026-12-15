@@ -45,7 +45,7 @@ Core 统一负责退避、阶段推进和安全重放，Provider 负责错误分
 
 明确的 OpenAI API 支出上限拒绝直接结束本次请求，详见[额度耗尽与续写](api.md#额度耗尽与续写)。
 
-开启 `apiKeySessionResetRecovery` 时，OpenAI API Key 账号收到 HTTP `409` 会话不可用拒绝（`request_rejected` / `invalid_request_error`）会按`(账号, 逻辑会话)`递增进程内会话代次并走同账号 `SameAccountRequestRecovery` 重放 1 次，同时剔除旧加密推理项；成功后提交新代次供同一会话后续轮次复用，详见[账号亲和与换号](api.md#账号亲和与换号)
+开启 `apiKeySessionResetRecovery` 时，OpenAI API Key 账号收到 HTTP `409` 会话不可用拒绝（`request_rejected` / `invalid_request_error`）或 `400` 首轮输出已结束拒绝（`first_output_attempt_ended` / `invalid_request_error`）会按`(账号, 逻辑会话)`递增进程内会话代次并走同账号 `SameAccountRequestRecovery` 重放 1 次，同时剔除旧加密推理项；成功后提交新代次供同一会话后续轮次复用，若同请求内已用完恢复次数后仍命中 `first_output_attempt_ended` 则主动推进作废当前代次，避免后续重试反复命中已锁死代次，详见[账号亲和与换号](api.md#账号亲和与换号)
 
 上述顺序是预算允许且候选可用时的恢复路径，不保证每次请求走满次数。
 任意一次成功即结束；原账号明确不可用可提前换号，没有其他普通账号时可进入保底，没有保底时返回最后一次上游错误。

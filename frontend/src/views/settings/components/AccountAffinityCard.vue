@@ -85,7 +85,7 @@ const affinityOptions = [
         </template>
         <ZInput v-model="recoveryRotationAttempts" aria-label="换号重试次数" type="number" min="0" max="30" step="1" :disabled="props.disabled" />
       </ZFormItem>
-      <ZFormItem label="API Key 会话失效重置" description="上游返回 409 会话不可用时重置会话标识并同账号重试">
+      <ZFormItem label="API Key 会话失效重置" description="上游返回会话不可用或首轮输出已结束时重置会话并同账号重试">
         <template #label-extra>
           <ZPopover class="-my-1" trigger="hover-click" placement="top-start">
             <template #reference="{ open }">
@@ -95,9 +95,9 @@ const affinityOptions = [
             </template>
             <div class="max-w-72 space-y-2 px-3 py-2 text-z-sm leading-relaxed text-z-text-secondary">
               <p>仅对 OpenAI API Key 账号生效，不影响官方 OAuth 协议合同</p>
-              <p>命中 409 request_rejected 且错误提示指向会话不可用时触发，单次请求最多重置重试 1 次</p>
+              <p>命中 409 request_rejected 会话不可用或 400 first_output_attempt_ended 时触发，单次请求最多重置重试 1 次</p>
               <p>全量历史请求自动派生新会话标识并剔除旧加密推理项，保留全部可读消息与工具记录</p>
-              <p>成功后同一窗口后续轮次沿用新会话标识，增量续接请求提示客户端回发完整历史</p>
+              <p>成功后同一窗口后续轮次沿用新会话标识，已锁死代次自动推进作废，增量续接请求提示客户端回发完整历史</p>
             </div>
           </ZPopover>
         </template>
