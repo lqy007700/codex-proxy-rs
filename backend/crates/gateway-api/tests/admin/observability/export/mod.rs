@@ -57,6 +57,30 @@ async fn export(
             ] {
                 assert!(!text.contains(marker), "archive leaked {marker} in {name}");
             }
+            if name == "summary.txt"
+                && let Some(detail) = file["requests"]
+                    .as_array()
+                    .and_then(|requests| requests.first())
+                    .map(|request| &request["evidence"]["detail"])
+                    .filter(|detail| detail.is_object())
+            {
+                assert!(
+                    text.contains(&format!(
+                        "结果：{}；状态码：{}；尝试数：{}",
+                        detail["logicalOutcome"], detail["statusCode"], detail["attemptCount"]
+                    )),
+                    "summary.txt should project flattened detail fields, got:\n{text}"
+                );
+                assert!(
+                    text.contains(&format!(
+                        "模型：请求={}，发送={}，上游报告={}",
+                        detail["requestedModel"],
+                        detail["upstreamModel"],
+                        detail["upstreamResponseModel"]
+                    )),
+                    "summary.txt should project model fields, got:\n{text}"
+                );
+            }
         }
         file
     } else {

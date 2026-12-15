@@ -1322,12 +1322,13 @@ impl CodexProvider {
             generate.protocol_payload().context(),
             &middleware_headers,
         );
-        let session_reset_key = session_transport_key.as_ref().or_else(|| {
-            processed
-                .session_affinity
-                .as_ref()
-                .map(CodexSessionAffinity::key)
-        });
+        // 上游 409 会话失效按根会话标识绑定，优先复用 session-id 亲和键，
+        // 避免同一窗口切换 thread-id 时丢失已提交的重置代次
+        let session_reset_key = processed
+            .session_affinity
+            .as_ref()
+            .map(CodexSessionAffinity::key)
+            .or(session_transport_key.as_ref());
         let history_attempt = portable_history::HistoryAttempt::prepare(
             &mut upstream_request,
             &context,

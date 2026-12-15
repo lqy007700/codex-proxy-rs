@@ -139,7 +139,7 @@ async fn api_key_session_reset_recovers_on_same_account_and_persists_new_session
                 ResponseTemplate::new(200).set_body_raw(CAPTURE_COMPLETED_SSE, "text/event-stream")
             }
         })
-        .expect(3)
+        .expect(4)
         .mount(&server)
         .await;
 
@@ -183,15 +183,38 @@ async fn api_key_session_reset_recovers_on_same_account_and_persists_new_session
         .push(json!({"type":"message","role":"user","content":"Follow up in same window"}));
     run_session_reset(
         provider.clone(),
-        session_operation(turn2, Some(window_id)),
+        session_operation(turn2.clone(), Some(window_id)),
         true,
         false,
     )
     .await
     .expect("second turn should reuse committed session epoch without 409");
 
+    // 同一 session-id 下客户端切换新 thread-id（如新轮次/子线程）时，
+    // 也应直接沿用已提交的 epoch=1 并命中旧密文排除，同时保留新会话产出的 reasoning
+    let mut turn3 = turn2;
+    turn3["thread_id"] = json!("01a277c6-9999-7523-84f4-712780e6829e");
+    turn3["input"].as_array_mut().unwrap().push(json!({
+        "type": "reasoning",
+        "id": "rs_new_epoch_1",
+        "summary": [],
+        "encrypted_content": "fresh-epoch-1-ciphertext",
+    }));
+    turn3["input"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"message","role":"user","content":"Follow up on new thread id"}));
+    run_session_reset(
+        provider.clone(),
+        session_operation(turn3, Some("01a277c6-9999-7523-84f4-712780e6829e:0")),
+        true,
+        false,
+    )
+    .await
+    .expect("third turn with new thread_id under same session_id should reuse epoch=1 directly");
+
     let requests = server.received_requests().await.unwrap();
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), 4);
 
     let sid0 = header_value(&requests[0], "session-id").unwrap();
     let tid0 = header_value(&requests[0], "thread-id").unwrap();
@@ -249,6 +272,28 @@ async fn api_key_session_reset_recovers_on_same_account_and_persists_new_session
         input2
             .iter()
             .any(|item| item["content"] == "Follow up in same window")
+    );
+
+    let sid3 = header_value(&requests[3], "session-id").unwrap();
+    let tid3 = header_value(&requests[3], "thread-id").unwrap();
+    let pck3 = captured_request_body(&requests[3])["prompt_cache_key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(sid3, sid1);
+    assert_ne!(tid3, tid1);
+    assert_eq!(pck3, pck1);
+    let input3 = captured_request_body(&requests[3])["input"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(!input3.iter().any(|item| item["id"] == "rs_channel_a"));
+    assert!(!input3.iter().any(|item| item["id"] == "rs_channel_b"));
+    assert!(input3.iter().any(|item| item["id"] == "rs_new_epoch_1"));
+    assert!(
+        input3
+            .iter()
+            .any(|item| item["content"] == "Follow up on new thread id")
     );
     assert_eq!(cache.writes.load(Ordering::SeqCst), 1);
 }

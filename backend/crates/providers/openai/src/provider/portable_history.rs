@@ -31,6 +31,7 @@ pub(super) struct HistoryAttempt {
     portable_history_enabled: bool,
     session_reset_enabled: bool,
     session_reset_scope: Option<SessionResetScope>,
+    session_reset_cache_scope: Option<ProviderSessionAffinityKey>,
     active_session_epoch: u64,
     pending_history_commit: bool,
     pending_session_commit: bool,
@@ -306,7 +307,7 @@ impl HistoryAttempt {
         } else {
             cache_scope.clone()
         };
-        let session_reset_scope = reset_enabled
+        let session_reset_cache_scope = reset_enabled
             .then(|| {
                 let anchor = session_key
                     .map(ProviderSessionAffinityKey::expose_to_store)
@@ -320,14 +321,16 @@ impl HistoryAttempt {
                     account.revision().get(),
                     endpoint,
                 );
-                let key = ProviderSessionAffinityKey::try_new(digest_json(
+                ProviderSessionAffinityKey::try_new(digest_json(
                     b"codex-session-reset-scope-v1\0",
                     &reset_fields,
                 )?)
-                .ok()?;
-                Some(session_reset.scope(lease.account_id(), &key))
+                .ok()
             })
             .flatten();
+        let session_reset_scope = session_reset_cache_scope
+            .as_ref()
+            .map(|key| session_reset.scope(lease.account_id(), key));
         let eligibility = replay_eligibility(request, context);
         if portable_enabled {
             context.trace().record_evidence(
@@ -369,19 +372,30 @@ impl HistoryAttempt {
             if eligibility.is_ok()
                 && !initial_candidates.is_empty()
                 && initial_candidates.len() <= MAX_HISTORY_EXCLUSIONS
-                && (portable_enabled || epoch > 0)
             {
-                let result = tokio::select! {
-                    biased;
-                    () = context.cancellation().cancelled() => return Err(provider_error(ProviderErrorKind::Cancelled, UpstreamSendState::NotSent)),
-                    result = tokio::time::timeout(CACHE_TIMEOUT, cache.matching(&cache_scope, &initial_candidates, ttl)) => result,
-                };
-                match result {
-                    Ok(Ok(matching)) => excluded = matching,
-                    _ => context.trace().record_evidence(
-                        "provider.history_cache",
-                        json!({"operation":"matching", "available":false}),
-                    ),
+                let mut scopes = Vec::with_capacity(2);
+                if portable_enabled {
+                    scopes.push(&cache_scope);
+                }
+                if epoch > 0
+                    && let Some(reset_cache_scope) = session_reset_cache_scope.as_ref()
+                    && !scopes.contains(&reset_cache_scope)
+                {
+                    scopes.push(reset_cache_scope);
+                }
+                for scope in scopes {
+                    let result = tokio::select! {
+                        biased;
+                        () = context.cancellation().cancelled() => return Err(provider_error(ProviderErrorKind::Cancelled, UpstreamSendState::NotSent)),
+                        result = tokio::time::timeout(CACHE_TIMEOUT, cache.matching(scope, &initial_candidates, ttl)) => result,
+                    };
+                    match result {
+                        Ok(Ok(matching)) => excluded.extend(matching),
+                        _ => context.trace().record_evidence(
+                            "provider.history_cache",
+                            json!({"operation":"matching", "available":false}),
+                        ),
+                    }
                 }
             }
             epoch
@@ -423,6 +437,7 @@ impl HistoryAttempt {
             portable_history_enabled: portable_enabled,
             session_reset_enabled: reset_enabled,
             session_reset_scope,
+            session_reset_cache_scope,
             active_session_epoch,
             pending_history_commit,
             pending_session_commit,
@@ -592,6 +607,7 @@ impl HistoryAttempt {
                         && wire.data().pointer("/response/status").and_then(Value::as_str) == Some("completed"));
                 replay_closed |= event.has_client_event() && !event.is_replayable_prelude();
                 if semantic_output || completed {
+                    let committed_session = state.pending_session_commit;
                     if state.pending_session_commit {
                         state.pending_session_commit = false;
                         if let Some(scope) = state.session_reset_scope.as_ref() {
@@ -601,10 +617,19 @@ impl HistoryAttempt {
                     }
                     if state.pending_history_commit {
                         state.pending_history_commit = false;
+                        // 会话重置剔除的旧密文跟随会话代次作用域，确保同 session-id 切换 thread-id 时也能命中排除
+                        let target_scope = if committed_session {
+                            state
+                                .session_reset_cache_scope
+                                .as_ref()
+                                .unwrap_or(&state.cache_scope)
+                        } else {
+                            &state.cache_scope
+                        };
                         let result = tokio::select! {
                             biased;
                             () = context.cancellation().cancelled() => None,
-                            result = tokio::time::timeout(CACHE_TIMEOUT, cache.merge(&state.cache_scope, &state.recovery.fingerprints, state.ttl)) => Some(result),
+                            result = tokio::time::timeout(CACHE_TIMEOUT, cache.merge(target_scope, &state.recovery.fingerprints, state.ttl)) => Some(result),
                         };
                         let stored = matches!(result, Some(Ok(Ok(true))));
                         context.trace().record_evidence("provider.history_cache", json!({"operation":"merge", "stored":stored, "excludedItems":state.recovery.fingerprints.len()}));

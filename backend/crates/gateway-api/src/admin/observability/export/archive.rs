@@ -25,7 +25,7 @@ pub(super) fn build(document: &Value) -> io::Result<Vec<u8>> {
     for request in document["requests"].as_array().into_iter().flatten() {
         let evidence = &request["evidence"];
         let trace = &evidence["trace"];
-        let detail = &evidence["detail"]["request"];
+        let detail = &evidence["detail"];
         writeln!(
             archive,
             "\n结果：{}；状态码：{}；尝试数：{}\n模型：请求={}，发送={}，上游报告={}\n传输：{} → {}\n时延：{}",
