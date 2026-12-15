@@ -1,10 +1,9 @@
 <script setup lang="ts">
 import type { EChartsOption } from 'echarts'
 import type { UsageRecordDetail } from '@/api'
-import { defineTableColumns, ZButton, ZDialog, ZTable } from '@codex-proxy/ui'
+import { defineTableColumns, ZTable } from '@codex-proxy/ui'
 
 import { computed } from 'vue'
-import { RouterLink } from 'vue-router'
 import BaseChart from '@/components/charts/BaseChart.vue'
 import { chartTooltipStyle } from '@/components/charts/tooltip'
 import {
@@ -23,17 +22,12 @@ import { attemptOutcomeClass, attemptOutcomeText, displayValue, fieldLabelClass,
 import RequestDiagnosticsPanel from './RequestDiagnosticsPanel.vue'
 import UsageDetailCodePanel from './UsageDetailCodePanel.vue'
 import UsageDetailFieldGrid from './UsageDetailFieldGrid.vue'
-import UsageDetailState from './UsageDetailState.vue'
 import UsageStatusCodeBadge from './UsageStatusCodeBadge.vue'
 
 const props = defineProps<{
-  record: UsageRecordDetail | null
-  loading?: boolean
-  error?: string
+  record: UsageRecordDetail
+  active: boolean
 }>()
-
-const emit = defineEmits<{ retry: [] }>()
-const open = defineModel<boolean>({ default: false })
 
 const { palette } = useChartPalette()
 
@@ -481,178 +475,160 @@ const tokenDonutOption = computed<EChartsOption>(() => {
 </script>
 
 <template>
-  <ZDialog
-    v-model="open"
-    title="使用记录详情"
-    description="单次请求的完整链路信息"
-    type="info"
-    width="64rem"
-  >
-    <UsageDetailState v-if="loading || error" :loading="!!loading" :error="error" @retry="emit('retry')" />
-    <div v-else-if="record" class="grid min-w-0 gap-3">
-      <section class="grid min-w-0 gap-3 lg:grid-cols-2">
-        <section :class="panelClass">
-          <h3 :class="panelTitleClass">
-            请求信息
-          </h3>
-          <UsageDetailFieldGrid :items="requestItems" />
-        </section>
-        <section :class="panelClass">
-          <h3 :class="panelTitleClass">
-            传输与用量
-          </h3>
-          <UsageDetailFieldGrid :items="overviewItems" />
-        </section>
+  <div class="grid min-w-0 gap-3">
+    <section class="grid min-w-0 gap-3 lg:grid-cols-2">
+      <section :class="panelClass">
+        <h3 :class="panelTitleClass">
+          请求信息
+        </h3>
+        <UsageDetailFieldGrid :items="requestItems" />
       </section>
+      <section :class="panelClass">
+        <h3 :class="panelTitleClass">
+          传输与用量
+        </h3>
+        <UsageDetailFieldGrid :items="overviewItems" />
+      </section>
+    </section>
 
-      <section class="grid min-w-0 gap-3 lg:grid-cols-2">
-        <section :class="panelClass">
-          <h3 :class="panelTitleClass">
-            模型与路由
-          </h3>
-          <UsageDetailFieldGrid :items="modelRouteItems" />
-        </section>
-
-        <section :class="panelClass">
-          <h3 :class="panelTitleClass">
-            客户端与上游
-          </h3>
-          <UsageDetailFieldGrid :items="clientUpstreamItems" />
-        </section>
+    <section class="grid min-w-0 gap-3 lg:grid-cols-2">
+      <section :class="panelClass">
+        <h3 :class="panelTitleClass">
+          模型与路由
+        </h3>
+        <UsageDetailFieldGrid :items="modelRouteItems" />
       </section>
 
       <section :class="panelClass">
         <h3 :class="panelTitleClass">
-          请求标识
+          客户端与上游
         </h3>
-        <UsageDetailFieldGrid :items="identifierItems" />
+        <UsageDetailFieldGrid :items="clientUpstreamItems" />
       </section>
+    </section>
 
-      <section class="grid min-w-0 gap-3 lg:grid-cols-2">
-        <section class="flex min-h-0 flex-col" :class="panelClass">
-          <div class="flex items-center justify-between gap-2">
-            <h3 :class="panelTitleClass">
-              Token
-            </h3>
-            <span v-if="!tokenChartComplete" class="text-z-xs text-z-text-tertiary">明细不完整</span>
-          </div>
-          <div
-            class="mt-3 grid min-h-38 min-w-0 flex-1 grid-cols-1 content-center items-center gap-3 sm:grid-cols-[150px_minmax(0,1fr)]"
-          >
-            <div class="relative mx-auto w-38 sm:mx-0">
-              <BaseChart :option="tokenDonutOption" :height="152" />
-              <div class="pointer-events-none absolute inset-0 flex items-center justify-center">
-                <div class="grid text-center">
-                  <span class="text-z-xs leading-none font-bold text-z-text-quaternary">
-                    总计
-                  </span>
-                  <strong
-                    class="mt-1 font-mono text-[16px] leading-none font-extrabold tabular-nums text-z-text"
-                  >
-                    {{ tokenDetails?.totalTokensDisplay ?? '—' }}
-                  </strong>
-                </div>
+    <section :class="panelClass">
+      <h3 :class="panelTitleClass">
+        请求标识
+      </h3>
+      <UsageDetailFieldGrid :items="identifierItems" />
+    </section>
+
+    <section class="grid min-w-0 gap-3 lg:grid-cols-2">
+      <section class="flex min-h-0 flex-col" :class="panelClass">
+        <div class="flex items-center justify-between gap-2">
+          <h3 :class="panelTitleClass">
+            Token
+          </h3>
+          <span v-if="!tokenChartComplete" class="text-z-xs text-z-text-tertiary">明细不完整</span>
+        </div>
+        <div
+          class="mt-3 grid min-h-38 min-w-0 flex-1 grid-cols-1 content-center items-center gap-3 sm:grid-cols-[150px_minmax(0,1fr)]"
+        >
+          <div class="relative mx-auto w-38 sm:mx-0">
+            <BaseChart :option="tokenDonutOption" :height="152" />
+            <div class="pointer-events-none absolute inset-0 flex items-center justify-center">
+              <div class="grid text-center">
+                <span class="text-z-xs leading-none font-bold text-z-text-quaternary">
+                  总计
+                </span>
+                <strong
+                  class="mt-1 font-mono text-[16px] leading-none font-extrabold tabular-nums text-z-text"
+                >
+                  {{ tokenDetails?.totalTokensDisplay ?? '—' }}
+                </strong>
               </div>
             </div>
-
-            <dl class="grid min-w-0 grid-cols-2 gap-x-4 gap-y-3">
-              <div v-for="item in tokenDetailItems" :key="item.label" class="min-w-0">
-                <dt class="flex min-w-0 items-center gap-1.5" :class="fieldLabelClass">
-                  <i
-                    v-if="item.color"
-                    class="size-1.75 shrink-0 rounded-full"
-                    :style="{ backgroundColor: item.color }"
-                  />
-                  <span class="truncate">{{ item.label }}</span>
-                </dt>
-                <dd
-                  class="font-mono tabular-nums" :class="[fieldValueBaseClass]"
-                  :title="displayValue(item.display)"
-                >
-                  {{ displayValue(item.display) }}
-                </dd>
-              </div>
-            </dl>
           </div>
-        </section>
 
-        <section :class="panelClass">
-          <h3 :class="panelTitleClass">
-            费用
-          </h3>
-          <UsageDetailFieldGrid :items="billingItems" />
-        </section>
+          <dl class="grid min-w-0 grid-cols-2 gap-x-4 gap-y-3">
+            <div v-for="item in tokenDetailItems" :key="item.label" class="min-w-0">
+              <dt class="flex min-w-0 items-center gap-1.5" :class="fieldLabelClass">
+                <i
+                  v-if="item.color"
+                  class="size-1.75 shrink-0 rounded-full"
+                  :style="{ backgroundColor: item.color }"
+                />
+                <span class="truncate">{{ item.label }}</span>
+              </dt>
+              <dd
+                class="font-mono tabular-nums" :class="[fieldValueBaseClass]"
+                :title="displayValue(item.display)"
+              >
+                {{ displayValue(item.display) }}
+              </dd>
+            </div>
+          </dl>
+        </div>
       </section>
 
-      <section v-if="attemptRows.length" :class="panelClass">
+      <section :class="panelClass">
         <h3 :class="panelTitleClass">
-          尝试链路
+          费用
         </h3>
-        <ZTable
-          class="attempt-table mt-2.5 h-auto! min-w-0 font-mono tabular-nums"
-          :columns="attemptColumns"
-          :data="attemptRows"
-          size="small"
-          row-key="id"
-        >
-          <template #outcome="{ row }">
-            <span :class="attemptOutcomeClass(row.outcome)">
-              {{ attemptOutcomeText(row.outcome) }}
-            </span>
-          </template>
-          <template #statusCode="{ row }">
-            <UsageStatusCodeBadge
-              :status-code="typeof row.statusCode === 'number' ? row.statusCode : null"
-            />
-          </template>
-          <template #accountLabel="{ row }">
-            <span
-              class="block max-w-full truncate font-mono text-z-sm font-bold text-z-text"
-              :title="row.accountId || ''"
-            >
-              {{ row.accountLabel }}
-            </span>
-          </template>
-          <template #latencyMs="{ row }">
-            <span class="font-mono font-bold tabular-nums text-z-text">
-              {{ formatDuration(row.latencyMs) }}
-            </span>
-          </template>
-        </ZTable>
+        <UsageDetailFieldGrid :items="billingItems" />
       </section>
+    </section>
 
-      <section
-        v-if="requestText || responseText"
-        class="grid min-h-0 grid-cols-1 gap-3 lg:grid-cols-2"
+    <section v-if="attemptRows.length" :class="panelClass">
+      <h3 :class="panelTitleClass">
+        尝试链路
+      </h3>
+      <ZTable
+        class="attempt-table mt-2.5 h-auto! min-w-0 font-mono tabular-nums"
+        :columns="attemptColumns"
+        :data="attemptRows"
+        size="small"
+        row-key="id"
       >
-        <div v-if="requestText" class="min-h-0" :class="[panelClass]">
-          <UsageDetailCodePanel title="请求内容" max-height="180px" :content="requestText" />
-        </div>
+        <template #outcome="{ row }">
+          <span :class="attemptOutcomeClass(row.outcome)">
+            {{ attemptOutcomeText(row.outcome) }}
+          </span>
+        </template>
+        <template #statusCode="{ row }">
+          <UsageStatusCodeBadge
+            :status-code="typeof row.statusCode === 'number' ? row.statusCode : null"
+          />
+        </template>
+        <template #accountLabel="{ row }">
+          <span
+            class="block max-w-full truncate font-mono text-z-sm font-bold text-z-text"
+            :title="row.accountId || ''"
+          >
+            {{ row.accountLabel }}
+          </span>
+        </template>
+        <template #latencyMs="{ row }">
+          <span class="font-mono font-bold tabular-nums text-z-text">
+            {{ formatDuration(row.latencyMs) }}
+          </span>
+        </template>
+      </ZTable>
+    </section>
 
-        <div v-if="responseText" class="min-h-0" :class="[panelClass]">
-          <UsageDetailCodePanel title="响应内容" max-height="180px" :content="responseText" />
-        </div>
-      </section>
+    <section
+      v-if="requestText || responseText"
+      class="grid min-h-0 grid-cols-1 gap-3 lg:grid-cols-2"
+    >
+      <div v-if="requestText" class="min-h-0" :class="[panelClass]">
+        <UsageDetailCodePanel title="请求内容" max-height="180px" :content="requestText" />
+      </div>
 
-      <section v-if="record.metadata" class="min-h-0" :class="[panelClass]">
-        <UsageDetailCodePanel
-          title="元数据"
-          max-height="min(32dvh, 340px)"
-          :content="JSON.stringify(record.metadata, null, 2)"
-        />
-      </section>
-      <RequestDiagnosticsPanel :request-id="record.requestId" :active="open" />
-    </div>
+      <div v-if="responseText" class="min-h-0" :class="[panelClass]">
+        <UsageDetailCodePanel title="响应内容" max-height="180px" :content="responseText" />
+      </div>
+    </section>
 
-    <template #footer>
-      <RouterLink v-if="record?.callerIdentity?.mode === 'newApi'" :to="{ path: '/affinity', query: { sourceId: record.callerIdentity.sourceId, userId: record.callerIdentity.userId, tokenId: record.callerIdentity.tokenId } }" class="mr-auto text-z-sm text-z-link">
-        查看调用方亲和
-      </RouterLink>
-      <ZButton type="primary" @click="open = false">
-        关闭
-      </ZButton>
-    </template>
-  </ZDialog>
+    <section v-if="record.metadata" class="min-h-0" :class="[panelClass]">
+      <UsageDetailCodePanel
+        title="元数据"
+        max-height="min(32dvh, 340px)"
+        :content="JSON.stringify(record.metadata, null, 2)"
+      />
+    </section>
+    <RequestDiagnosticsPanel :request-id="record.requestId" :active="active" />
+  </div>
 </template>
 
 <style scoped>

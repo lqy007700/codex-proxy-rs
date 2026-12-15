@@ -1,6 +1,5 @@
 //! Codex AT/RT 刷新状态机；Redis lease + ProviderAccountStore CAS，无 SQL
 
-use std::collections::BTreeSet;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -220,15 +219,8 @@ impl CodexCredentialRefreshService {
     pub async fn refresh_due(
         &self,
     ) -> Result<Vec<CodexCredentialRefreshOutcome>, CodexCredentialRefreshError> {
-        self.refresh_due_excluding(&BTreeSet::new()).await
-    }
-
-    pub async fn refresh_due_excluding(
-        &self,
-        excluded: &BTreeSet<ProviderAccountId>,
-    ) -> Result<Vec<CodexCredentialRefreshOutcome>, CodexCredentialRefreshError> {
         let policy = self.runtime_policy.load_refresh_policy().await?;
-        let (due, mut outcomes) = self.list_due_refresh(excluded, policy).await?;
+        let (due, mut outcomes) = self.list_due_refresh(policy).await?;
         outcomes.reserve(due.len());
         let refreshed = stream::iter(due.into_iter().map(|credential| async move {
             let account_id = credential.account.id().to_string();
@@ -427,7 +419,6 @@ impl CodexCredentialRefreshService {
 
     async fn list_due_refresh(
         &self,
-        excluded: &BTreeSet<ProviderAccountId>,
         policy: ProviderRefreshPolicy,
     ) -> Result<
         (Vec<DueCodexCredential>, Vec<CodexCredentialRefreshOutcome>),
@@ -448,7 +439,6 @@ impl CodexCredentialRefreshService {
             now.checked_sub(REFRESH_RECOVERY_WINDOW)
                 .unwrap_or(SystemTime::UNIX_EPOCH),
             now,
-            excluded.iter().cloned().collect(),
             limit,
         );
         let candidates = self.repository.list_refresh_candidates(query).await?;

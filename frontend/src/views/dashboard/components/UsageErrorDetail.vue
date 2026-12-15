@@ -1,8 +1,6 @@
 <script setup lang="ts">
 import type { UsageRecordDetail } from '@/api'
-import { ZButton, ZDialog } from '@codex-proxy/ui'
 import { computed } from 'vue'
-import { RouterLink } from 'vue-router'
 import { usageErrorSummary } from '@/components/usage/shared/errors'
 import { usageAccountText, usageModelDisplay, usageTransportType } from '@/components/usage/shared/presenter'
 import { formatDuration } from '@/utils/format'
@@ -10,12 +8,9 @@ import { attemptOutcomeClass, attemptOutcomeText, visibleResponseText } from '..
 import RequestDiagnosticsPanel from './RequestDiagnosticsPanel.vue'
 import UsageDetailCodePanel from './UsageDetailCodePanel.vue'
 import UsageDetailFieldGrid from './UsageDetailFieldGrid.vue'
-import UsageDetailState from './UsageDetailState.vue'
 import UsageStatusCodeBadge from './UsageStatusCodeBadge.vue'
 
-const props = defineProps<{ record: UsageRecordDetail | null, loading?: boolean, error?: string }>()
-const emit = defineEmits<{ retry: [] }>()
-const open = defineModel<boolean>({ default: false })
+const props = defineProps<{ record: UsageRecordDetail, active: boolean }>()
 
 const panelClass = 'min-w-0 rounded-z-card bg-z-fill-quaternary px-4 py-3.5'
 const panelTitleClass = 'm-0 text-z-sm leading-none font-heavy text-z-text-secondary'
@@ -183,101 +178,89 @@ const attempts = computed(() => (props.record?.attempts ?? []).map(attempt => ({
 </script>
 
 <template>
-  <ZDialog v-model="open" title="错误详情" description="失败原因与请求上下文" type="danger" width="64rem">
-    <UsageDetailState v-if="loading || error" :loading="!!loading" :error="error" variant="error" @retry="emit('retry')" />
-    <div v-else-if="record" class="grid min-w-0 gap-3">
-      <section class="min-w-0 rounded-z-card bg-z-error-container px-4 py-3.5 text-z-error-on-container">
-        <div class="flex items-center gap-3">
-          <h3 class="m-0 text-z-sm leading-none font-heavy">
-            {{ record.logicalOutcome === 'incomplete' ? '响应未完成' : '请求失败' }}
-          </h3>
-          <span v-if="record.recovered" class="rounded-z-sm bg-z-success-container px-2 py-1 text-z-xs font-emphasis text-z-success-on-container">
-            后续已恢复
-          </span>
-        </div>
-        <p class="mt-3 mb-0 wrap-anywhere whitespace-pre-wrap font-mono text-z-sm leading-relaxed">
-          {{ errorSummary || errorMessage }}
-        </p>
-        <UsageDetailFieldGrid v-if="errorItems.length" :items="errorItems" />
-        <template v-if="upstreamMessage">
-          <p class="mt-3 mb-1 text-z-xs text-z-text-secondary">
-            Message
-          </p>
-          <p class="m-0 wrap-anywhere whitespace-pre-wrap font-mono text-z-sm leading-relaxed" translate="no">
-            {{ upstreamMessage }}
-          </p>
-        </template>
-        <template v-if="record.upstreamError?.closeReason">
-          <p class="mt-3 mb-1 text-z-xs text-z-text-secondary">
-            关闭原因
-          </p>
-          <p class="m-0 wrap-anywhere whitespace-pre-wrap font-mono text-z-sm leading-relaxed" translate="no">
-            {{ record.upstreamError.closeReason }}
-          </p>
-        </template>
-        <template v-if="!upstreamMessage || upstreamMessage !== errorMessage">
-          <p class="mt-3 mb-1 text-z-xs text-z-text-secondary">
-            网关摘要
-          </p>
-          <p class="m-0 wrap-anywhere whitespace-pre-wrap font-mono text-z-sm leading-relaxed" translate="no">
-            {{ errorMessage }}
-          </p>
-        </template>
-      </section>
-
-      <section class="grid min-w-0 gap-3 lg:grid-cols-2">
-        <section :class="panelClass">
-          <h3 :class="panelTitleClass">
-            请求上下文
-          </h3>
-          <UsageDetailFieldGrid :items="contextItems" />
-        </section>
-        <section :class="panelClass">
-          <h3 :class="panelTitleClass">
-            错误定位
-          </h3>
-          <UsageDetailFieldGrid :items="identifierItems" />
-        </section>
-      </section>
-
-      <section v-if="attempts.length || !record.attemptsComplete" :class="panelClass">
-        <h3 :class="panelTitleClass">
-          尝试链路
+  <div class="grid min-w-0 gap-3">
+    <section class="min-w-0 rounded-z-card bg-z-error-container px-4 py-3.5 text-z-error-on-container">
+      <div class="flex items-center gap-3">
+        <h3 class="m-0 text-z-sm leading-none font-heavy">
+          {{ record.logicalOutcome === 'incomplete' ? '响应未完成' : '请求失败' }}
         </h3>
-        <p v-if="!record.attemptsComplete" class="mt-3 mb-0 text-z-sm text-z-text-tertiary">
-          尝试记录可能不完整
+        <span v-if="record.recovered" class="rounded-z-sm bg-z-success-container px-2 py-1 text-z-xs font-emphasis text-z-success-on-container">
+          后续已恢复
+        </span>
+      </div>
+      <p class="mt-3 mb-0 wrap-anywhere whitespace-pre-wrap font-mono text-z-sm leading-relaxed">
+        {{ errorSummary || errorMessage }}
+      </p>
+      <UsageDetailFieldGrid v-if="errorItems.length" :items="errorItems" />
+      <template v-if="upstreamMessage">
+        <p class="mt-3 mb-1 text-z-xs text-z-text-secondary">
+          Message
         </p>
-        <ol v-if="attempts.length" class="mt-3 mb-0 grid list-none gap-4 p-0 lg:grid-cols-2">
-          <li v-for="attempt in attempts" :key="attempt.id" class="min-w-0">
-            <div class="flex items-center gap-3 text-z-sm font-bold">
-              <span>尝试 {{ attempt.index }}</span>
-              <span :class="attemptOutcomeClass(attempt.outcome)">{{ attemptOutcomeText(attempt.outcome) }}</span>
-              <UsageStatusCodeBadge :status-code="attempt.statusCode" />
-            </div>
-            <UsageDetailFieldGrid :items="attempt.items" />
-          </li>
-        </ol>
+        <p class="m-0 wrap-anywhere whitespace-pre-wrap font-mono text-z-sm leading-relaxed" translate="no">
+          {{ upstreamMessage }}
+        </p>
+      </template>
+      <template v-if="record.upstreamError?.closeReason">
+        <p class="mt-3 mb-1 text-z-xs text-z-text-secondary">
+          关闭原因
+        </p>
+        <p class="m-0 wrap-anywhere whitespace-pre-wrap font-mono text-z-sm leading-relaxed" translate="no">
+          {{ record.upstreamError.closeReason }}
+        </p>
+      </template>
+      <template v-if="!upstreamMessage || upstreamMessage !== errorMessage">
+        <p class="mt-3 mb-1 text-z-xs text-z-text-secondary">
+          网关摘要
+        </p>
+        <p class="m-0 wrap-anywhere whitespace-pre-wrap font-mono text-z-sm leading-relaxed" translate="no">
+          {{ errorMessage }}
+        </p>
+      </template>
+    </section>
+
+    <section class="grid min-w-0 gap-3 lg:grid-cols-2">
+      <section :class="panelClass">
+        <h3 :class="panelTitleClass">
+          请求上下文
+        </h3>
+        <UsageDetailFieldGrid :items="contextItems" />
       </section>
+      <section :class="panelClass">
+        <h3 :class="panelTitleClass">
+          错误定位
+        </h3>
+        <UsageDetailFieldGrid :items="identifierItems" />
+      </section>
+    </section>
 
-      <details v-if="responseText || metadataText" :class="panelClass">
-        <summary class="cursor-pointer text-z-sm font-heavy text-z-text-secondary">
-          诊断数据
-        </summary>
-        <div class="mt-3 grid min-w-0 gap-3">
-          <UsageDetailCodePanel v-if="responseText" title="响应内容" max-height="180px" :content="responseText" />
-          <UsageDetailCodePanel v-if="metadataText" title="元数据" max-height="240px" :content="metadataText" />
-        </div>
-      </details>
-      <RequestDiagnosticsPanel :request-id="record.requestId" :active="open" />
-    </div>
+    <section v-if="attempts.length || !record.attemptsComplete" :class="panelClass">
+      <h3 :class="panelTitleClass">
+        尝试链路
+      </h3>
+      <p v-if="!record.attemptsComplete" class="mt-3 mb-0 text-z-sm text-z-text-tertiary">
+        尝试记录可能不完整
+      </p>
+      <ol v-if="attempts.length" class="mt-3 mb-0 grid list-none gap-4 p-0 lg:grid-cols-2">
+        <li v-for="attempt in attempts" :key="attempt.id" class="min-w-0">
+          <div class="flex items-center gap-3 text-z-sm font-bold">
+            <span>尝试 {{ attempt.index }}</span>
+            <span :class="attemptOutcomeClass(attempt.outcome)">{{ attemptOutcomeText(attempt.outcome) }}</span>
+            <UsageStatusCodeBadge :status-code="attempt.statusCode" />
+          </div>
+          <UsageDetailFieldGrid :items="attempt.items" />
+        </li>
+      </ol>
+    </section>
 
-    <template #footer>
-      <RouterLink v-if="record?.callerIdentity?.mode === 'newApi'" :to="{ path: '/affinity', query: { sourceId: record.callerIdentity.sourceId, userId: record.callerIdentity.userId, tokenId: record.callerIdentity.tokenId } }" class="mr-auto text-z-sm text-z-link">
-        查看调用方亲和
-      </RouterLink>
-      <ZButton type="primary" @click="open = false">
-        关闭
-      </ZButton>
-    </template>
-  </ZDialog>
+    <details v-if="responseText || metadataText" :class="panelClass">
+      <summary class="cursor-pointer text-z-sm font-heavy text-z-text-secondary">
+        诊断数据
+      </summary>
+      <div class="mt-3 grid min-w-0 gap-3">
+        <UsageDetailCodePanel v-if="responseText" title="响应内容" max-height="180px" :content="responseText" />
+        <UsageDetailCodePanel v-if="metadataText" title="元数据" max-height="240px" :content="metadataText" />
+      </div>
+    </details>
+    <RequestDiagnosticsPanel :request-id="record.requestId" :active="active" />
+  </div>
 </template>

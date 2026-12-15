@@ -19,7 +19,7 @@ const emit = defineEmits<{
 </script>
 
 <template>
-  <div class="flex items-center gap-0.5">
+  <div class="table-actions">
     <ZIconButton size="small" aria-label="测试代理" :loading="testing && !batchTesting" :disabled="batchTesting || testing || updating" @click="emit('test', proxy)">
       <Wifi class="size-3.5 text-z-link" />
     </ZIconButton>

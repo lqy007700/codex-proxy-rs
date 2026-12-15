@@ -7,6 +7,7 @@ import AccountPlanBadge from '@/components/account/AccountPlanBadge.vue'
 import AccountGroupMarks from '@/components/AccountGroupMarks.vue'
 import ProviderIconGroup from '@/components/ProviderIconGroup.vue'
 import { stablePresetVisualToneClass } from '@/utils/color'
+import { actionColumn } from '@/utils/table'
 import { useProxyAccounts } from '../composables/useProxyAccounts'
 import ProxyAssignAccountsModal from './ProxyAssignAccountsModal.vue'
 
@@ -52,13 +53,7 @@ const columns = defineTableColumns<OutboundProxyAccount>([
     size: 'lg',
     align: 'center',
   },
-  {
-    key: 'actions',
-    label: '操作',
-    kind: 'actions',
-    size: 'xs',
-    align: 'center',
-  },
+  actionColumn(1),
 ])
 const rows = computed(() => accounts.value.map(account => ({
   ...account,

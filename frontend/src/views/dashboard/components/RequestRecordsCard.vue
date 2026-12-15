@@ -10,15 +10,13 @@ import { usageRecordColumns } from '@/components/usage/shared/columns'
 import UsageRecordsTable from '@/components/usage/UsageRecordsTable.vue'
 import { useUsageCallerScope } from '@/composables/useUsageCallerScope'
 import { useUsageTimeRange } from '@/composables/useUsageTimeRange'
-import { useUsageRecordDetail } from '../composables/useUsageRecordDetail'
 import { useUsageRecordsTable } from '../composables/useUsageRecordsTable'
 import { isErrorUsageRecord } from '../utils/detail'
 import UsageAccountAttemptsCell from './UsageAccountAttemptsCell.vue'
 import UsageAffinityModal from './UsageAffinityModal.vue'
-import UsageErrorDetailModal from './UsageErrorDetailModal.vue'
+import UsageDetailModal from './UsageDetailModal.vue'
 import UsageFilters from './UsageFilters.vue'
 import UsageOutcomeCell from './UsageOutcomeCell.vue'
-import UsageRecordDetailModal from './UsageRecordDetailModal.vue'
 
 const router = useRouter()
 const { callerFilters, scopedLabels } = useUsageCallerScope()
@@ -128,10 +126,7 @@ const recordColumns = computed<TableColumn<UsageListRecord>[]>(() => isErrorView
   : requestColumns)
 const { visibleColumns, columnOptions, setColumnVisible, setColumnOrder, resetColumns } = useTableColumns(recordColumns, 'usage-requests')
 
-const { showDetailModal, selectedUsageRecord, handleViewDetail, detailIsError, detailLoading, detailError, reloadDetail } = useUsageRecordDetail()
-const detailComponent = computed(() => detailIsError.value
-  ? UsageErrorDetailModal
-  : UsageRecordDetailModal)
+const detailModal = useTemplateRef<InstanceType<typeof UsageDetailModal>>('detailModal')
 
 watch([timeRange, healthPoint], () => {
   void loadUsageRecords()
@@ -244,11 +239,11 @@ watch([timeRange, healthPoint], () => {
                 </span>
               </template>
               <template #actions="{ row }">
-                <div class="flex items-center justify-start">
+                <div class="table-actions">
                   <ZIconButton
                     size="small"
                     :aria-label="isErrorUsageRecord(row) ? '查看错误详情' : '查看使用记录详情'"
-                    @click="handleViewDetail(row)"
+                    @click="detailModal?.open(row)"
                   >
                     <Eye class="size-3.5" />
                   </ZIconButton>
@@ -289,6 +284,6 @@ watch([timeRange, healthPoint], () => {
       </template>
     </ZCard>
     <UsageAffinityModal v-model="showAffinityModal" :record="affinityRecord" />
-    <component :is="detailComponent" v-model="showDetailModal" :record="selectedUsageRecord" :loading="detailLoading" :error="detailError" @retry="reloadDetail" />
+    <UsageDetailModal ref="detailModal" />
   </section>
 </template>

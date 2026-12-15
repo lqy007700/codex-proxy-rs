@@ -3,6 +3,7 @@ import type { BackupRecord } from '@/api'
 
 import { defineTableColumns, ZButton, ZCard, ZConfirmDialog, ZIconButton, ZPagination, ZPopover, ZTable } from '@codex-proxy/ui'
 import { CircleHelp, Download, Play, RefreshCw, Trash2 } from '@lucide/vue'
+import { actionColumn } from '@/utils/table'
 
 import BackupStatusBadge from './BackupStatusBadge.vue'
 
@@ -45,7 +46,7 @@ const columns = defineTableColumns<BackupRecord>([
   { key: 'expiresAt', label: '过期时间', kind: 'datetime' },
   { key: 'trigger', label: '触发方式', kind: 'status' },
   { key: 'startedAt', label: '开始时间', kind: 'datetime' },
-  { key: 'actions', label: '操作', kind: 'actions' },
+  actionColumn(2),
 ])
 
 function triggerLabel(value: string): string {
@@ -187,8 +188,9 @@ function canDelete(record: BackupRecord): boolean {
         </template>
 
         <template #actions="{ row }">
-          <div class="flex items-center justify-start gap-1">
+          <div class="table-actions">
             <ZIconButton
+              size="small"
               :disabled="!canDownload(row)"
               :loading="Boolean(downloadStates[row.id])"
               aria-label="下载备份"
@@ -197,6 +199,7 @@ function canDelete(record: BackupRecord): boolean {
               <Download class="size-4" />
             </ZIconButton>
             <ZIconButton
+              size="small"
               :disabled="!canDelete(row)"
               aria-label="删除备份"
               @click="emit('requestDelete', row)"

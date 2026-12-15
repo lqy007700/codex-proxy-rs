@@ -251,10 +251,8 @@ export function useAccountResetCredits(options: {
   }, { flush: 'sync' })
 
   return {
-    credits,
     availableCredits,
     availableCount,
-    selectedCreditId,
     consumptionCredit,
     canRequestConsume,
     hasSnapshot,

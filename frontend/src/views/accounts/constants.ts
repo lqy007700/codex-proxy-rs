@@ -1,6 +1,7 @@
 import type { Account, AccountErrorReason, AccountQuotaWindow, AccountStatus } from '@/api'
 import { defineTableColumns } from '@codex-proxy/ui'
 import { formatProviderLabel } from '@/utils/providers'
+import { actionColumn } from '@/utils/table'
 
 export interface AccountQuotaWindowEntry {
   key: string
@@ -72,10 +73,7 @@ export const accountColumns = defineTableColumns<Account>([
     emptyText: '',
   },
   {
-    key: 'actions',
-    label: '操作',
-    kind: 'actions',
-    size: 'lg',
+    ...actionColumn(3),
     hideable: false,
   },
 ])

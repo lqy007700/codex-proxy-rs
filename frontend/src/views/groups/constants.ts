@@ -1,5 +1,6 @@
 import type { AccountGroup } from '@/api'
 import { defineTableColumns } from '@codex-proxy/ui'
+import { actionColumn } from '@/utils/table'
 
 export const DEFAULT_ACCOUNT_GROUP_COLOR = '#60A5FA80'
 
@@ -33,10 +34,5 @@ export const accountGroupColumns = defineTableColumns<AccountGroup>([
   },
   { key: 'usage', label: '用量', kind: 'custom' },
   { key: 'updatedAtDisplay', label: '更新时间', kind: 'datetime' },
-  {
-    key: 'actions',
-    label: '操作',
-    kind: 'actions',
-    size: 'lg',
-  },
+  actionColumn(3),
 ])

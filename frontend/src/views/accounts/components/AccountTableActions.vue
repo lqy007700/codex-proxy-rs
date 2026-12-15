@@ -33,7 +33,7 @@ const credentialEligible = computed(() => props.account.authenticationKind === '
 </script>
 
 <template>
-  <div class="relative flex items-center justify-start gap-1">
+  <div class="table-actions @max-[22rem]/table:gap-0">
     <ZIconButton
       size="small"
       aria-label="编辑账号"

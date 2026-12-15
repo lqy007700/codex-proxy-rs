@@ -28,7 +28,7 @@ const router = useRouter()
 </script>
 
 <template>
-  <div class="flex items-center justify-start gap-0.5">
+  <div class="table-actions">
     <ZIconButton
       size="small"
       aria-label="编辑密钥"

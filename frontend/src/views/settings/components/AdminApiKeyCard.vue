@@ -61,7 +61,7 @@ const emit = defineEmits<{
             <p class="m-0 text-z leading-[1.15] font-bold text-z-text">
               {{ status.exists ? '已启用' : '未生成' }}
             </p>
-            <p class="mt-1.5 mb-0 truncate text-z-sm leading-[1.15] font-emphasis text-z-text-secondary">
+            <p class="mt-1.5 mb-0 text-z-sm leading-snug font-emphasis text-z-text-secondary">
               {{
                 loading
                   ? '加载中...'

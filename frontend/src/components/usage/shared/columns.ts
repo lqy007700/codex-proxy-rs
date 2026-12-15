@@ -2,6 +2,7 @@ import type { TableColumn } from '@codex-proxy/ui'
 import type { UsageListRecord } from '@/api'
 import { defineTableColumns } from '@codex-proxy/ui'
 import { formatProviderLabel } from '@/utils/providers'
+import { actionColumn } from '@/utils/table'
 
 export const usageDataColumns = [
   {
@@ -119,10 +120,7 @@ export const usageRecordColumns = defineTableColumns<UsageListRecord>([
   },
   ...usageDataColumns.filter(column => column.key !== 'createdAtDisplay'),
   {
-    key: 'actions',
-    label: '操作',
-    kind: 'actions',
-    size: 'sm',
+    ...actionColumn(1),
     hideable: false,
   },
 ])

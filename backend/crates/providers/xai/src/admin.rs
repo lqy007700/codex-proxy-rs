@@ -1729,9 +1729,6 @@ fn map_catalog_error(error: GrokCredentialCatalogError) -> ProviderAdminError {
         Error::InvalidCredentialData => (Kind::Invalid, "xAI 模型查询凭据无效，请检查账号授权"),
         Error::ConflictingModelFacts => (Kind::Invalid, "xAI 模型目录信息不一致，请重新查询"),
         Error::NoEligibleCredential => (Kind::NotFound, "没有可用于查询 xAI 模型的账号"),
-        Error::StaleCredentialSnapshot => {
-            (Kind::Conflict, "账号凭据已被更新，请刷新账号列表后重试")
-        }
         Error::Upstream => (
             Kind::Unavailable,
             "xAI 模型查询失败，请检查出站连接与上游服务",

@@ -8,9 +8,11 @@ mod selection;
 mod stream;
 mod trace;
 
-pub use capture::{body_fingerprint, diagnostic_headers, diagnostic_json, json_fingerprint};
+pub use capture::{
+    body_fingerprint, diagnostic_headers, diagnostic_json, json_fingerprint, response_id_hash,
+};
 pub use failure::{OperationalDiagnostics, OperationalFailure};
 pub use privacy::{DiagnosticRedactionReport, DiagnosticRedactor};
 pub use retry::MAX_RETRY_REQUEST_BODY_BYTES;
-pub use stream::{StreamCapture, StreamFormat};
+pub use stream::StreamCapture;
 pub use trace::{MAX_TRACE_SNAPSHOT_BYTES, TraceContext};

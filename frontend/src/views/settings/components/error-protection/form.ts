@@ -92,7 +92,7 @@ export function protectionRuleError(rule: ProtectionRule): string {
   return ''
 }
 
-export function protectionRulesError(policy: Pick<AccountErrorProtection, 'enabled' | 'rules'>): string {
+function protectionRulesError(policy: Pick<AccountErrorProtection, 'enabled' | 'rules'>): string {
   if (policy.enabled && !policy.rules.length)
     return '启用前请添加至少一条有效规则'
   if (policy.rules.length > protectionLimits.rules)

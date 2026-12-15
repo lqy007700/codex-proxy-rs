@@ -48,6 +48,7 @@ impl std::fmt::Debug for TraceContext {
 
 struct TraceState {
     request_id: String,
+    turn_hash: Option<String>,
     started_at_ms: u128,
     started: Instant,
     sequence: u64,
@@ -94,9 +95,15 @@ impl TraceContext {
     /// 一个模型请求只创建一次，所有 attempt 共享同一有界时间线
     #[must_use]
     pub fn new(request_id: &str) -> Self {
+        Self::for_turn(request_id, None)
+    }
+
+    // 轮次摘要与时间线共用大小预算，恢复关联不依赖某一条事件的位置或保留顺序
+    pub(crate) fn for_turn(request_id: &str, turn_hash: Option<String>) -> Self {
         Self {
             state: Some(Arc::new(Mutex::new(TraceState {
                 request_id: bounded(request_id, 128),
+                turn_hash,
                 started_at_ms: SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
@@ -221,7 +228,7 @@ impl TraceContext {
         if stage == "upstream.request.body" {
             self.capture_retry_request_body(bytes);
         }
-        self.capture_event(stage, bytes);
+        self.capture_named_event(stage, bytes, None);
     }
 
     /// 只允许第一次失败后的第二次尝试保留一份正文，不随 exchange 重试反复覆盖
@@ -267,11 +274,7 @@ impl TraceContext {
         }
     }
 
-    /// StreamCapture 已转储原始 chunk 时，只提取完整事件的安全摘要
-    pub fn capture_event(&self, stage: &'static str, bytes: &[u8]) {
-        self.capture_named_event(stage, bytes, None);
-    }
-
+    /// 已转储原始数据时，只提取完整事件的安全摘要
     pub fn capture_named_event(&self, stage: &'static str, bytes: &[u8], name: Option<&str>) {
         if self.state.is_none() {
             return;
@@ -517,7 +520,7 @@ impl TraceContext {
 impl TraceState {
     fn snapshot(&self) -> Value {
         json!({
-            "schemaVersion": 4, "requestId": self.request_id,
+            "schemaVersion": 4, "requestId": self.request_id, "turnHash": self.turn_hash,
             "startedAtUnixMs": self.started_at_ms, "totalEvents": self.sequence,
             "droppedEvents": self.dropped_events, "maxEvents": MAX_EVENTS,
             "captureMode": "sanitized", "events": self.events,

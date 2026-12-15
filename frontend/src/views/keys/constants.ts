@@ -1,6 +1,7 @@
 import type { ApiKey } from '@/api'
 
 import { defineTableColumns } from '@codex-proxy/ui'
+import { actionColumn } from '@/utils/table'
 
 export const apiKeyColumns = defineTableColumns<ApiKey>([
   { key: 'selection', kind: 'selection' },
@@ -55,10 +56,5 @@ export const apiKeyColumns = defineTableColumns<ApiKey>([
     sortable: true,
     emptyText: '',
   },
-  {
-    key: 'actions',
-    label: '操作',
-    kind: 'actions',
-    size: 'lg',
-  },
+  actionColumn(3),
 ])

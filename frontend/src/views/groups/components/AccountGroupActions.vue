@@ -17,7 +17,7 @@ const emit = defineEmits<{
 </script>
 
 <template>
-  <div class="flex items-center gap-1">
+  <div class="table-actions">
     <ZIconButton
       size="small"
       aria-label="编辑分组"

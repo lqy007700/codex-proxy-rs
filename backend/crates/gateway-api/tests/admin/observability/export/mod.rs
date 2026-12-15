@@ -13,7 +13,7 @@ use tower::ServiceExt as _;
 use super::response::{ops_error_record, usage_record_with_account};
 use crate::admin::{AdminTestFixture, AdminTestState};
 
-async fn export(
+pub(super) async fn export(
     fixture: &AdminTestFixture,
     query: &str,
     authenticated: bool,
@@ -148,6 +148,7 @@ async fn diagnostic_export_keeps_retry_evidence_and_original_errors_but_not_cred
         {"stage": "upstream.event", "data": {"truncated": true, "jsonValid": false}},
     ]});
     fixture.usage_detail.lock().unwrap().replace(UsageDetail {
+        replay: None,
         request: usage_record_with_account(
             "req_err",
             "acct_err",
@@ -319,6 +320,7 @@ async fn retry_request_body_export_keeps_large_prompt_and_redacts_stored_credent
     // 模拟旧记录或存储中混入认证字段，下载不能信任采集时的脱敏标记
     snapshot["retryRequestBody"]["json"]["authorization"] = json!("fixture-authorization");
     fixture.usage_detail.lock().unwrap().replace(UsageDetail {
+        replay: None,
         request: usage_record_with_account(
             "req_err",
             "acct_err",
@@ -352,6 +354,7 @@ async fn related_read_failures_and_limits_keep_primary_evidence() {
         ),
     );
     fixture.usage_detail.lock().unwrap().replace(UsageDetail {
+        replay: None,
         request: usage_record_with_account(
             "req_err",
             "acct_err",
@@ -434,6 +437,7 @@ async fn export_budget_keeps_format_target_and_existing_gap_records() {
     let fixture = AdminTestFixture::new().await;
     fixture.auth.insert_session("valid-session");
     fixture.usage_detail.lock().unwrap().replace(UsageDetail {
+        replay: None,
         request: usage_record_with_account(
             "req_err",
             "acct_err",

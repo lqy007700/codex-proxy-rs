@@ -29,7 +29,10 @@ use crate::{
     },
     ports::{
         provider::{ProviderAdminErrorKind, ProviderAdminRegistry},
-        store::{AccountStore, ObservabilityStore, SettingsStore, UsageBillingProjector},
+        store::{
+            AccountStore, AdminStoreResult, ObservabilityStore, SettingsStore,
+            UsageBillingProjector,
+        },
     },
 };
 
@@ -41,6 +44,7 @@ const HEALTH_TIMELINE_UNAVAILABLE_FAILURE_THRESHOLD: u64 = 3;
 const HEALTH_TIMELINE_STABLE_RELIABILITY: f64 = 95.0;
 mod errors;
 mod export;
+mod replay;
 mod store_cache;
 pub(crate) use store_cache::CachedObservabilityStore;
 
@@ -118,6 +122,14 @@ impl DefaultObservabilityService {
             providers,
             system,
         }
+    }
+
+    pub(super) async fn load_usage_detail(&self, id: &str) -> AdminStoreResult<UsageDetail> {
+        let mut detail = self.store.usage_record_detail(id).await?;
+        if let Some(replay) = &mut detail.replay {
+            replay.compare_sent_attempts(&self.providers);
+        }
+        Ok(detail)
     }
 
     async fn load_dashboard_summary(
@@ -275,8 +287,7 @@ impl ObservabilityService for DefaultObservabilityService {
             return Err(AdminError::invalid("用量记录 ID 不能为空"));
         }
         let mut detail = self
-            .store
-            .usage_record_detail(request_id)
+            .load_usage_detail(request_id)
             .await
             .map_err(|error| map_store_error(error, "usage record"))?;
         self.enrich_detail_billing(std::slice::from_mut(&mut detail.request));

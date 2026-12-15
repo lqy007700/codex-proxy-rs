@@ -117,9 +117,13 @@ pub struct NewModelRequest {
     pub lease_expires_at: DateTime<Utc>,
 }
 
+/// 续写失败后的自动恢复关联时间窗（秒）
+pub(crate) const REQUEST_RECOVERY_WINDOW_SECS: f64 = 30.0;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ContinuationRequestObservation {
     pub affinity_hash: Option<String>,
+    pub turn_hash: Option<String>,
     pub previous_response_id_hash: Option<String>,
     pub requested: bool,
 }
@@ -154,6 +158,7 @@ impl ContinuationRequestObservation {
     fn validate(&self) -> StoreResult<()> {
         for value in [
             self.affinity_hash.as_deref(),
+            self.turn_hash.as_deref(),
             self.previous_response_id_hash.as_deref(),
         ]
         .into_iter()
@@ -677,7 +682,7 @@ impl ModelRequestRepository for PgExecutionStore {
                        continuation_requested, provider_kind, upstream_transport,
                        outcome, started_at, completed_at
            ), recovery_target as (
-             select prior.id
+             select min(prior.id) as id
              from model_requests prior
              cross join finalized current
              where not current.continuation_requested
@@ -686,13 +691,14 @@ impl ModelRequestRepository for PgExecutionStore {
                and prior.client_api_key_ref = current.client_api_key_ref
                and prior.continuation_affinity_hash = current.continuation_affinity_hash
                and prior.continuation_requested
+               and (prior.diagnostic_trace_json ->> 'turnHash')
+                    is not distinct from ($29::jsonb ->> 'turnHash')
                and prior.outcome in ('failed', 'incomplete')
                and prior.error_kind = 'continuation_recovery_required'
                and prior.recovered_at is null
                and current.started_at >= prior.completed_at
                and current.started_at <= prior.completed_at + interval '30 seconds'
-             order by prior.completed_at desc, prior.id desc
-             limit 1
+             having count(*) = 1
            ), recovery_update as (
              update model_requests prior
              set recovery_attempt_count = prior.recovery_attempt_count + 1,
@@ -1300,6 +1306,7 @@ fn new_model_request_row(request: CoreNewModelRequest) -> NewModelRequest {
         compact: request.compact,
         continuation: ContinuationRequestObservation {
             affinity_hash: request.continuation.affinity_hash,
+            turn_hash: request.continuation.turn_hash,
             previous_response_id_hash: request.continuation.previous_response_id_hash,
             requested: request.continuation.requested,
         },

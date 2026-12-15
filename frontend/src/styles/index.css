@@ -2,6 +2,10 @@
 @import '@codex-proxy/ui/tailwind.css';
 @import 'tailwindcss/utilities.css' layer(utilities);
 
+@utility table-actions {
+  @apply flex items-center justify-start gap-1;
+}
+
 /* 浏览器移交标签页时不会重新挂载应用，标题栏留白直接跟随当前窗口模式 */
 @media (display-mode: standalone), (display-mode: window-controls-overlay) {
   .supports-titlebar-overlay {

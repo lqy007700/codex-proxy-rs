@@ -6,7 +6,8 @@ use serde_json::{Map, Value, json};
 
 use crate::transport::protocol::responses::CodexResponsesRequest;
 
-const INPUT_ITEM_SAMPLE: usize = 16;
+const INPUT_ITEM_SAMPLE: usize = 64;
+const INPUT_STRUCTURE_SAMPLE: usize = 16;
 const INPUT_BLOCK_SIZE: usize = 16;
 const MAX_INPUT_BLOCKS: usize = 32;
 
@@ -20,14 +21,14 @@ fn input_structure(items: &[Value]) -> Value {
         let kind = item.get("type").and_then(Value::as_str);
         if let Some((_, count, _)) = types.iter_mut().find(|(known, _, _)| *known == kind) {
             *count += 1;
-        } else if types.len() < INPUT_ITEM_SAMPLE {
+        } else if types.len() < INPUT_STRUCTURE_SAMPLE {
             types.push((kind, 1, index));
         } else {
             omitted_type_items += 1;
         }
         if kind == Some("reasoning") {
             reasoning_count += 1;
-            if reasoning.len() < INPUT_ITEM_SAMPLE {
+            if reasoning.len() < INPUT_STRUCTURE_SAMPLE {
                 reasoning.push(json!({
                     "index": index,
                     "id": item.get("id").map(json_fingerprint),
@@ -44,7 +45,7 @@ fn input_structure(items: &[Value]) -> Value {
         })).collect::<Vec<_>>(),
         "omittedTypeItems": omitted_type_items,
         "reasoning": reasoning,
-        "omittedReasoningItems": reasoning_count.saturating_sub(INPUT_ITEM_SAMPLE),
+        "omittedReasoningItems": reasoning_count.saturating_sub(INPUT_STRUCTURE_SAMPLE),
     })
 }
 
@@ -81,6 +82,24 @@ pub(crate) fn record_request(
     .collect::<Map<_, _>>();
     let input = body.get("input");
     let items = input.and_then(Value::as_array);
+    // 仅存白名单分类，未知类型不能把客户端提供的标识写入诊断
+    let item_kinds = items
+        .into_iter()
+        .flatten()
+        .take(INPUT_ITEM_SAMPLE)
+        .map(|item| match item.get("type").and_then(Value::as_str) {
+            Some(
+                "function_call_output"
+                | "custom_tool_call_output"
+                | "computer_call_output"
+                | "local_shell_call_output"
+                | "tool_search_output",
+            ) => "tool_result",
+            Some("message") => "message",
+            None if item.get("role").is_some() => "message",
+            _ => "item",
+        })
+        .collect::<Vec<_>>();
     let item_hashes = items
         .into_iter()
         .flatten()
@@ -114,6 +133,7 @@ pub(crate) fn record_request(
             "items": items.map(Vec::len),
             "structure": items.map(|items| input_structure(items)),
             "itemHashes": item_hashes,
+            "itemKinds": item_kinds,
             "blockSize": INPUT_BLOCK_SIZE,
             "blockHashes": block_hashes,
             "omittedItems": items.map(|items| items.len().saturating_sub(INPUT_BLOCK_SIZE * MAX_INPUT_BLOCKS)),

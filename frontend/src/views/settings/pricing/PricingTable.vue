@@ -3,12 +3,14 @@ import type { TableColumn } from '@codex-proxy/ui'
 import type { PricingRow } from './model'
 import { ZCheckbox, ZIconButton, ZTable } from '@codex-proxy/ui'
 import { Pencil, Trash2 } from '@lucide/vue'
+import { computed } from 'vue'
+import { actionColumn } from '@/utils/table'
 import { effectivePrice, multiplierText, sourceLabels } from './model'
 import PricingUnit from './PricingUnit.vue'
 
-defineProps<{ rows: PricingRow[], selected: string[], loading: boolean, disabled: boolean }>()
+const props = defineProps<{ rows: PricingRow[], selected: string[], loading: boolean, disabled: boolean }>()
 defineEmits<{ toggle: [model: string, checked: boolean], togglePage: [checked: boolean], edit: [row: PricingRow], delete: [row: PricingRow] }>()
-const columns: TableColumn<PricingRow>[] = [
+const columns = computed<TableColumn<PricingRow>[]>(() => ([
   { key: 'select', kind: 'selection' },
   { key: 'model', label: '模型', kind: 'identity' },
   { key: 'input', label: '输入', kind: 'numeric' },
@@ -20,8 +22,10 @@ const columns: TableColumn<PricingRow>[] = [
     kind: 'numeric',
     align: 'center',
   },
-  { key: 'actions', label: '操作', kind: 'actions' },
-]
+  actionColumn(props.rows.some(row => row.canDelete)
+    ? 2
+    : 1),
+]))
 
 function summaryBand(row: PricingRow) {
   return row.effective.bands.image ? 'image' : 'standard'
@@ -73,7 +77,7 @@ function summaryBand(row: PricingRow) {
       <span class="font-mono tabular-nums">{{ multiplierText(row.effective.multiplierBps) }}</span>
     </template>
     <template #actions="{ row }">
-      <div class="flex items-center gap-1">
+      <div class="table-actions">
         <ZIconButton size="small" aria-label="编辑价格" :disabled="disabled" @click="$emit('edit', row)">
           <Pencil class="size-3.5 text-z-link" aria-hidden="true" />
         </ZIconButton>

@@ -237,7 +237,7 @@ Key 用量页的错误范围仅包含失败与未完成，不能将两类页面�
 
 ### 页面诊断与下载
 
-详情保留页面时间线、关联失败或恢复请求及实际尝试链，下载由服务端导出，格式为 `schemaVersion: 6`。
+详情保留页面时间线、关联失败或恢复请求、WebSocket 历史重放诊断及实际尝试链，下载由服务端导出，格式为 `schemaVersion: 6`。
 传输失败提示区分底层错误类别，并在已有证据下显示连接复用、年龄、最近活动及最后事件。
 旧记录缺少底层分类时提示证据不足，不补造精确根因
 
@@ -251,7 +251,7 @@ Key 用量页的错误范围仅包含失败与未完成，不能将两类页面�
 | --- | --- |
 | 查询范围与时间关键词 | [observability/query.rs](../backend/crates/gateway-api/src/admin/observability/query.rs)、[Store 查询](../backend/crates/gateway-store/src/postgres/observability/queries/usage.rs)、[API 测试](../backend/crates/gateway-api/tests/admin/observability/response.rs)、[分页测试](../backend/crates/gateway-store/tests/postgres/usage_paging.rs) |
 | Key 侧范围隔离 | [key_usage.rs](../backend/crates/gateway-admin/src/use_case/key_usage.rs)、[Key API 测试](../backend/crates/gateway-api/tests/key_usage/mod.rs) |
-| 导出与页面证据 | [export/mod.rs](../backend/crates/gateway-api/src/admin/observability/export/mod.rs)、[RequestDiagnosticsPanel.vue](../frontend/src/views/dashboard/components/RequestDiagnosticsPanel.vue)、[RequestTransportFailure.vue](../frontend/src/views/dashboard/components/RequestTransportFailure.vue) |
+| 导出与页面证据 | [export/mod.rs](../backend/crates/gateway-api/src/admin/observability/export/mod.rs)、[UsageDetailModal.vue](../frontend/src/views/dashboard/components/UsageDetailModal.vue)、[UsageReplayDiagnosis.vue](../frontend/src/views/dashboard/components/UsageReplayDiagnosis.vue)、[RequestDiagnosticsPanel.vue](../frontend/src/views/dashboard/components/RequestDiagnosticsPanel.vue)、[RequestTransportFailure.vue](../frontend/src/views/dashboard/components/RequestTransportFailure.vue) |
 
 ## 管理端交互
 

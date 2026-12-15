@@ -2,15 +2,13 @@ import { shallowRef } from 'vue'
 
 import { ApiError } from '@/api/request'
 import { notification as ZNotification } from '@/utils/notification'
-import { errorMessage, withMinimumDuration } from '@/utils/operation'
+import { errorMessage } from '@/utils/operation'
 
 type MaybePromise<T> = T | Promise<T>
 interface AsyncActionRunOptions {
   // 仅用于本地校验、文件与浏览器操作；接口错误由请求层负责提示。
   errorText?: string | false
-  minimumMs?: number
   onError?: (error: unknown) => void
-  rethrow?: boolean
 }
 
 function resolveErrorText(error: unknown, errorText: string | false | undefined) {
@@ -35,10 +33,7 @@ export function useAsyncAction(defaults: AsyncActionRunOptions = {}) {
       ...overrides,
     }
     try {
-      const execute = async () => task()
-      return options.minimumMs === undefined
-        ? await execute()
-        : await withMinimumDuration(execute, options.minimumMs)
+      return await task()
     }
     catch (error) {
       options.onError?.(error)
@@ -46,10 +41,6 @@ export function useAsyncAction(defaults: AsyncActionRunOptions = {}) {
       const message = resolveErrorText(error, options.errorText)
       if (message) {
         ZNotification.error({ message })
-      }
-
-      if (options.rethrow) {
-        throw error
       }
       return undefined
     }

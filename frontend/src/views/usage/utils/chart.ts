@@ -8,9 +8,7 @@ type UsageChartPalette = ReturnType<typeof useChartPalette>['palette']['value']
 type UsageAreaStrength = 'strong' | 'subtle'
 
 interface UsageLineSeriesOptions {
-  stack?: string
   area?: UsageAreaStrength | false
-  xAxisIndex?: number
   yAxisIndex?: number
 }
 
@@ -25,8 +23,7 @@ function usageLineSeries(
   color: string,
   options: UsageLineSeriesOptions = {},
 ): LineSeriesOption {
-  const area = options.area ?? (options.stack ? 'strong' : false)
-  const alpha = area ? areaAlpha[area] : null
+  const alpha = options.area ? areaAlpha[options.area] : null
   const sampleCount = data.reduce<number>(
     (count, value) => count + (value == null
       ? 0
@@ -40,8 +37,7 @@ function usageLineSeries(
     type: 'line',
     data: data.map(value => value ?? null),
     connectNulls: false,
-    stack: options.stack,
-    xAxisIndex: options.xAxisIndex ?? 0,
+    xAxisIndex: 0,
     yAxisIndex: options.yAxisIndex ?? 0,
     smooth: true,
     showSymbol: showSymbols,
@@ -82,7 +78,6 @@ export function usageGapAwareLineSeries(
     ...sampleGapBridgeSeries(data, {
       name,
       color,
-      xAxisIndex: options.xAxisIndex,
       yAxisIndex: options.yAxisIndex,
       width: 2.2,
       z: 2,

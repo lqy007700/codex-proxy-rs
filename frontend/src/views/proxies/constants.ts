@@ -1,5 +1,6 @@
 import type { OutboundProxyRecord } from '@/api'
 import { defineTableColumns } from '@codex-proxy/ui'
+import { actionColumn } from '@/utils/table'
 
 export const proxyColumns = defineTableColumns<OutboundProxyRecord>([
   { key: 'selection', kind: 'selection' },
@@ -46,11 +47,5 @@ export const proxyColumns = defineTableColumns<OutboundProxyRecord>([
     kind: 'datetime',
     fixedWidth: true,
   },
-  {
-    key: 'actions',
-    label: '操作',
-    kind: 'actions',
-    size: 'lg',
-    fixedWidth: true,
-  },
+  actionColumn(3),
 ])

@@ -1,6 +1,5 @@
 //! xAI OAuth refresh state machine；并发由 lease、写回由 credential revision CAS 保证
 
-use std::collections::BTreeSet;
 use std::fmt;
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -35,7 +34,6 @@ use crate::{
 };
 
 const MAX_REFRESH_BATCH: u32 = 100;
-const MAX_REFRESH_EXCLUSIONS: usize = 400;
 const PROVIDER_NAME: &str = "xai";
 const MAX_SECRET_BYTES: usize = 64 * 1_024;
 const DISCOVERY_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(5);
@@ -371,12 +369,6 @@ impl GrokCredentialRefreshService {
         }
     }
 
-    pub async fn refresh_due(
-        &self,
-    ) -> Result<Vec<GrokCredentialRefreshOutcome>, GrokCredentialRefreshError> {
-        self.refresh_due_excluding(&[]).await
-    }
-
     async fn refresh_rejected(
         &self,
         account_id: &ProviderAccountId,
@@ -516,15 +508,11 @@ impl GrokCredentialRefreshService {
         Ok(prepared.with_refresh_guards(capacity_guard, account_guard))
     }
 
-    pub async fn refresh_due_excluding(
+    pub async fn refresh_due(
         &self,
-        excluded_account_ids: &[ProviderAccountId],
     ) -> Result<Vec<GrokCredentialRefreshOutcome>, GrokCredentialRefreshError> {
         let policy = self.runtime_policy.load_refresh_policy().await?;
-        let batch = self
-            .repository
-            .list_due_refresh_batch_excluding(excluded_account_ids, policy)
-            .await?;
+        let batch = self.repository.list_due_refresh_batch(policy).await?;
         let mut outcomes = batch
             .failed_account_ids
             .into_iter()
@@ -904,20 +892,10 @@ impl GrokCredentialRecovery for GrokCredentialRefreshService {
 }
 
 impl GrokCredentialRepository {
-    async fn list_due_refresh_batch_excluding(
+    async fn list_due_refresh_batch(
         &self,
-        excluded_account_ids: &[ProviderAccountId],
         policy: ProviderRefreshPolicy,
     ) -> Result<DueGrokRefreshBatch, GrokCredentialRepositoryError> {
-        if excluded_account_ids.len() > MAX_REFRESH_EXCLUSIONS {
-            return Err(GrokCredentialRepositoryError::InvalidInput(
-                "refresh_exclusions",
-            ));
-        }
-        let excluded = excluded_account_ids
-            .iter()
-            .cloned()
-            .collect::<BTreeSet<_>>();
         let now = SystemTime::now();
         let provider = ProviderKind::new(PROVIDER_NAME).map_err(|source| {
             GrokCredentialRepositoryError::InvalidCredentialData(Some(
@@ -932,7 +910,6 @@ impl GrokCredentialRepository {
             now.checked_sub(REFRESH_RECOVERY_WINDOW)
                 .unwrap_or(SystemTime::UNIX_EPOCH),
             now,
-            excluded.into_iter().collect(),
             limit,
         );
         let candidates = self.list_refresh_candidates(query).await?;

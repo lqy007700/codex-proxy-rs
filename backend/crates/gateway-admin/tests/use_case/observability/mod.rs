@@ -1,6 +1,7 @@
 //! 验证管理观测查询的时间范围、健康投影与运行态聚合
 
 mod errors;
+mod replay;
 
 use std::{
     str::FromStr as _,
