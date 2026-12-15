@@ -842,3 +842,138 @@ async fn api_key_session_reset_recovers_on_initial_first_output_attempt_ended_an
     );
     assert_eq!(cache.writes.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn api_key_session_reset_allows_unpaired_client_tool_history_but_still_blocks_item_references()
+ {
+    let server = MockServer::start().await;
+    let first_sid = Arc::new(Mutex::new(None::<String>));
+    let first_sid_for_mock = Arc::clone(&first_sid);
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(move |request: &wiremock::Request| {
+            let body = captured_request_body(request);
+            if body["input"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item["type"] == "item_reference"))
+            {
+                return session_unavailable_409("当前会话不可用，请新开会话。");
+            }
+            let sid = header_value(request, "session-id").unwrap_or_default();
+            let mut rejected = first_sid_for_mock.lock().unwrap();
+            let first = rejected.get_or_insert_with(|| sid.clone()).clone();
+            if sid == first {
+                session_unavailable_409("当前会话不可用，请新开会话。")
+            } else {
+                ResponseTemplate::new(200).set_body_raw(CAPTURE_COMPLETED_SSE, "text/event-stream")
+            }
+        })
+        .expect(4)
+        .mount(&server)
+        .await;
+
+    let accounts = Arc::new(MemoryAccountStore::default());
+    accounts
+        .seed_api_key(
+            "acct_provider_contract",
+            server.uri(),
+            provider_openai::credential::ResponsesTransport::Http,
+        )
+        .await;
+    let cache = Arc::new(HistoryCache::default());
+    let provider = with_cache(
+        provider_with_base_url(&accounts, server.uri()),
+        cache.clone(),
+    );
+
+    // 1. 复现客户端长历史中存在孤立 function_call_output（位于首个 function_call 之前）的场景
+    let mut body = mixed_history();
+    body["input"].as_array_mut().unwrap().insert(
+        1,
+        json!({
+            "type": "function_call_output",
+            "call_id": "call_orphan_from_compaction",
+            "output": "{\"ok\":true}",
+        }),
+    );
+    body["session_id"] = json!("01a278eb-1930-7161-9cc2-65b0c21fbca9");
+    body["thread_id"] = json!("01a278eb-1930-7161-9cc2-65b0c21fbca9");
+    body["prompt_cache_key"] = json!("01a278eb-1930-7161-9cc2-65b0c21fbca9");
+    body["client_metadata"]["x-codex-window-id"] = json!("01a278eb-1930-7161-9cc2-65b0c21fbca9:0");
+    let window_id = "01a278eb-1930-7161-9cc2-65b0c21fbca9:0";
+
+    // 开启 portable_history 时也不应因 portable 的 tool_call_missing 误伤同账号会话重置
+    run_session_reset(
+        provider.clone(),
+        session_operation(body.clone(), Some(window_id)),
+        true,
+        true,
+    )
+    .await
+    .expect("session reset should recover even when client history contains an orphan tool output");
+
+    // 下一轮继续在 epoch=1 上请求时，也应继续命中旧密文排除并原样保留工具项
+    let mut turn2 = body.clone();
+    turn2["input"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"message","role":"user","content":"Follow up after orphan recovery"}));
+    run_session_reset(
+        provider.clone(),
+        session_operation(turn2, Some(window_id)),
+        true,
+        true,
+    )
+    .await
+    .expect("next turn on committed epoch should succeed and keep stripping old reasoning");
+
+    // 2. 包含 item_reference 时仍须拒绝会话重置，不能冒充完整历史
+    let item_ref_body = json!({
+        "model": "gpt-5.4",
+        "session_id": "01a278eb-1930-7161-9cc2-65b0c21fbcaa",
+        "input": [
+            {"type": "item_reference", "id": "msg_server_only"},
+            {"type": "message", "role": "user", "content": "continue"}
+        ]
+    });
+    let item_ref_err = provider_error_from_engine(
+        run_session_reset(provider, session_operation(item_ref_body, None), true, true)
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(item_ref_err.upstream_status(), Some(409));
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 4);
+
+    let sid0 = header_value(&requests[0], "session-id").unwrap();
+    let sid1 = header_value(&requests[1], "session-id").unwrap();
+    let sid2 = header_value(&requests[2], "session-id").unwrap();
+    assert_ne!(sid0, sid1);
+    assert_eq!(sid1, sid2);
+
+    let input1 = captured_request_body(&requests[1])["input"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(!input1.iter().any(|item| item["type"] == "reasoning"));
+    assert!(
+        input1
+            .iter()
+            .any(|item| item["call_id"] == "call_orphan_from_compaction")
+    );
+    assert!(input1.iter().any(|item| item["call_id"] == "call_original"));
+
+    let input2 = captured_request_body(&requests[2])["input"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(!input2.iter().any(|item| item["id"] == "rs_channel_a"));
+    assert!(!input2.iter().any(|item| item["id"] == "rs_channel_b"));
+    assert!(
+        input2
+            .iter()
+            .any(|item| item["call_id"] == "call_orphan_from_compaction")
+    );
+    assert_eq!(cache.writes.load(Ordering::SeqCst), 1);
+}

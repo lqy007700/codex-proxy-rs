@@ -22,11 +22,17 @@ struct HistoryRecovery {
     session_epoch: Option<u64>,
 }
 
+#[derive(Clone, Copy)]
+struct ReplayEligibility {
+    portable: Result<(), &'static str>,
+    session_reset: Result<(), &'static str>,
+}
+
 pub(super) struct HistoryAttempt {
     recovery: HistoryRecovery,
     cache_scope: ProviderSessionAffinityKey,
     candidates: BTreeSet<String>,
-    eligibility: Result<(), &'static str>,
+    eligibility: ReplayEligibility,
     incremental: bool,
     portable_history_enabled: bool,
     session_reset_enabled: bool,
@@ -170,38 +176,47 @@ fn filter(request: &mut CodexResponsesRequest, excluded: &BTreeSet<String>) -> u
     before - input.len()
 }
 
-/// 只拒绝已知缺失的历史依赖，未改写的扩展项和业务密文交给上游解释
+/// 单次遍历同时计算跨账号可移植历史与同账号 API Key 会话重置的准入资格
+///
+/// 同账号会话重置只轮换出站会话标识并剔除旧加密推理项，不改写客户端原有工具调用历史，
+/// 因此允许保留客户端长会话中已存在的未配对工具项，仍拒绝增量引用与纯 ID 引用
 fn replay_eligibility(
     request: &CodexResponsesRequest,
     context: &AttemptContext,
-) -> Result<(), &'static str> {
+) -> ReplayEligibility {
+    let both_err = |reason| ReplayEligibility {
+        portable: Err(reason),
+        session_reset: Err(reason),
+    };
     if request.previous_response_id().is_some() || context.continuation().is_some() {
-        return Err("incremental_history");
+        return both_err("incremental_history");
     }
     if request
         .body()
         .get("conversation")
         .is_some_and(|value| !value.is_null())
     {
-        return Err("conversation_reference");
+        return both_err("conversation_reference");
     }
     if let Some(Value::String(text)) = request.body().get("input") {
         return if text.trim().is_empty() {
-            Err("readable_history_missing")
+            both_err("readable_history_missing")
         } else {
-            Ok(())
+            ReplayEligibility {
+                portable: Ok(()),
+                session_reset: Ok(()),
+            }
         };
     }
-    let input = request
-        .body()
-        .get("input")
-        .and_then(Value::as_array)
-        .ok_or("readable_history_missing")?;
+    let Some(input) = request.body().get("input").and_then(Value::as_array) else {
+        return both_err("readable_history_missing");
+    };
     let mut calls = BTreeSet::new();
+    let mut tool_error = None;
     let mut message_seen = false;
     for item in input {
         let Some(object) = item.as_object() else {
-            return Err("invalid_history_item");
+            return both_err("invalid_history_item");
         };
         let kind = item.get("type").and_then(Value::as_str);
         if kind == Some("reasoning") {
@@ -211,7 +226,7 @@ fn replay_eligibility(
         if kind == Some("item_reference")
             || (kind.is_none() && object.len() == 1 && object.contains_key("id"))
         {
-            return Err("item_reference");
+            return both_err("item_reference");
         }
         match kind {
             Some("message") | None if item.get("role").and_then(Value::as_str).is_some() => {
@@ -222,13 +237,18 @@ fn replay_eligibility(
                 });
             }
             Some("function_call" | "custom_tool_call" | "local_shell_call" | "computer_call") => {
-                let call_id = item
-                    .get("call_id")
-                    .and_then(Value::as_str)
-                    .filter(|id| !id.is_empty())
-                    .ok_or("tool_call_id_missing")?;
-                if !calls.insert(call_id) {
-                    return Err("tool_call_id_duplicate");
+                if tool_error.is_none() {
+                    match item
+                        .get("call_id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                    {
+                        None => tool_error = Some("tool_call_id_missing"),
+                        Some(call_id) if !calls.insert(call_id) => {
+                            tool_error = Some("tool_call_id_duplicate");
+                        }
+                        Some(_) => (),
+                    }
                 }
             }
             Some(
@@ -236,24 +256,34 @@ fn replay_eligibility(
                 | "custom_tool_call_output"
                 | "local_shell_call_output"
                 | "computer_call_output",
-            ) if !item
-                .get("call_id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| calls.remove(id)) =>
+            ) if tool_error.is_none()
+                && !item
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| calls.remove(id)) =>
             {
-                return Err("tool_call_missing");
+                tool_error = Some("tool_call_missing");
             }
             // 恢复只移除 reasoning，不丢弃或重建新版工具、压缩和未知扩展项
             _ => (),
         }
     }
-    if !calls.is_empty() {
-        return Err("tool_output_missing");
+    if tool_error.is_none() && !calls.is_empty() {
+        tool_error = Some("tool_output_missing");
     }
-    if !message_seen {
-        return Err("readable_history_missing");
+    let session_reset = if message_seen {
+        Ok(())
+    } else {
+        Err("readable_history_missing")
+    };
+    let portable = match tool_error {
+        Some(reason) => Err(reason),
+        None => session_reset,
+    };
+    ReplayEligibility {
+        portable,
+        session_reset,
     }
-    Ok(())
 }
 
 impl HistoryAttempt {
@@ -356,7 +386,7 @@ impl HistoryAttempt {
         if portable_enabled {
             context.trace().record_evidence(
                 "provider.history_prepared",
-                json!({"eligible":eligibility.is_ok(), "reason":eligibility.err(), "candidateItems":initial_candidates.len(), "requestRecovery":context.request_recovery().is_some()}),
+                json!({"eligible":eligibility.portable.is_ok(), "reason":eligibility.portable.err(), "candidateItems":initial_candidates.len(), "requestRecovery":context.request_recovery().is_some()}),
             );
         }
         let ttl = context
@@ -373,7 +403,11 @@ impl HistoryAttempt {
             if approved.account_id == lease.account_id().as_str() && approved.target != target {
                 return Err(unavailable("history_target_changed"));
             }
-            eligibility.map_err(unavailable)?;
+            if reset_enabled && approved.session_epoch.is_some() {
+                eligibility.session_reset.map_err(unavailable)?;
+            } else {
+                eligibility.portable.map_err(unavailable)?;
+            }
             // 转换归当前逻辑请求，合法换号后仍须沿用；成功缓存仍使用本次目标的作用域
             excluded.clone_from(&approved.fingerprints);
             pending_history_commit = !excluded.is_empty();
@@ -390,15 +424,14 @@ impl HistoryAttempt {
             let epoch = session_reset_scope
                 .as_ref()
                 .map_or(0, |scope| session_reset.current_epoch(scope));
-            if eligibility.is_ok()
-                && !initial_candidates.is_empty()
-                && initial_candidates.len() <= MAX_HISTORY_EXCLUSIONS
+            if !initial_candidates.is_empty() && initial_candidates.len() <= MAX_HISTORY_EXCLUSIONS
             {
                 let mut scopes = Vec::with_capacity(2);
-                if portable_enabled {
+                if portable_enabled && eligibility.portable.is_ok() {
                     scopes.push(&cache_scope);
                 }
                 if epoch > 0
+                    && eligibility.session_reset.is_ok()
                     && let Some(reset_cache_scope) = session_reset_cache_scope.as_ref()
                     && !scopes.contains(&reset_cache_scope)
                 {
@@ -538,7 +571,7 @@ impl HistoryAttempt {
                 "encrypted_history_requires_full_input",
             );
         }
-        if let Err(reason) = self.eligibility {
+        if let Err(reason) = self.eligibility.portable {
             context.trace().record_evidence(
                 "provider.history_recovery",
                 json!({"eligible":false,"reason":reason}),
@@ -648,7 +681,7 @@ impl HistoryAttempt {
                 "upstream_session_unavailable_requires_full_input",
             );
         }
-        if let Err(reason) = self.eligibility {
+        if let Err(reason) = self.eligibility.session_reset {
             context.trace().record_evidence(
                 "provider.session_reset",
                 json!({"eligible":false,"reason":reason,"trigger":rejection.as_str()}),
