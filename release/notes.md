@@ -1,9 +1,8 @@
-# v3.65.0+lqy007700.v7
+# v3.65.0+lqy007700.v8
 
 ## 问题修复
 
-- 扩展 API Key 会话失效重置能力，在开启 `apiKeySessionResetRecovery` 时同步处理上游返回的 `first_output_attempt_ended`（`invalid_request_error`）：首次命中时在当前账号递增会话代次并剔除旧加密推理项后静默重试 1 次；同请求已用完单次恢复次数后仍命中该错误时，主动推进并作废当前已锁死代次（同时记录待排除的旧密文），避免后续重试反复命中同一坏代次
-- 同步更新设置页「API Key 会话失效重置」说明文案及相关文档
+- 修复 API Key 会话失效重置在客户端长历史包含未配对工具调用或结果项（如裁剪后残留的孤立 `function_call_output`）时被 `tool_call_missing` 误拦的问题：将同账号会话重置的准入校验与跨账号可移植历史分离，继续拦截增量续接、`conversation` 与 `item_reference` 引用，不再因客户端原有未配对工具项阻止会话重置与后续轮次的旧加密推理排除
 
 ## 数据库与升级
 
