@@ -679,7 +679,9 @@ where
                         self.delivery_pending = true;
                         CommitRequirement::CommitBeforeDelivery
                     };
-                    return CoordinatedEvent::try_batch(events, requirement).map(Some);
+                    let mut batch = CoordinatedEvent::try_batch(events, requirement)?;
+                    batch.attempt_index = NonZeroU32::new(self.attempts);
+                    return Ok(Some(batch));
                 }
                 PullOutcome::AttemptDiscarded => {}
                 PullOutcome::TerminalFailure {
@@ -707,7 +709,9 @@ where
                     self.replay_barrier_reached = true;
                     self.pending_terminal_failure =
                         Some(PendingTerminalFailure { error, send_state });
-                    return CoordinatedEvent::try_batch(events, requirement).map(Some);
+                    let mut batch = CoordinatedEvent::try_batch(events, requirement)?;
+                    batch.attempt_index = NonZeroU32::new(self.attempts);
+                    return Ok(Some(batch));
                 }
                 PullOutcome::End => {
                     if self.delivery_committed {

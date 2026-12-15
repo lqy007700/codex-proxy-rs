@@ -1577,6 +1577,8 @@ pub enum CommitRequirement {
 
 #[derive(Debug)]
 pub struct CoordinatedEvent {
+    /// 仅由协调器标记事件所属尝试，协议转换不能从上游响应 ID 推断换号
+    pub attempt_index: Option<NonZeroU32>,
     events: Vec<ProviderEvent>,
     commit_requirement: CommitRequirement,
 }
@@ -1585,6 +1587,7 @@ impl CoordinatedEvent {
     #[must_use]
     pub fn single(event: ProviderEvent, commit_requirement: CommitRequirement) -> Self {
         Self {
+            attempt_index: None,
             events: vec![event],
             commit_requirement,
         }
@@ -1599,6 +1602,7 @@ impl CoordinatedEvent {
             return Err(EngineError::InvalidDeliveryState);
         }
         Ok(Self {
+            attempt_index: None,
             events,
             commit_requirement,
         })

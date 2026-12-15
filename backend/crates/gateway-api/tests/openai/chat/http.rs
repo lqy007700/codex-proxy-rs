@@ -54,6 +54,7 @@ struct Session {
     committed: bool,
     first_delay: Option<Duration>,
     fail_commit: bool,
+    attempts: VecDeque<u32>,
 }
 
 impl ExecutionSession for Session {
@@ -66,14 +67,19 @@ impl ExecutionSession for Session {
                 tokio::time::sleep(delay).await;
             }
             match self.events.pop_front() {
-                Some(Ok(event)) => Ok(Some(CoordinatedEvent::single(
-                    event,
-                    if self.committed {
+                Some(Ok(event)) => {
+                    let requirement = if self.committed {
                         CommitRequirement::AlreadyCommitted
                     } else {
                         CommitRequirement::CommitBeforeDelivery
-                    },
-                ))),
+                    };
+                    let mut batch = CoordinatedEvent::single(event, requirement);
+                    batch.attempt_index = self
+                        .attempts
+                        .pop_front()
+                        .and_then(std::num::NonZeroU32::new);
+                    Ok(Some(batch))
+                }
                 Some(Err(error)) => {
                     self.trace.finalized.store(true, Ordering::SeqCst);
                     Err(error)
@@ -260,6 +266,7 @@ fn session(
         committed: false,
         first_delay: None,
         fail_commit: false,
+        attempts: VecDeque::new(),
     }
 }
 
@@ -298,6 +305,58 @@ async fn text(response: axum::response::Response) -> String {
             .to_vec(),
     )
     .unwrap()
+}
+
+#[tokio::test]
+async fn chat_retry_keeps_one_role_and_the_first_identity_only_across_attempts() {
+    for next_attempt in [1, 2] {
+        for start in ["response.created", "response.in_progress"] {
+            let trace = Arc::new(Trace::default());
+            let mut incoming = events();
+            incoming.insert(
+                0,
+                Ok(wire(
+                    start,
+                    json!({"response":{"id":"resp_first","created_at":99,"output":[]}}),
+                )
+                .with_replayable_prelude()),
+            );
+            let mut session = session(trace.clone(), true, incoming);
+            session.attempts = [1, next_attempt, next_attempt, next_attempt].into();
+            let response = app(session, None)
+                .await
+                .oneshot(http_request(request(true)))
+                .await
+                .unwrap();
+            let body = text(response).await;
+            assert_eq!(trace.commits.load(Ordering::SeqCst), 1);
+            assert!(trace.finalized.load(Ordering::SeqCst));
+            if next_attempt == 1 {
+                assert!(body.contains("chat_conversion_failed"), "{body}");
+                assert!(!body.contains("hello"));
+                continue;
+            }
+            let chunks: Vec<Value> = parse_sse_events(&body)
+                .unwrap()
+                .into_iter()
+                .filter(|frame| frame.data != "[DONE]")
+                .map(|frame| serde_json::from_str(&frame.data).unwrap())
+                .collect();
+            assert_eq!(chunks.len(), 4, "{body}");
+            assert!(
+                chunks
+                    .iter()
+                    .all(|chunk| chunk["id"] == "resp_first" && chunk["created"] == 99)
+            );
+            assert_eq!(
+                chunks[0]["choices"][0]["delta"],
+                json!({"role":"assistant"})
+            );
+            assert_eq!(chunks[1]["choices"][0]["delta"], json!({"content":"hello"}));
+            assert_eq!(chunks[2]["choices"][0]["finish_reason"], "stop");
+            assert_eq!(chunks[3]["usage"]["total_tokens"], 12);
+        }
+    }
 }
 
 #[tokio::test]

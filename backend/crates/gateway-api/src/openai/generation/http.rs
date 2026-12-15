@@ -780,6 +780,7 @@ impl StreamingExecutionBody {
                 return Err(invalid_execution_stream());
             }
             let mut encoded = VecDeque::new();
+            let source_attempt = coordinated.attempt_index;
             for event in coordinated.into_provider_events() {
                 self.validation.observe_event(&event);
                 let transformed = self.transformed_pending || event.middleware_transformed();
@@ -789,8 +790,10 @@ impl StreamingExecutionBody {
                     continue;
                 }
                 encoded.extend(frames.into_iter().map(|bytes| {
-                    MiddlewareFrame::new(bytes, MiddlewareFraming::SseEvent, false)
-                        .with_transformed(transformed)
+                    let mut frame = MiddlewareFrame::new(bytes, MiddlewareFraming::SseEvent, false)
+                        .with_transformed(transformed);
+                    frame.source_attempt = source_attempt;
+                    frame
                 }));
                 self.transformed_pending = false;
             }

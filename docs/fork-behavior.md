@@ -156,7 +156,8 @@ Responses、Chat 与 Messages 文本生成统一向客户端投影入口请求�
 Chat 空指令和匿名工具结果按[请求字段](api.md#请求字段)处理。工具结果的配对与校验由转换层负责，`stop` 沿用 Responses 兼容入口的语义。
 `max_tokens` 和 `max_completion_tokens` 映射为 `max_output_tokens`，同时提供时后者优先，Codex 路径按自身合同移除该字段，不能把它当成费用上限。
 明确不支持的执行模式按字段返回 `400`；无对应 Responses 控制的选项按协议说明处理，Chat 响应 ID 不用于 Responses 原生续接。
-SSE 等待复用注释心跳，流开始后的错误保留 Chat 错误表达，不补造成功终态
+SSE 等待复用注释心跳，流开始后的错误保留 Chat 错误表达，不补造成功终态。
+[Chat 转换器](../backend/crates/gateway-protocol/src/openai/chat/stream.rs)仅在协调器切换尝试时重置上游 ID 校验，客户端看到的响应 ID 和创建时间保持不变，角色帧只发送一次，见 [HTTP 回归](../backend/crates/gateway-api/tests/openai/chat/http.rs)
 
 ### Antigravity 工具历史
 
@@ -217,8 +218,9 @@ OpenAI OAuth 按已知套餐隔离目录，API Key 按账号及凭据版本隔�
 
 ### 请求审计与用量范围
 
-管理端使用统计默认显示全部请求审计，而非仅有完整用量的成功请求。
-管理列表 `scope` 区分默认用量、全部、成功和错误；错误包含失败、未完成与取消，结果标签保留各自含义。
+概览页的请求明细默认显示全部请求审计。
+管理列表 `scope` 区分默认用量、全部、成功、错误和重试。错误包含失败、未完成与取消，可单独筛选失败或未完成。
+概览请求明细与使用统计共用[日期选择](../frontend/src/composables/useUsageTimeRange.ts)，历史范围与 Key 用量页的上限分开维护。
 Key 用量页的错误范围仅包含失败与未完成，不能将两类页面的错误谓词合并。
 分页、总数和定位页复用同一范围条件；统计概览继续使用其用量口径，明细筛选不改动概览
 

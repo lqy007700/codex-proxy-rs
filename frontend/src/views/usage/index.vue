@@ -18,7 +18,7 @@ import { useUsageAnalytics } from './composables/useUsageAnalytics'
 
 const router = useRouter()
 const { callerFilters, scopedLabels } = useUsageCallerScope()
-const { timeRange, timeRangeParams, disabledDate, refreshTimeRangeEnd } = useUsageTimeRange()
+const { timeRange, timeRangeParams, disabledDate, handleCalendarChange, handlePickerVisibility, refreshTimeRangeEnd } = useUsageTimeRange()
 const {
   loading: dailyLoading,
   refreshing: dailyRefreshing,
@@ -105,8 +105,10 @@ watch(timeRange, () => {
           :editable="false"
           :disabled-date="disabledDate"
           single-panel
-          aria-label="统计日期范围，仅可选择最近 31 天"
+          aria-label="统计日期范围，最长 366 天"
           class="w-60 max-w-full"
+          @calendar-change="handleCalendarChange"
+          @visible-change="handlePickerVisibility"
         />
         <ProviderFilter v-model="providerQuery" :disabled="refreshing" class="shrink-0" />
         <ZIconButton

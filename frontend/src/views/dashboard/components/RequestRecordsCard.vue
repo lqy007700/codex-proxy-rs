@@ -53,7 +53,7 @@ const errorOriginOptions = [
   { label: '上游连接', value: 'connection' },
   { label: '未知来源', value: 'unknown' },
 ]
-const { timeRange, disabledDate, latestTimeRangeParams }
+const { timeRange, disabledDate, handleCalendarChange, handlePickerVisibility, latestTimeRangeParams }
   = useUsageTimeRange()
 const healthPoint = defineModel<DashboardHealthTimelinePoint | null>('healthPoint', { required: true })
 const recordsSection = useTemplateRef<HTMLElement>('recordsSection')
@@ -190,8 +190,10 @@ watch([timeRange, healthPoint], () => {
                 :editable="false"
                 :disabled-date="disabledDate"
                 single-panel
-                aria-label="请求日期范围，仅可选择最近 31 天"
+                aria-label="请求日期范围，最长 366 天"
                 class="w-60 max-w-full"
+                @calendar-change="handleCalendarChange"
+                @visible-change="handlePickerVisibility"
               />
               <ZSelect
                 v-if="isErrorView"

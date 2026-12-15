@@ -258,19 +258,13 @@ impl ProjectionStreamEncoder {
         self.terminal.is_some()
     }
 
-    pub(super) fn bind_identity(
-        &mut self,
-        id: &str,
-        created: Option<u64>,
-    ) -> Result<(), ChatResponseError> {
-        if id.is_empty() || (!self.identity.id.is_empty() && self.identity.id != id) {
-            return Err(invalid_response());
+    pub(super) fn bind_identity(&mut self, id: &str, created: Option<u64>) {
+        if !self.role_sent {
+            id.clone_into(&mut self.identity.id);
+            if let Some(created) = created {
+                self.identity.created = created;
+            }
         }
-        self.identity.id = id.to_owned();
-        if let Some(created) = created {
-            self.identity.created = created;
-        }
-        Ok(())
     }
 
     pub(super) fn has_wire_failure(&self) -> bool {
@@ -288,7 +282,8 @@ impl ProjectionStreamEncoder {
         }
         let mut frames = Vec::new();
         match event_type {
-            Some("response.created") => {
+            Some("response.in_progress") if self.identity.id.is_empty() => {}
+            Some("response.created" | "response.in_progress") => {
                 self.require_open()?;
                 if !self.role_sent {
                     frames.push(self.delta(json!({"role": "assistant"}))?);

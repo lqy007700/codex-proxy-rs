@@ -504,6 +504,9 @@ Codex 的 review 等子代理请求仍使用 `/v1/responses`，并通过 `x-open
 `n>1`、非空旧版 `functions/function_call`、音频输出、服务端历史续接及后台执行返回 `400`，错误的 `param` 指明字段。
 不提供 Chat 对象存储与查询，也不把 Chat 响应 ID 用作 Responses 原生续接状态
 
+如果上游只返回了不含输出的 `response.created` 或 `response.in_progress`，网关发出 `assistant` 角色帧后仍可按原有安全条件重试。
+重试时不重复发送角色帧，后续块沿用首帧的 `id` 和 `created`。实际正文或工具输出交付后不再透明重试
+
 鉴权与准入失败保留 HTTP 错误状态；SSE 已开始后失败使用 `data: {"error": ...}` 与结束标记，
 不补造成功的 `finish_reason`。等待首帧和流式交付期间每 15 秒发送注释心跳；首个心跳提交 HTTP `200` 后，
 后续错误通过上述流内错误表达。拒答投影为 `message.refusal` 或 `delta.refusal`，
@@ -2748,7 +2751,8 @@ Dashboard 的 `accountUsage[]` 由后端提供 `usageWindow`、`metricLabel`、`
 ### 请求字段与筛选
 
 Dashboard 默认 `period=today`，用量、诊断和错误查询默认 `period=7d`，范围参数遵循[页面时间合同](#页面时间合同)。
-Dashboard 返回原始 `asOf` 及 `asOfDisplay`，作为当前数据的查询锚点
+Dashboard 返回原始 `asOf` 及 `asOfDisplay`，作为当前数据的查询锚点。
+管理端请求明细与使用统计可查询留存期内的历史数据，单次起止时间相差最多 366 天。已清理的数据不会恢复
 
 请求明细列表可组合页码、时间范围、Provider、Client Key、账号、模型、route、transport、状态码、
 request/response/upstream ID、outcome 与搜索文本。`search` 仅供明细及错误列表使用；

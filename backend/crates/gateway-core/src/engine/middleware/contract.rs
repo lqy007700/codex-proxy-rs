@@ -256,6 +256,8 @@ impl fmt::Debug for MiddlewareRequest {
 
 /// 中间件逐次拉取的完整正文边界
 pub struct MiddlewareFrame {
+    /// 协议转换使用宿主提供的来源尝试，合成帧没有该标记
+    pub source_attempt: Option<NonZeroU32>,
     bytes: Bytes,
     framing: MiddlewareFraming,
     terminal: bool,
@@ -267,6 +269,7 @@ impl MiddlewareFrame {
     #[must_use]
     pub const fn new(bytes: Bytes, framing: MiddlewareFraming, terminal: bool) -> Self {
         Self {
+            source_attempt: None,
             bytes,
             framing,
             terminal,
@@ -348,6 +351,7 @@ impl MiddlewareFrame {
     ) -> Self {
         let transformed = event.middleware_transformed();
         Self {
+            source_attempt: None,
             bytes,
             framing,
             terminal,

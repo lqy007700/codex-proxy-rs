@@ -6506,11 +6506,15 @@ fn delivered_prelude_allows_retry_without_control_until_non_replayable_delivery(
         ))
         .unwrap();
         let first = block_on(session.next_event()).unwrap().unwrap();
+        assert_eq!(first.attempt_index.unwrap().get(), 1);
         assert!(first.into_provider_events()[0].is_replayable_prelude());
         block_on(session.commit_downstream(Some(200))).unwrap();
         let result = loop {
             match block_on(session.next_event()) {
-                Ok(Some(_)) => {}
+                Ok(Some(batch)) => assert_eq!(
+                    batch.attempt_index.unwrap().get(),
+                    if close_window { 1 } else { 2 }
+                ),
                 terminal => break terminal,
             }
         };

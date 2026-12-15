@@ -58,6 +58,7 @@ pub(super) fn chat_response(
             model: model.clone(),
             stream,
             success: (200..300).contains(&status),
+            source_attempt: None,
             encoder: ChatStreamEncoder::new(
                 model,
                 chrono::Utc::now().timestamp().max(0) as u64,
@@ -81,6 +82,7 @@ struct ChatBody {
     model: String,
     stream: bool,
     success: bool,
+    source_attempt: Option<std::num::NonZeroU32>,
     encoder: ChatStreamEncoder,
     decoder: SseEventDecoder,
     pending: VecDeque<MiddlewareFrame>,
@@ -118,6 +120,14 @@ impl ChatBody {
                 self.pending.push_back(done_frame());
                 self.done = true;
                 continue;
+            }
+            if let Some(attempt) = frame.source_attempt
+                && self
+                    .source_attempt
+                    .replace(attempt)
+                    .is_some_and(|previous| previous != attempt)
+            {
+                self.encoder.begin_retry();
             }
             let events = self
                 .decoder
