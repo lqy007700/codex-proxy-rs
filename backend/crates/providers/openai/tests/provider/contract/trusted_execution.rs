@@ -146,7 +146,7 @@ pub(super) async fn start(
 }
 
 #[tokio::test]
-async fn trusted_token_keeps_primary_across_same_account_retry_rotation_and_fallback() {
+async fn trusted_session_keeps_primary_across_key_rotation_retry_and_fallback() {
     use gateway_core::account::AccountSchedulingRole;
     use gateway_core::provider_ports::ProviderAffinityScope;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -175,9 +175,19 @@ async fn trusted_token_keeps_primary_across_same_account_retry_rotation_and_fall
             .with_recovery_attempts(2)
             .with_recovery_rotation_attempts(1)
     };
+    // CPR Key 轮换后沿用相同逻辑会话，重试和保底不得改写会话归属
+    let request = || {
+        let request = generate_with_session_context("trusted-recovery", None, None);
+        Operation::Generate(GenerateRequest::from_protocol_payload(
+            request
+                .protocol_payload()
+                .clone()
+                .with_context(Map::from_iter([("use_websocket".to_owned(), json!(false))])),
+        ))
+    };
     start(
         provider.clone(),
-        http_generate_operation(),
+        request(),
         settings(),
         contract_account_scope(),
         "key_shared",
@@ -216,14 +226,7 @@ async fn trusted_token_keeps_primary_across_same_account_retry_rotation_and_fall
         ClientRoutingScope::all_accounts(),
     ));
     fail.store(true, Ordering::SeqCst);
-    let mut session = start(
-        provider,
-        http_generate_operation(),
-        settings(),
-        scope,
-        "key_rotated",
-    )
-    .await;
+    let mut session = start(provider, request(), settings(), scope, "key_rotated").await;
     assert!(session.collect_uncommitted().await.is_err());
     let observations = affinity.observations_snapshot();
     assert!(!observations.is_empty());
@@ -247,12 +250,10 @@ async fn trusted_token_keeps_primary_across_same_account_retry_rotation_and_fall
             "Bearer at-acct_subagent_b"
         ]
     );
-    assert_eq!(
-        affinity
-            .binding_for_scope(ProviderAffinityScope::Token)
-            .1
-            .account_id()
-            .as_str(),
-        "acct_provider_contract"
-    );
+    for scope in [ProviderAffinityScope::Token, ProviderAffinityScope::Session] {
+        assert_eq!(
+            affinity.binding_for_scope(scope).1.account_id().as_str(),
+            "acct_provider_contract"
+        );
+    }
 }

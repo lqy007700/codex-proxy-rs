@@ -55,7 +55,7 @@ Core 统一负责退避、阶段推进和安全重放，Provider 负责错误分
 ### 必须保留的限制
 
 - 日常首次选号沿用既有调度策略、权重、账号范围和会话亲和；恢复轮询遍历其他合格普通池，不被日常权重层截断
-- 恢复和保底保留根会话主绑定，下一条普通请求按亲和规则复核主账号；仅安全新链确认账号不可用或持续额度耗尽时允许自动改绑，见 [账号亲和与换号](api.md#账号亲和与换号)；会话关联依赖 Client Key 与逻辑会话，不依赖 User-Agent
+- 恢复和保底保留根会话主绑定，下一条普通请求按亲和规则复核主账号；仅安全新链确认账号不可用或持续额度耗尽时允许自动改绑，见 [账号亲和与换号](api.md#账号亲和与换号)；会话关联依赖调用方身份与逻辑会话，不依赖 User-Agent
 - 严格亲和跟随请求、原生增量续接、外部指定账号、已交付输出、外部副作用约束继续限制跨账号重放
 - 发送结果不明、Provider 无法证明重放安全、取消、截止时间及连接和路由预算仍可终止恢复
 - `maxAccountRotations` 仅限制其他恢复路径的换号，业务重试与保底使用各自预算，见 [API 合同](api.md#账号亲和与换号)
@@ -82,8 +82,8 @@ Core 统一负责退避、阶段推进和安全重放，Provider 负责错误分
 
 ### New API Token 切换规则
 
-规则可按本轮首次绑定账号判断资格。停用目标账号调度时，普通新请求恢复常规选号，保留本轮资格与计数。
-管理端成功改绑 Token 主绑定后，本轮停止计数和自动切换，下一轮沿用已保存的规则重新判定。
+同一 Token 的会话独立调度，切换规则跨会话计数，按本轮首次绑定账号判断资格。停用目标账号调度时，普通新请求恢复常规选号，保留本轮资格与计数。
+管理端调整整个 Key 时暂停本轮计数和自动切换，调整单个会话不影响其他会话或计数。
 完整合同见[账号亲和与换号](api.md#账号亲和与换号)，回归入口为 [Token 选号测试](../backend/crates/providers/openai/tests/credential/contract/token_count.rs)和 [Redis 绑定测试](../backend/crates/gateway-store/tests/redis/provider_session_affinity.rs)
 
 ### 点数支出开关
@@ -108,7 +108,7 @@ OpenAI OAuth 账号的 `allowCredits` 默认关闭，在账号“额度重置”
 ### 通用额度窗口上限
 
 账号可在额度面板设置通用窗口的使用率上限，默认不限制；达到上限时暂停新请求，不终止在途请求。
-暂停与真实耗尽、点数支出开关分别保存，普通／保底用途、可信调用方主绑定及恢复预算保持原合同。
+暂停与真实耗尽、点数支出开关分别保存，普通／保底用途、可信调用方管理记录及恢复预算保持原合同。
 字段、恢复与配置边界见 [通用额度窗口使用率上限](api.md#通用额度窗口使用率上限)
 
 ## WebSocket 降级与恢复
@@ -174,7 +174,7 @@ API Key 在原 OpenAI Provider 中选择 Responses 或 Messages 上游；同协�
 亲和主绑定、恢复预算和发送安全边界。缺失用量保持未知，不能通过补 0 形成完整费用事实
 
 入口、转换和计数的字段与边界见 [Messages 请求](api.md#messages-请求)；原生续接和账号身份隔离仍遵循本节既有约束。
-Claude 会话标识沿用调用方隔离范围，可信 Token 主绑定、恢复和保底不因接入协议变化而重建
+Claude 会话标识沿用调用方隔离范围，可信 Token 管理记录、恢复和保底不因接入协议变化而重建
 
 回归入口为 [Messages API](../backend/crates/gateway-api/tests/openai/messages.rs)、
 [协议转换](../backend/crates/gateway-protocol/tests/anthropic/mod.rs)和[上游合同](../backend/crates/providers/openai/tests/provider/contract/messages/mod.rs)

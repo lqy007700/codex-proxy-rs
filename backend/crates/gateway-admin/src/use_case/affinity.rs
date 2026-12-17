@@ -199,15 +199,24 @@ impl AffinityService {
         session: &AffinitySession,
         directive: &SessionBindingDirective,
     ) -> Result<Option<String>, AdminError> {
-        // New API 仅管理 Token 主偏好，不能通过逐会话操作制造与主绑定冲突的迁移
-        if matches!(
+        // 同一 Key 已手动指定目标时，会话调整会与跨会话目标冲突
+        let newapi_session = matches!(
             session.caller(),
             gateway_core::policy::CallerIdentity::NewApi { .. }
         ) && session.observation.binding_scope
-            == gateway_core::provider_ports::ProviderAffinityScope::Session
+            == gateway_core::provider_ports::ProviderAffinityScope::Session;
+        if newapi_session
+            && let Some(token_key) =
+                ProviderSessionAffinityKey::newapi_token_primary(session.caller())
+            && self
+                .stores
+                .bindings
+                .session(&session.provider, token_key.expose_to_store())
+                .await?
+                .is_some_and(|token| token.manual_target)
         {
             return Ok(Some(
-                "New API 会话仅查看归属，请操作对应 Key 的主绑定".to_owned(),
+                "该 Token 已手动指定目标账号，请先取消指定后再调整会话".to_owned(),
             ));
         }
         if matches!(directive, SessionBindingDirective::Clear) {

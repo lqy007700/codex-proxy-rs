@@ -479,6 +479,55 @@ async fn disabled_fixed_target_falls_back_and_recovers() {
 }
 
 #[tokio::test]
+async fn separate_sessions_share_the_threshold_and_key_target_wins_over_pending_session() {
+    let store = Arc::new(MemoryAccountStore::default());
+    for id in ["acct_first", "acct_second", "acct_other"] {
+        create_account(&store, id, "token");
+    }
+    store.set_scheduling("acct_first", None, AccountWeight::new(100).unwrap());
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let selector = selector_with_affinity(
+        &store,
+        Arc::new(TestLeaseCoordinator::default()),
+        affinity.clone(),
+    );
+    let first = ProviderSessionAffinityKey::try_new("window-first").unwrap();
+    let second = ProviderSessionAffinityKey::try_new("window-second").unwrap();
+    let choose = async |id: &str, session: &ProviderSessionAffinityKey| {
+        select_for(&selector, &counted_attempt(id, 1, None, 3), session)
+            .await
+            .unwrap()
+            .account_id()
+            .as_str()
+            .to_owned()
+    };
+    assert_eq!(choose("one", &first).await, "acct_first");
+    let (session, _) = affinity.binding_for_scope(ProviderAffinityScope::Session);
+    affinity.set_directive(
+        &session,
+        SessionBindingDirective::Target {
+            account_id: "acct_other".into(),
+        },
+    );
+    assert_eq!(choose("two", &first).await, "acct_other");
+    assert_eq!(choose("three", &second).await, "acct_first");
+    affinity.set_directive(
+        &session,
+        SessionBindingDirective::Target {
+            account_id: "acct_first".into(),
+        },
+    );
+    assert_eq!(choose("four", &first).await, "acct_second");
+    assert_eq!(choose("five", &second).await, "acct_second");
+    let bindings = affinity.bindings_snapshot();
+    assert_eq!(bindings.len(), 3);
+    assert!(bindings.iter().all(
+        |(_, binding)| binding.account_id().as_str() == "acct_second"
+            && binding.directive().is_none()
+    ));
+}
+
+#[tokio::test]
 async fn manual_directive_pauses_counting_and_automatic_switch() {
     for defer in [false, true] {
         let store = Arc::new(MemoryAccountStore::default());
@@ -815,13 +864,7 @@ async fn manual_override_after_latch_survives_target_change_and_old_retry() {
             .as_str(),
         "acct_second"
     );
-    let (key, _) = affinity.binding_for_scope(ProviderAffinityScope::Token);
-    affinity.set_directive(
-        &key,
-        SessionBindingDirective::Target {
-            account_id: "acct_first".into(),
-        },
-    );
+    affinity.set_token_target(Some("acct_first"));
     let lease = select_for(
         &selector,
         &configured_attempt(
@@ -841,6 +884,7 @@ async fn manual_override_after_latch_survives_target_change_and_old_retry() {
     assert!(!old.newapi_token_affinity_target_active());
     let (_, current) = affinity.binding_for_scope(ProviderAffinityScope::Token);
     assert_eq!(current.account_id().as_str(), "acct_first");
+    assert!(current.manual_target());
     let lease = select_for(
         &selector,
         &configured_attempt(
@@ -909,7 +953,8 @@ async fn later_automatic_migration_to_initial_condition_does_not_requalify() {
         )
         .await
         .unwrap();
-        assert_eq!(lease.account_id().as_str(), "acct_other");
+        // Token 记录变化不再改变会话已认领的账号，也不能重新判定首次资格
+        assert_eq!(lease.account_id().as_str(), "acct_first");
     }
     let state = affinity
         .load_token_request_state(&provider, &token, "req_migrated-two")

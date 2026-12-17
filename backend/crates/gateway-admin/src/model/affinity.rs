@@ -35,6 +35,13 @@ pub struct AffinitySession {
     /// 请求观测后短时间内仍在运行窗口中的会话标记
     #[serde(default)]
     pub active: bool,
+    /// Token 管理记录是否由管理员手动指定目标账号；旧记录与快照缺省为 false
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub manual_target: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl AffinitySession {
@@ -96,6 +103,7 @@ impl AffinityQuery {
                 "primary" | "spillover" => {
                     session.observation.binding_scope
                         == gateway_core::provider_ports::ProviderAffinityScope::Token
+                        && session.manual_target
                         && session.directive.is_none()
                         && (session.account_id == session.observation.actual_account_id)
                             == (status == "primary")

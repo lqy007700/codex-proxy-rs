@@ -1188,6 +1188,26 @@ impl MemorySessionAffinity {
             .collect()
     }
 
+    pub(crate) fn set_token_target(&self, account: Option<&str>) {
+        use gateway_core::provider_ports::{ProviderAffinityScope, ProviderSessionBinding};
+        let (key, current) = self.binding_for_scope(ProviderAffinityScope::Token);
+        let mut bindings = self.bindings.lock().unwrap();
+        let next = ProviderSessionBinding::new(
+            account.map_or_else(
+                || current.account_id().clone(),
+                |id| ProviderAccountId::new(id).unwrap(),
+            ),
+            uuid::Uuid::new_v4().simple().to_string(),
+        )
+        .unwrap()
+        .with_manual_target(account.is_some());
+        bindings.insert(key.clone(), next);
+        let mut rounds = self.token_rounds.lock().unwrap();
+        let state = rounds.entry(key).or_default();
+        state.paused = true;
+        state.eligible = None;
+    }
+
     pub(crate) fn set_directive(
         &self,
         key: &(String, String),
@@ -1298,6 +1318,7 @@ impl MemorySessionAffinity {
                         uuid::Uuid::new_v4().simple().to_string(),
                     )
                     .expect("binding")
+                    .with_manual_target(token && matches!(expected.and_then(|binding| binding.directive()), Some(gateway_core::provider_ports::SessionBindingDirective::Target { .. })))
                 });
             if token && expected.is_none() {
                 self.token_counts.lock().unwrap().remove(&key);

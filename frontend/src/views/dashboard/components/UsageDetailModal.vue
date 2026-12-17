@@ -66,7 +66,7 @@ defineExpose({ open })
     <template #footer>
       <RouterLink
         v-if="record?.callerIdentity?.mode === 'newApi'"
-        :to="{ path: '/affinity', query: { sourceId: record.callerIdentity.sourceId, userId: record.callerIdentity.userId, tokenId: record.callerIdentity.tokenId } }"
+        :to="{ path: '/affinity', query: { sourceId: record.callerIdentity.sourceId, userId: record.callerIdentity.userId, tokenId: record.callerIdentity.tokenId, ...(record.provider ? { provider: record.provider } : {}) } }"
         class="mr-auto text-z-sm text-z-link"
       >
         查看调用方亲和

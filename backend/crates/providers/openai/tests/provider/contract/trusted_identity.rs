@@ -178,10 +178,12 @@ async fn management_reassign_and_target_are_consumed_only_by_safe_selection() {
                     .await
                     .unwrap(),
             );
-            let (binding_key, old) = affinity.binding_for_scope(ProviderAffinityScope::Session);
+            let (binding_key, _) = affinity.binding_for_scope(ProviderAffinityScope::Session);
             create_account(&store, "acct_subagent_b").await;
             affinity.set_directive(&binding_key, directive.clone());
+            let (_, pending) = affinity.binding_for_scope(ProviderAffinityScope::Session);
             let selected = provider
+                .clone()
                 .execute(
                     request(),
                     scoped_recovery_context(
@@ -206,9 +208,26 @@ async fn management_reassign_and_target_are_consumed_only_by_safe_selection() {
                     "acct_subagent_b"
                 );
             }
+            drop(selected);
+            if recovering {
+                assert_eq!(
+                    affinity.binding_for_scope(ProviderAffinityScope::Session).1,
+                    pending
+                );
+                let safe = provider
+                    .execute(request(), token_context(contract_account_scope()))
+                    .await
+                    .unwrap();
+                if !matches!(directive, SessionBindingDirective::Clear) {
+                    assert_eq!(
+                        safe.metadata().provider_account_id().as_str(),
+                        "acct_subagent_b"
+                    );
+                }
+            }
             let (_, current) = affinity.binding_for_scope(ProviderAffinityScope::Session);
             assert!(current.directive().is_none());
-            assert_ne!(old.revision(), current.revision());
+            assert_ne!(pending.revision(), current.revision());
         }
     }
 }
@@ -266,8 +285,17 @@ async fn pending_management_never_rebinds_a_native_continuation_owner() {
     assert!(server.received_requests().await.unwrap().is_empty());
 }
 
+fn round_robin_token_context() -> AttemptContext {
+    use gateway_core::account::{AccountAffinity, AccountSelectionPolicy, RotationStrategy};
+    token_context_with_policy(
+        contract_account_scope(),
+        AccountSelectionPolicy::new(RotationStrategy::RoundRobin, NonZeroU32::new(2).unwrap())
+            .with_openai_account_affinity(AccountAffinity::Strict),
+    )
+}
+
 #[tokio::test]
-async fn token_primary_is_shared_across_windows_and_requests_without_session_ids() {
+async fn windows_rotate_independently_and_missing_session_does_not_inherit_token_account() {
     let store = Arc::new(MemoryAccountStore::default());
     create_account(&store, "acct_subagent_a").await;
     let affinity = Arc::new(MemorySessionAffinity::default());
@@ -284,26 +312,29 @@ async fn token_primary_is_shared_across_windows_and_requests_without_session_ids
             .clone()
             .execute(
                 planned_request("openai", turn_request("window-1", "turn-1")),
-                token_context(contract_account_scope()),
+                round_robin_token_context(),
             )
             .await
             .unwrap(),
     );
     create_account(&store, "acct_subagent_b").await;
     let original = affinity.binding_for_scope(ProviderAffinityScope::Token).1;
-    for operation in [turn_request("window-2", "turn-2"), generate_operation()] {
+    for (operation, expected) in [
+        (turn_request("window-2", "turn-2"), "acct_subagent_b"),
+        (turn_request("window-1", "turn-3"), "acct_subagent_a"),
+        (turn_request("window-2", "turn-4"), "acct_subagent_b"),
+        (generate_operation(), "acct_subagent_a"),
+        (generate_operation(), "acct_subagent_b"),
+    ] {
         let stream = provider
             .clone()
             .execute(
                 planned_request("openai", operation),
-                token_context(contract_account_scope()),
+                round_robin_token_context(),
             )
             .await
             .unwrap();
-        assert_eq!(
-            stream.metadata().provider_account_id().as_str(),
-            "acct_subagent_a"
-        );
+        assert_eq!(stream.metadata().provider_account_id().as_str(), expected);
     }
     assert_eq!(
         affinity.binding_for_scope(ProviderAffinityScope::Token).1,
@@ -312,7 +343,7 @@ async fn token_primary_is_shared_across_windows_and_requests_without_session_ids
     assert_eq!(
         affinity.binding_count(),
         3,
-        "one Token primary and two independent session bindings"
+        "one Token management record and two independent session bindings"
     );
 }
 
@@ -386,7 +417,7 @@ async fn unsupported_model_spills_over_without_rebinding_the_token_and_returns_t
 }
 
 #[tokio::test]
-async fn busy_primary_spills_over_but_new_window_prefers_it_after_capacity_recovers() {
+async fn busy_window_keeps_its_own_account_after_capacity_recovers() {
     let store = Arc::new(MemoryAccountStore::default());
     create_account(&store, "acct_subagent_a").await;
     let affinity = Arc::new(MemorySessionAffinity::default());
@@ -431,14 +462,14 @@ async fn busy_primary_spills_over_but_new_window_prefers_it_after_capacity_recov
     leases.busy_accounts.lock().unwrap().clear();
     let stream = provider
         .execute(
-            planned_request("openai", turn_request("new-window", "new-turn")),
+            planned_request("openai", turn_request("busy-window", "new-turn")),
             token_context(contract_account_scope()),
         )
         .await
         .unwrap();
     assert_eq!(
         stream.metadata().provider_account_id().as_str(),
-        "acct_subagent_a"
+        "acct_subagent_b"
     );
 }
 
@@ -587,31 +618,87 @@ async fn recovery_rotation_and_fallback_do_not_overwrite_token_primary() {
 }
 
 #[tokio::test]
-async fn concurrent_first_windows_admit_one_token_primary_before_sending() {
+async fn concurrent_first_windows_share_one_management_record_but_claim_distinct_slots() {
     let store = Arc::new(MemoryAccountStore::default());
     create_account(&store, "acct_subagent_a").await;
     create_account(&store, "acct_subagent_b").await;
     let affinity = Arc::new(MemorySessionAffinity::with_initial_claim_barrier(2));
     let server = MockServer::start().await;
     let provider = provider_with_affinity_and_base_url(&store, affinity.clone(), server.uri());
-    let request = || {
+    let request = |window: &str| {
         provider.clone().execute(
-            planned_request("openai", generate_operation()),
-            token_context(contract_account_scope()),
+            planned_request("openai", turn_request(window, window)),
+            round_robin_token_context(),
         )
     };
     let (a, b) = timeout(Duration::from_secs(5), async {
-        tokio::join!(request(), request())
+        tokio::join!(request("first"), request("second"))
     })
     .await
     .unwrap();
     let a = a.unwrap();
     let b = b.unwrap();
-    assert_eq!(
+    assert_ne!(
         a.metadata().provider_account_id(),
         b.metadata().provider_account_id()
     );
-    assert_eq!(affinity.binding_count(), 1);
+    assert_eq!(affinity.binding_count(), 3);
+    assert_eq!(primary(&affinity), "acct_subagent_a");
+}
+
+#[tokio::test]
+async fn key_target_moves_safe_sessions_and_clear_keeps_them_while_new_sessions_rotate() {
+    use gateway_core::account::{AccountAffinity, AccountSelectionPolicy, RotationStrategy};
+    for mode in [AccountAffinity::Strict, AccountAffinity::Preferred] {
+        let store = Arc::new(MemoryAccountStore::default());
+        for account in ["acct_subagent_a", "acct_subagent_b"] {
+            create_account(&store, account).await;
+        }
+        let affinity = Arc::new(MemorySessionAffinity::default());
+        let provider = provider_with_affinity(&store, affinity.clone());
+        let policy =
+            AccountSelectionPolicy::new(RotationStrategy::RoundRobin, NonZeroU32::new(2).unwrap())
+                .with_openai_account_affinity(mode);
+        let choose = |window: &str, turn: &str| {
+            let request = provider.clone().execute(
+                planned_request("openai", turn_request(window, turn)),
+                token_context_with_policy(contract_account_scope(), policy),
+            );
+            async move {
+                request
+                    .await
+                    .unwrap()
+                    .metadata()
+                    .provider_account_id()
+                    .as_str()
+                    .to_owned()
+            }
+        };
+        assert_eq!(choose("first", "one").await, "acct_subagent_a");
+        assert_eq!(choose("second", "two").await, "acct_subagent_b");
+        affinity.set_token_target(Some("acct_subagent_b"));
+        assert_eq!(choose("first", "three").await, "acct_subagent_b");
+        assert_eq!(choose("third", "four").await, "acct_subagent_b");
+        store
+            .set_enabled(&ProviderAccountId::new("acct_subagent_b").unwrap(), false)
+            .await
+            .unwrap();
+        assert_eq!(choose("fourth", "five").await, "acct_subagent_a");
+        assert!(
+            affinity
+                .binding_for_scope(ProviderAffinityScope::Token)
+                .1
+                .manual_target()
+        );
+        store
+            .set_enabled(&ProviderAccountId::new("acct_subagent_b").unwrap(), true)
+            .await
+            .unwrap();
+        assert_eq!(choose("fourth", "six").await, "acct_subagent_b");
+        affinity.set_token_target(None);
+        assert_eq!(choose("first", "seven").await, "acct_subagent_b");
+        assert_eq!(choose("fifth", "eight").await, "acct_subagent_a");
+    }
 }
 
 #[tokio::test]
@@ -671,6 +758,14 @@ async fn token_target_directive_changes_new_chains_but_does_not_move_native_owne
         )
         .with_continuation_attempt(ContinuationAttempt::Native)
     };
+    let (session_key, _) = affinity.binding_for_scope(ProviderAffinityScope::Session);
+    affinity.set_directive(
+        &session_key,
+        SessionBindingDirective::Target {
+            account_id: "acct_subagent_b".into(),
+        },
+    );
+    let pending_session = affinity.binding_for_scope(ProviderAffinityScope::Session).1;
     for switched in [false, true] {
         if switched {
             let stream = provider
@@ -708,6 +803,12 @@ async fn token_target_directive_changes_new_chains_but_does_not_move_native_owne
             }
         );
         assert_eq!(binding.directive().is_some(), !switched);
+        assert!(
+            affinity
+                .bindings_snapshot()
+                .iter()
+                .any(|(key, binding)| key == &session_key && binding == &pending_session)
+        );
     }
 }
 
@@ -954,7 +1055,7 @@ async fn token_store_timeout_and_cancellation_do_not_start_upstream_or_claim_bin
 }
 
 #[tokio::test]
-async fn token_primary_migrates_only_on_confirmed_persistent_quota_exhaustion() {
+async fn preferred_newapi_session_migrates_only_on_confirmed_persistent_quota_exhaustion() {
     use gateway_core::account::{QuotaEvidence, QuotaState};
     use gateway_core::provider_ports::ProviderCooldown;
 
@@ -983,14 +1084,15 @@ async fn token_primary_migrates_only_on_confirmed_persistent_quota_exhaustion() 
             crate::support::runtime_policy(),
         );
         // 默认测试策略关闭排队，这里显式冻结恢复宽限以区分临近重置
-        let policy =
-            account_policy().with_queue(gateway_core::concurrency::ConcurrencyQueuePolicy {
+        let policy = account_policy()
+            .with_openai_account_affinity(gateway_core::account::AccountAffinity::Preferred)
+            .with_queue(gateway_core::concurrency::ConcurrencyQueuePolicy {
                 max_waiting: 10,
                 timeout: Duration::from_secs(30),
             });
         let choose = || {
             provider.clone().execute(
-                planned_request("openai", generate_operation()),
+                planned_request("openai", turn_request("quota-session", "quota-turn")),
                 token_context_with_policy(contract_account_scope(), policy),
             )
         };
@@ -1078,6 +1180,15 @@ async fn token_primary_migrates_only_on_confirmed_persistent_quota_exhaustion() 
             "{scenario}",
         );
         assert_eq!(primary(&affinity), expected_primary, "{scenario}");
+        assert_eq!(
+            affinity
+                .binding_for_scope(ProviderAffinityScope::Session)
+                .1
+                .account_id()
+                .as_str(),
+            expected_primary,
+            "{scenario}"
+        );
         drop(stream);
         store
             .apply_quota_access(QuotaAccessChange {

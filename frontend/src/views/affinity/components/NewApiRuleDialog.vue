@@ -172,7 +172,7 @@ watch(open, (value) => {
       <ZFormItem label="CPR Key ID">
         <ZInput v-model="clientKeyId" aria-label="CPR Key ID" :disabled="mutation.loading.value" />
         <p class="mb-0 mt-1 text-z-xs text-z-text-secondary">
-          指定首次亲和账号或目标账号时填写关联此来源的当前 CPR Key ID，用于校验账号范围
+          指定首次分配账号或目标账号时填写关联此来源的当前 CPR Key ID，用于校验账号范围
         </p>
       </ZFormItem>
       <ZButton :loading="ruleQuery.loading.value" :disabled="!identityComplete || mutation.loading.value" @click="loadRule">
@@ -197,20 +197,20 @@ watch(open, (value) => {
       <ZFormItem label="启用切换规则">
         <ZSwitch :model-value="displayedConfig?.enabled ?? draft.enabled" aria-label="启用切换规则" :disabled="inherit || mutation.loading.value" @update:model-value="draft.enabled = $event" />
       </ZFormItem>
-      <ZFormItem label="首次亲和账号">
-        <ZSelect :model-value="initial" class="w-full" aria-label="首次亲和账号" placeholder="留空表示任意账号，可搜索名称、邮箱或 ID" filterable remote clearable :loading="accountsQuery.loading.value" :disabled="inherit || mutation.loading.value" :options="initialAccountOptions" @update:model-value="draft.initialAccount = $event" @query-change="loadAccounts">
+      <ZFormItem label="首次分配账号">
+        <ZSelect :model-value="initial" class="w-full" aria-label="首次分配账号" placeholder="留空表示任意账号，可搜索名称、邮箱或 ID" filterable remote clearable :loading="accountsQuery.loading.value" :disabled="inherit || mutation.loading.value" :options="initialAccountOptions" @update:model-value="draft.initialAccount = $event" @query-change="loadAccounts">
           <template #option="{ option }">
             <span :title="String(option.value)">{{ option.label }}</span>
           </template>
         </ZSelect>
         <p class="mb-0 mt-1 text-z-xs text-z-text-secondary">
-          按首次实际主绑定判定，手动改绑后本轮规则停用
+          按本轮首次分配的账号判定，调整整个 Key 会暂停本轮规则，调整单个会话不影响计数
         </p>
       </ZFormItem>
       <ZFormItem label="前 N 次请求" required>
         <ZInput :model-value="displayedConfig ? String(displayedConfig.requestLimit) : draft.requestLimit" aria-label="前 N 次请求" inputmode="numeric" :disabled="inherit || mutation.loading.value" @update:model-value="draft.requestLimit = $event" />
         <p class="mb-0 mt-1 text-z-xs text-z-text-secondary">
-          前 N 次优先使用本轮主账号，从第 N+1 次起切到目标账号
+          同一 Key 跨会话累计，前 N 次按会话调度，从第 N+1 次起切到目标账号
         </p>
         <p v-if="!inherit && !validLimit" role="alert" class="mb-0 mt-1 text-z-xs text-z-error">
           请输入 1 至 4294967295 的整数
@@ -229,7 +229,7 @@ watch(open, (value) => {
         </div>
       </ZFormItem>
       <p class="mb-0 text-z-sm text-z-text-secondary">
-        规则持续保存，主绑定与请求计数随亲和有效期到期
+        规则持续保存，Token 管理记录与请求计数随亲和有效期到期
       </p>
     </template>
     <template #footer>

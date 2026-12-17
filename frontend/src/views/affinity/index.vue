@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { Account } from '@/api'
-import type { AffinityFilters, AffinityOperation, AffinitySession, BindingDirective, IdentitySource, NewApiTokenIdentity } from '@/api/modules/affinity'
+import type { AffinityFilters, AffinityOperation, AffinityPage, AffinitySession, BindingDirective, IdentitySource, NewApiTokenIdentity } from '@/api/modules/affinity'
 import { defineTableColumns, ZButton, ZCard, ZDialog, ZFormItem, ZInput, ZSegmented, ZSelect, ZSwitch, ZTable, ZTag } from '@codex-proxy/ui'
 import { ChevronDown } from '@lucide/vue'
 import { computed, nextTick, onMounted, reactive, ref, shallowRef, useTemplateRef, watch } from 'vue'
@@ -11,7 +11,7 @@ import AppPageHeader from '@/components/AppPageHeader.vue'
 import { useAsyncAction } from '@/composables/useAsyncAction'
 import { useRequestState } from '@/composables/useRequestState'
 import { accountIdentityLabel } from '@/utils/accountIdentity'
-import { affinityTargetDisabled } from '@/utils/affinity'
+import { affinityTargetDisabled, keyAffinityHint } from '@/utils/affinity'
 import { generateRequestId } from '@/utils/operation'
 import NewApiRuleDialog from './components/NewApiRuleDialog.vue'
 
@@ -62,47 +62,113 @@ const ruleIdentity = shallowRef<NewApiTokenIdentity | null>(null)
 const ruleClientKeyId = ref<string | null>(null)
 const ruleLabel = ref('')
 const sourceNames = computed(() => new Map(sources.value.map(item => [item.id, item.name])))
+const showSessions = ref(false)
+const sessionDetailRow = shallowRef<AffinitySession | null>(null)
+interface SessionGroupStats {
+  total: number
+  active: number
+  distribution: { accountId: string, label: string, count: number }[]
+}
 interface AccountAffinityRow {
   account: Account
-  bindings: AffinitySession[]
+  targeted: AffinitySession[]
+  sessions: AffinitySession[]
 }
 const expandedAccountIds = ref(new Set<string>())
-const accountRows = computed<AccountAffinityRow[]>(() => accountCatalog.value
-  .filter(account => account.schedulingRole !== 'fallback')
-  .map(account => ({
-    account,
-    bindings: sessions.value.filter(session => session.accountId === account.id),
-  })))
+const accountRows = computed(() => {
+  // 指定目标和当前会话归属分别统计，指定变更不会立即迁移已有会话
+  const rows = new Map<string, AccountAffinityRow>()
+  for (const account of accountCatalog.value) {
+    if (account.schedulingRole !== 'fallback')
+      rows.set(account.id, { account, targeted: [], sessions: [] })
+  }
+  for (const session of sessionWindows.value)
+    rows.get(session.accountId)?.sessions.push(session)
+  for (const token of sessions.value) {
+    if (token.manualTarget)
+      rows.get(token.accountId)?.targeted.push(token)
+    else if (token.directive?.action === 'target')
+      rows.get(token.directive.accountId)?.targeted.push(token)
+  }
+  return [
+    ...rows.values(),
+  ]
+})
 function callerGroupKey(session: AffinitySession) {
   const caller = session.observation.caller
   return caller.mode === 'newApi'
-    ? `newApi:${caller.sourceId}:${caller.userId}:${caller.tokenId}`
+    ? `newApi:${caller.sourceId}:${caller.userId}:${caller.tokenId}:${session.provider}`
     : ''
 }
 const sessionStats = computed(() => {
-  const stats = new Map<string, { total: number, active: number }>()
+  const stats = new Map<string, SessionGroupStats>()
   for (const session of sessionWindows.value) {
     const group = callerGroupKey(session)
     if (!group)
       continue
-    const current = stats.get(group) ?? { total: 0, active: 0 }
+    const current = stats.get(group) ?? { total: 0, active: 0, distribution: [] }
     current.total += 1
     if (session.active)
       current.active += 1
+    const account = current.distribution.find(item => item.accountId === session.accountId)
+    if (account) {
+      account.count += 1
+    }
+    else {
+      current.distribution.push({
+        accountId: session.accountId,
+        label: accountLabel(session.accountId),
+        count: 1,
+      })
+    }
     stats.set(group, current)
   }
+  for (const current of stats.values())
+    current.distribution.sort((left, right) => right.count - left.count || left.label.localeCompare(right.label))
   return stats
 })
 function statsFor(session: AffinitySession) {
-  return sessionStats.value.get(callerGroupKey(session)) ?? { total: 0, active: 0 }
+  return sessionStats.value.get(callerGroupKey(session)) ?? { total: 0, active: 0, distribution: [] }
 }
-function statsForBindings(bindings: AffinitySession[]) {
-  return bindings.reduce((summary, binding) => {
-    const stats = statsFor(binding)
-    summary.total += stats.total
-    summary.active += stats.active
-    return summary
-  }, { total: 0, active: 0 })
+function sessionsFor(session: AffinitySession) {
+  return sessionWindows.value
+    .filter(item => callerGroupKey(item) === callerGroupKey(session))
+    .sort((left, right) => right.lastAdmissionAt.localeCompare(left.lastAdmissionAt))
+}
+function accountSessionKeys(row: AccountAffinityRow) {
+  const counts = new Map<string, { label: string, count: number }>()
+  for (const session of row.sessions) {
+    const group = callerGroupKey(session)
+    const current = counts.get(group)
+    if (current)
+      current.count += 1
+    else
+      counts.set(group, { label: `${tokenLabel(session)} · ${session.provider}`, count: 1 })
+  }
+  return [
+    ...counts.values(),
+  ]
+}
+function distributionText(distribution: SessionGroupStats['distribution']) {
+  return distribution.map(item => `${item.label} × ${item.count}`).join('、')
+}
+function maskedReference(reference: string) {
+  return reference.length <= 8
+    ? `${reference.slice(0, 2)}…`
+    : `${reference.slice(0, 6)}…${reference.slice(-4)}`
+}
+function canManageSession(session: AffinitySession) {
+  return session.observation.bindingScope === 'session' && session.observation.caller.mode === 'newApi'
+}
+function canCancelTarget(session: AffinitySession) {
+  return session.observation.bindingScope === 'token'
+    && session.observation.caller.mode === 'newApi'
+    && (session.manualTarget === true || session.directive !== null)
+}
+function clearKeyActionLabel(session: AffinitySession) {
+  if (session.manualTarget)
+    return '取消指定'
+  return session.directive ? '清除待执行' : '取消指定'
 }
 const tokenOperation = computed(() => operation.value
   ? operation.value.plan.items.every(item => item.session.observation.bindingScope === 'token')
@@ -118,15 +184,55 @@ const canApply = computed(() => {
   })
 })
 const canPreview = computed(() => operationSelection.value.length > 0 && !saving.value && (action.value !== 'target' || targetAccount.value?.trim()))
-const operationTitle = computed(() => hasResults.value
-  ? '账号调整结果'
-  : operation.value
-    ? '确认账号调整'
-    : action.value === 'target'
-      ? tokenOperation.value ? '更换主账号' : '指定账号'
-      : action.value === 'reassign'
-        ? tokenOperation.value ? '自动换一个账号' : '排除原账号重选'
-        : tokenOperation.value ? '重置账号偏好' : '清除后重新选号')
+const operationTitle = computed(() => {
+  if (hasResults.value)
+    return '调整结果'
+  if (operation.value)
+    return '确认调整'
+  if (action.value === 'reassign')
+    return tokenOperation.value ? '自动换一个账号' : '排除原账号重选'
+  if (action.value === 'clear') {
+    return tokenOperation.value
+      ? operationSelection.value.every(session => !session.manualTarget && session.directive)
+        ? '清除待执行调整'
+        : '取消 Key 指定'
+      : '清除会话指令'
+  }
+  if (tokenOperation.value) {
+    return operationSelection.value.some(session => session.manualTarget || session.directive)
+      ? '更改指定账号'
+      : '指定 Key 账号'
+  }
+  return '指定会话账号'
+})
+const selectedDirective = computed<BindingDirective>(() => action.value === 'target'
+  ? { action: 'target', accountId: targetAccount.value?.trim() ?? '' }
+  : { action: action.value })
+const operationHint = computed(() => {
+  const directive = operation.value?.plan.directive ?? selectedDirective.value
+  if (tokenOperation.value && directive.action !== 'reassign')
+    return keyAffinityHint(directive.action === 'clear')
+  if (directive.action === 'clear')
+    return '下次可换号时重新选择账号'
+  if (directive.action === 'reassign') {
+    return tokenOperation.value
+      ? '仅对后续安全新链生效，已有会话不会批量改写'
+      : '排除当前账号重选，其他会话不变'
+  }
+  return '仅调整该会话，下次可换号时生效，原生续接仍使用原账号，Key 切换规则优先'
+})
+function operationResultText(current: AffinityOperation, session: AffinitySession) {
+  const result = current.results[key(session)]
+  if (!result || result.status !== 'applied')
+    return ''
+  const directive = current.plan.directive
+  const token = session.observation.bindingScope === 'token'
+  if (token && directive.action === 'target')
+    return '已指定，后续符合条件的新请求优先使用该账号'
+  if (token && directive.action === 'clear')
+    return '已取消指定，新请求恢复自动调度，已有会话保持当前绑定，本轮切换规则暂停'
+  return '操作已保存，等待下次可换号时生效'
+}
 const columns = defineTableColumns<AffinitySession>([
   {
     key: 'caller',
@@ -136,15 +242,15 @@ const columns = defineTableColumns<AffinitySession>([
   },
   {
     key: 'account',
-    label: '主账号 / 最近请求账号',
+    label: '指定状态 / 最近请求',
     kind: 'custom',
     size: 'xl',
   },
   {
     key: 'sessions',
-    label: '会话窗口',
+    label: '会话 / 账号分布',
     kind: 'custom',
-    size: 'md',
+    size: 'xl',
   },
   {
     key: 'time',
@@ -208,13 +314,13 @@ const accountColumns = defineTableColumns<AccountAffinityRow>([
   },
   {
     key: 'bindings',
-    label: '当前绑定 K',
+    label: '手动指定 Key',
     kind: 'custom',
     size: '3xl',
   },
   {
     key: 'sessionStats',
-    label: '会话窗口',
+    label: '实际会话',
     kind: 'custom',
     size: 'lg',
   },
@@ -232,7 +338,7 @@ function openRule(mode: 'default' | 'lookup', session?: never): void
 function openRule(mode: 'token', session: AffinitySession): void
 function openRule(mode: 'default' | 'lookup' | 'token', session?: AffinitySession) {
   const caller = session?.observation.caller
-  if (mode === 'token' && (!session || !canManage(session) || caller?.mode !== 'newApi'))
+  if (mode === 'token' && (!session || session.observation.bindingScope !== 'token' || caller?.mode !== 'newApi'))
     return
   ruleMode.value = mode
   ruleIdentity.value = caller?.mode === 'newApi'
@@ -269,39 +375,51 @@ function bindingContext(session: AffinitySession) {
     sourceName,
     session.observation.bindingScope === 'token'
       ? undefined
-      : session.reference,
+      : maskedReference(session.reference),
   ].filter(Boolean).join(' · ')
 }
 function directiveLabel(directive: BindingDirective, token = false) {
   return directive.action === 'clear'
-    ? token ? '重置账号偏好' : '清除后重新选号'
+    ? token ? '取消指定' : '清除后重新选号'
     : directive.action === 'reassign'
       ? token ? '自动换一个账号' : '排除原账号重选'
-      : `${token ? '指定主账号' : '指定账号'} ${accountLabel(directive.accountId)}`
+      : `指定账号 ${accountLabel(directive.accountId)}`
 }
 function pendingLabel(directive: BindingDirective, token = false) {
   return directive.action === 'target'
-    ? `待切换至 ${accountLabel(directive.accountId)}`
+    ? `${token ? '待生效：指定' : '待切换至'} ${accountLabel(directive.accountId)}`
     : `待执行：${directiveLabel(directive, token)}`
 }
-function statusLabel(session: AffinitySession) {
+function currentTargetLabel(session: AffinitySession) {
   if (session.directive)
-    return '待调整'
-  if (session.observation.bindingScope !== 'token')
-    return '已绑定'
-  return session.observation.actualAccountId === session.accountId
-    ? '最近使用主账号'
-    : '最近使用其他账号'
+    return pendingLabel(session.directive, session.observation.bindingScope === 'token')
+  if (session.observation.bindingScope === 'token') {
+    return session.manualTarget
+      ? `手动指定 ${accountLabel(session.accountId)}`
+      : '自动调度'
+  }
+  return accountLabel(session.accountId)
 }
+function targetOutcomeLabel(directive: BindingDirective, token: boolean) {
+  if (directive.action === 'clear')
+    return token ? '自动调度' : '重新选号'
+  if (directive.action === 'reassign')
+    return '系统重选其他账号'
+  return directive.accountId
+    ? accountLabel(directive.accountId)
+    : '请选择目标账号'
+}
+
 function openOperation(items: AffinitySession[], nextAction: BindingDirective['action']) {
   if (saving.value || loading.value)
     return
-  // 固定本次操作对象，只允许调整 Token 主绑定
-  operationSelection.value = items.filter(canManage)
+  // 固定本次操作对象；调用方已按 Key 或单会话限定可管理范围
+  operationSelection.value = items.filter(session => canManage(session) || canManageSession(session))
   if (!operationSelection.value.length)
     return
   operation.value = null
   action.value = nextAction
+  showSessions.value = false
   showOperation.value = true
 }
 function accountLabel(id: string) {
@@ -381,17 +499,45 @@ watch([operation, saving], async ([, busy]) => {
   if (showOperation.value && !saving.value)
     operationDialog.value?.focus()
 })
+async function loadAllAffinity(params: AffinityFilters, signal: AbortSignal) {
+  const items: AffinitySession[] = []
+  const seenItems = new Set<string>()
+  const seenCursors = new Set<string>()
+  let next: string | undefined
+  for (;;) {
+    if (next && seenCursors.has(next))
+      throw new Error('会话分页游标重复，请刷新重试')
+    if (next)
+      seenCursors.add(next)
+    // 筛选后可能返回空页并继续给出 nextCursor，不能把空页当作查询结束
+    const page = await getAffinitySessions({ ...params, cursor: next }, { signal })
+    for (const item of page.items) {
+      const id = `${item.provider}:${item.reference}`
+      if (!seenItems.has(id)) {
+        seenItems.add(id)
+        items.push(item)
+      }
+    }
+    next = page.nextCursor ?? undefined
+    if (!next)
+      break
+  }
+  return items
+}
 async function load() {
   const requestId = query.start()
   sessions.value = []
+  sessionWindows.value = []
+  nextCursor.value = null
   try {
+    const filtersParams = Object.fromEntries(Object.entries(filters).map(([name, value]) => [name, value?.trim() || undefined]))
     const [page, sourceList, history, windows] = await Promise.all([
       view.value === 'sources' || view.value === 'operations'
-        ? Promise.resolve({ items: [], nextCursor: null })
+        ? Promise.resolve<AffinityPage>({ items: [], nextCursor: null, coverage: 'observedOnly' })
         : view.value === 'accounts'
-          ? loadAllTokenAffinity()
+          ? loadAllAffinity({ bindingScope: 'token', mode: 'newApi' }, query.signal!).then(items => ({ items, nextCursor: null }))
           : getAffinitySessions({
-              ...Object.fromEntries(Object.entries(filters).map(([name, value]) => [name, value?.trim() || undefined])),
+              ...filtersParams,
               bindingScope: 'token',
               mode: 'newApi',
               cursor: cursor.value,
@@ -403,8 +549,8 @@ async function load() {
         ? getAffinityOperations({ signal: query.signal })
         : Promise.resolve(operations.value),
       view.value === 'tokens' || view.value === 'accounts'
-        ? loadAllSessionAffinity()
-        : Promise.resolve([] as AffinitySession[]),
+        ? loadAllAffinity({ bindingScope: 'session', mode: 'newApi' }, query.signal!)
+        : Promise.resolve<AffinitySession[]>([]),
     ])
     if (!query.isCurrent(requestId))
       return
@@ -416,35 +562,6 @@ async function load() {
   }
   catch (cause) { query.fail(requestId, cause) }
   finally { query.finish(requestId) }
-}
-
-async function loadAllSessionAffinity() {
-  const items: AffinitySession[] = []
-  let nextCursor: string | undefined
-  do {
-    const page = await getAffinitySessions({
-      bindingScope: 'session',
-      mode: 'newApi',
-      cursor: nextCursor,
-    }, { signal: query.signal })
-    items.push(...page.items)
-    nextCursor = page.nextCursor ?? undefined
-  } while (nextCursor)
-  return items
-}
-async function loadAllTokenAffinity() {
-  const items: AffinitySession[] = []
-  let nextCursor: string | undefined
-  do {
-    const page = await getAffinitySessions({
-      bindingScope: 'token',
-      mode: 'newApi',
-      cursor: nextCursor,
-    }, { signal: query.signal })
-    items.push(...page.items)
-    nextCursor = page.nextCursor ?? undefined
-  } while (nextCursor)
-  return { items, nextCursor: null }
 }
 function search() {
   cursor.value = undefined
@@ -506,6 +623,7 @@ const filterContext = computed(() => Object.entries(filters)
     clientKeyId: 'CPR Key',
     userId: '用户',
     tokenId: 'Token',
+    provider: '平台',
     accountId: '账号',
     requestId: '请求',
   } as Record<string, string>)[name] ?? name} ${value}`)
@@ -514,19 +632,9 @@ async function preview() {
   if (!canPreview.value)
     return
   await mutation.run(async () => {
-    const directive: BindingDirective = action.value === 'target'
-      ? {
-          action: 'target',
-          accountId: targetAccount.value?.trim() ?? '',
-        }
-      : {
-          action: action.value === 'reassign'
-            ? 'reassign'
-            : 'clear',
-        }
     operation.value = await previewAffinity({
       operationId: generateRequestId(),
-      directive,
+      directive: selectedDirective.value,
       selection: operationSelection.value.map(session => ({ provider: session.provider, reference: session.reference, revision: session.revision })),
     })
     showOperation.value = true
@@ -574,6 +682,7 @@ function applyRoute() {
     'sourceId',
     'userId',
     'tokenId',
+    'provider',
     'accountId',
     'requestId',
   ] as const) {
@@ -592,9 +701,7 @@ onMounted(() => {
 function bindingStatusLabel(session: AffinitySession) {
   if (session.directive)
     return pendingLabel(session.directive, true)
-  return session.accountId === session.observation.actualAccountId
-    ? '主账号'
-    : '最近请求使用其他账号'
+  return session.manualTarget ? '手动指定' : '自动调度'
 }
 
 function openTokenView(session: AffinitySession) {
@@ -606,15 +713,64 @@ function openTokenView(session: AffinitySession) {
           sourceId: caller.sourceId,
           userId: caller.userId,
           tokenId: caller.tokenId,
+          provider: session.provider,
         }
       : { accountId: session.accountId },
   })
 }
+function openSessions(session: AffinitySession) {
+  if (saving.value || loading.value)
+    return
+  sessionDetailRow.value = session
+  showSessions.value = true
+}
+const sessionDetailToken = computed(() => {
+  const row = sessionDetailRow.value
+  if (!row)
+    return null
+  const group = callerGroupKey(row)
+  const keyToken = sessions.value.find(session => session.observation.bindingScope === 'token'
+    && callerGroupKey(session) === group)
+  if (keyToken)
+    return keyToken
+  return row.observation.bindingScope === 'token'
+    ? row
+    : null
+})
+const sessionDetailSessions = computed(() => {
+  const row = sessionDetailRow.value
+  if (!row)
+    return []
+  return sessionsFor(row)
+})
+const sessionDetailKeyBlocked = computed(() => sessionDetailToken.value?.manualTarget === true)
+const sessionDetailKeyState = computed(() => {
+  const token = sessionDetailToken.value
+  if (!token)
+    return '自动调度'
+  if (token.directive)
+    return pendingLabel(token.directive, true)
+  return token.manualTarget ? 'Key 已手动指定' : '自动调度'
+})
+function openSessionTarget(session: AffinitySession) {
+  if (!sessionDetailRow.value || sessionDetailKeyBlocked.value || !canManageSession(session))
+    return
+  openOperation([session], 'target')
+}
+function clearSessionTarget() {
+  const token = sessionDetailToken.value
+  if (!token || !canCancelTarget(token))
+    return
+  openOperation([token], 'clear')
+}
+const sessionDialogTitle = computed(() => sessionDetailRow.value
+  ? `会话详情 · ${tokenLabel(sessionDetailRow.value)}`
+  : '会话详情')
 </script>
 
 <template>
   <div class="w-full">
-    <AppPageHeader title="账号亲和" description="管理 New API Key 与 CPR 主账号的绑定">
+    <AppPageHeader title="账号亲和" description="管理 New API Key 指定账号并查看已观测会话">
       <template #actions>
         <ZButton :disabled="saving" @click="openRule('lookup')">
           查询 Token 规则
@@ -683,7 +839,7 @@ function openTokenView(session: AffinitySession) {
         </ZTable>
         <template v-else-if="view === 'accounts'">
           <p class="mb-4 text-z-sm text-z-text-secondary">
-            按账号查看当前绑定的 New API Key，仅展示已观测且未过期的主绑定
+            按账号查看会话归属与 Key 指定，仅展示已观测且未过期的绑定，指定目标不改变会话统计
           </p>
           <ZTable :columns="accountColumns" :data="accountRows" :row-key="row => row.account.id" :expanded-row-keys="[...expandedAccountIds]" :loading="loading" empty-text="暂无账号数据">
             <template #expander="{ row }">
@@ -704,34 +860,44 @@ function openTokenView(session: AffinitySession) {
               <span class="mt-1 block text-z-xs text-z-text-tertiary">{{ row.account.authenticationKind }}</span>
             </template>
             <template #bindings="{ row }">
-              <div v-if="row.bindings.length" class="flex flex-wrap gap-1">
-                <ZTag v-for="binding in row.bindings.slice(0, 3)" :key="key(binding)" type="info">
-                  {{ tokenLabel(binding) }}
-                </ZTag>
-                <ZTag v-if="row.bindings.length > 3" type="default">
-                  +{{ row.bindings.length - 3 }}
-                </ZTag>
-              </div>
-              <span v-else class="text-z-xs text-z-text-tertiary">暂无已观测绑定</span>
+              <template v-if="row.targeted.length">
+                <div class="flex flex-wrap gap-1">
+                  <ZTag v-for="binding in row.targeted.slice(0, 3)" :key="key(binding)" type="info">
+                    {{ tokenLabel(binding) }}
+                  </ZTag>
+                  <ZTag v-if="row.targeted.length > 3" type="default">
+                    +{{ row.targeted.length - 3 }}
+                  </ZTag>
+                </div>
+              </template>
+              <span v-else class="text-z-xs text-z-text-tertiary">暂无指定 Key</span>
             </template>
             <template #sessionStats="{ row }">
-              <template v-if="statsForBindings(row.bindings).total">
-                <span>{{ statsForBindings(row.bindings).total }} 个窗口</span>
-                <span class="mt-1 block text-z-xs text-z-text-tertiary">进行中 {{ statsForBindings(row.bindings).active }}</span>
+              <template v-if="row.sessions.length">
+                <span>{{ row.sessions.length }} 个实际会话</span>
+                <span class="mt-1 block text-z-xs text-z-text-tertiary">进行中 {{ row.sessions.filter(session => session.active).length }}</span>
+                <div class="mt-1 flex flex-wrap gap-1">
+                  <ZTag v-for="item in accountSessionKeys(row).slice(0, 3)" :key="item.label" size="small" type="info">
+                    {{ item.label }} × {{ item.count }}
+                  </ZTag>
+                </div>
               </template>
               <span v-else class="text-z-xs text-z-text-tertiary">暂无会话</span>
             </template>
             <template #status="{ row }">
-              <ZTag :type="row.bindings.length ? 'success' : 'default'">
-                {{ row.bindings.length ? `${row.bindings.length} 个 K` : '未绑定' }}
+              <ZTag :type="row.targeted.length ? 'primary' : 'default'">
+                {{ row.targeted.length ? `${row.targeted.length} 个指定 K` : '无指定' }}
               </ZTag>
             </template>
             <template #expanded="{ row }">
               <div class="grid gap-2 p-4">
-                <div v-if="!row.bindings.length" class="text-z-sm text-z-text-tertiary">
-                  当前账号没有已观测且未过期的 K 绑定
+                <div v-if="!row.sessions.length && !row.targeted.length" class="text-z-sm text-z-text-tertiary">
+                  当前账号没有已观测且未过期的会话或指定 Key
                 </div>
-                <div v-for="binding in row.bindings" :key="key(binding)" class="grid gap-2 rounded-z bg-z-fill-quaternary p-3 md:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,1fr)_minmax(0,0.8fr)_auto] md:items-center">
+                <div v-if="row.targeted.length" class="mb-1 text-z-xs text-z-text-tertiary">
+                  手动指定或待切换到此账号的 Key
+                </div>
+                <div v-for="binding in row.targeted" :key="key(binding)" class="grid gap-2 rounded-z bg-z-fill-quaternary p-3 md:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,1fr)_auto] md:items-center">
                   <div class="min-w-0">
                     <div class="truncate text-z-sm" :title="tokenLabel(binding)">
                       {{ tokenLabel(binding) }}
@@ -741,22 +907,52 @@ function openTokenView(session: AffinitySession) {
                     </div>
                   </div>
                   <div class="text-z-xs text-z-text-secondary">
-                    {{ binding.provider }}
+                    {{ binding.provider }} · 最近请求 {{ accountLabel(binding.observation.actualAccountId) }}
                   </div>
                   <div>
-                    <ZTag :type="binding.directive || binding.accountId !== binding.observation.actualAccountId ? 'warning' : 'success'">
+                    <ZTag :type="binding.directive ? 'warning' : binding.manualTarget ? 'primary' : 'default'">
                       {{ bindingStatusLabel(binding) }}
                     </ZTag>
                     <div class="mt-1 text-z-xs text-z-text-tertiary">
                       到期 {{ binding.expiresAtDisplay }}
                     </div>
                   </div>
-                  <div class="text-z-xs text-z-text-secondary">
-                    <span>{{ statsFor(binding).total }} 个窗口</span>
-                    <span class="mt-1 block text-z-xs text-z-text-tertiary">进行中 {{ statsFor(binding).active }}</span>
-                  </div>
                   <ZButton size="small" @click="openTokenView(binding)">
                     查看 K
+                  </ZButton>
+                </div>
+                <div v-if="row.sessions.length" class="mt-1 text-z-xs text-z-text-tertiary">
+                  实际绑定到此账号的会话
+                </div>
+                <div v-for="session in row.sessions" :key="key(session)" class="grid gap-2 rounded-z border border-z-border p-3 md:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)_minmax(0,1fr)_minmax(0,0.8fr)_auto] md:items-center">
+                  <div class="min-w-0">
+                    <div class="truncate text-z-sm" :title="tokenLabel(session)">
+                      {{ tokenLabel(session) }}
+                    </div>
+                    <div class="mt-1 truncate text-z-xs text-z-text-tertiary">
+                      {{ maskedReference(session.reference) }}
+                    </div>
+                  </div>
+                  <div class="truncate text-z-xs text-z-text-secondary">
+                    {{ session.provider }} · {{ sourceNames.get(session.observation.caller.mode === 'newApi' ? session.observation.caller.sourceId : '') ?? '' }}
+                  </div>
+                  <div class="text-z-xs text-z-text-secondary">
+                    最近请求：{{ accountLabel(session.observation.actualAccountId) }}
+                    <span class="mt-1 block text-z-text-tertiary">
+                      <ZTag v-if="session.directive" size="small" type="warning">
+                        {{ pendingLabel(session.directive, false) }}
+                      </ZTag>
+                      <ZTag v-else size="small" type="default">
+                        已绑定
+                      </ZTag>
+                    </span>
+                  </div>
+                  <div class="text-z-xs text-z-text-secondary">
+                    <span>进行中 {{ session.active ? '是' : '否' }}</span>
+                    <span class="mt-1 block text-z-text-tertiary">到期 {{ session.expiresAtDisplay }}</span>
+                  </div>
+                  <ZButton size="small" @click="openSessions(session)">
+                    会话
                   </ZButton>
                 </div>
               </div>
@@ -764,7 +960,7 @@ function openTokenView(session: AffinitySession) {
           </ZTable>
         </template>
         <template v-else>
-          <ZTable :columns="columns" :data="sessions" :row-key="key" :loading="loading" empty-text="当前页没有已观测且未过期的绑定">
+          <ZTable :columns="columns" :data="sessions" :row-key="key" :loading="loading" empty-text="当前筛选没有已观测且未过期的绑定">
             <template #caller="{ row }">
               <div class="truncate" :title="callerLabel(row)">
                 {{ row.observation.caller.mode === 'newApi' ? tokenLabel(row) : callerLabel(row) }}
@@ -772,29 +968,47 @@ function openTokenView(session: AffinitySession) {
                 {{ row.observation.caller.mode === 'newApi' ? `Token #${row.observation.caller.tokenId} · 用户 #${row.observation.caller.userId}` : '直连 CPR' }}
               </div>
               <div v-if="row.observation.caller.mode === 'newApi'" class="mt-1 truncate text-z-xs text-z-text-tertiary" :title="sourceNames.get(row.observation.caller.sourceId) ?? row.observation.caller.sourceId">
-                {{ sourceNames.get(row.observation.caller.sourceId) ?? row.observation.caller.sourceId }}
+                {{ sourceNames.get(row.observation.caller.sourceId) ?? row.observation.caller.sourceId }} · {{ row.provider }}
               </div>
               <div class="mt-2 grid gap-1 whitespace-normal text-z-xs sm:hidden">
-                <span>主账号：{{ accountLabel(row.accountId) }}</span>
+                <span v-if="row.directive">{{ pendingLabel(row.directive, true) }}</span>
+                <span v-else-if="row.manualTarget">手动指定：{{ accountLabel(row.accountId) }}</span>
+                <span v-else>自动调度</span>
                 <span>最近请求：{{ accountLabel(row.observation.actualAccountId) }}</span>
-                <span>{{ statusLabel(row) }}</span>
-                <span v-if="row.directive">{{ pendingLabel(row.directive, row.observation.bindingScope === 'token') }}</span>
                 <span class="min-w-0 break-words">最近准入：{{ row.lastAdmissionAtDisplay }}</span>
                 <span class="min-w-0 break-words">绑定到期：{{ row.expiresAtDisplay }}</span>
               </div>
             </template>
             <template #account="{ row }">
-              <span class="block truncate" :title="row.accountId">主账号：{{ accountLabel(row.accountId) }}</span>
-              <span class="mt-1 block truncate text-z-xs text-z-text-tertiary" :title="row.observation.actualAccountId">最近请求：{{ accountLabel(row.observation.actualAccountId) }}</span>
-              <div v-if="row.directive || row.accountId !== row.observation.actualAccountId" class="mt-2 text-z-xs">
+              <div v-if="row.directive" class="text-z-xs">
                 <ZTag type="warning">
-                  {{ row.directive ? pendingLabel(row.directive, true) : '最近使用其他账号' }}
+                  {{ pendingLabel(row.directive, true) }}
                 </ZTag>
               </div>
+              <div v-else-if="row.manualTarget" class="flex flex-wrap items-center gap-1">
+                <ZTag type="primary">
+                  手动指定
+                </ZTag>
+                <span class="truncate text-z-sm" :title="row.accountId">{{ accountLabel(row.accountId) }}</span>
+              </div>
+              <div v-else class="text-z-xs">
+                <ZTag type="default">
+                  自动调度
+                </ZTag>
+              </div>
+              <span class="mt-1 block truncate text-z-xs text-z-text-secondary" :title="row.observation.actualAccountId">最近请求：{{ accountLabel(row.observation.actualAccountId) }}</span>
             </template>
             <template #sessions="{ row }">
-              <span>{{ statsFor(row).total }} 个窗口</span>
+              <span>{{ statsFor(row).total }} 个会话</span>
               <span class="mt-1 block text-z-xs text-z-text-tertiary">进行中 {{ statsFor(row).active }}</span>
+              <div v-if="statsFor(row).distribution.length" class="mt-1 flex flex-wrap gap-1" :title="distributionText(statsFor(row).distribution)">
+                <ZTag v-for="item in statsFor(row).distribution.slice(0, 2)" :key="item.accountId" size="small" type="info">
+                  {{ item.label }} × {{ item.count }}
+                </ZTag>
+                <ZTag v-if="statsFor(row).distribution.length > 2" size="small" type="default">
+                  +{{ statsFor(row).distribution.length - 2 }} 账号
+                </ZTag>
+              </div>
             </template>
             <template #time="{ row }">
               <span class="block whitespace-nowrap font-mono text-z-xs" :title="`最近准入 ${row.lastAdmissionAtDisplay}`">{{ row.lastAdmissionAtDisplay }}</span>
@@ -802,11 +1016,17 @@ function openTokenView(session: AffinitySession) {
             </template>
             <template #actions="{ row }">
               <div class="flex flex-wrap gap-1">
+                <ZButton size="small" :disabled="saving || loading" :aria-label="`查看 ${callerLabel(row)} 的会话详情`" @click="openSessions(row)">
+                  查看会话
+                </ZButton>
+                <ZButton v-if="canManage(row) && row.observation.caller.mode === 'newApi'" size="small" :disabled="saving || loading" :aria-label="`指定 ${callerLabel(row)} 的 Key 账号`" @click="openOperation([row], 'target')">
+                  {{ row.manualTarget ? '更改指定' : '指定账号' }}
+                </ZButton>
+                <ZButton v-if="canCancelTarget(row)" size="small" :disabled="saving || loading" :aria-label="`${clearKeyActionLabel(row)} ${callerLabel(row)}`" @click="openOperation([row], 'clear')">
+                  {{ clearKeyActionLabel(row) }}
+                </ZButton>
                 <ZButton v-if="canManage(row) && row.observation.caller.mode === 'newApi'" size="small" :disabled="saving || loading" :aria-label="`配置 ${callerLabel(row)} 的切换规则`" @click="openRule('token', row)">
                   切换规则
-                </ZButton>
-                <ZButton size="small" :disabled="saving || loading" :aria-label="`更换 ${callerLabel(row)} 的主账号`" @click="openOperation([row], 'target')">
-                  更换主账号
                 </ZButton>
                 <ZButton size="small" @click="viewRequests(row)">
                   查看请求
@@ -815,7 +1035,7 @@ function openTokenView(session: AffinitySession) {
             </template>
           </ZTable>
           <div class="mt-4 flex flex-wrap items-center justify-between gap-2">
-            <span class="text-z-xs text-z-text-tertiary">仅展示已观测且未过期的绑定</span>
+            <span class="text-z-xs text-z-text-tertiary">仅展示已观测且未过期的绑定，会话按来源、用户、Token 与平台聚合</span>
             <div class="flex gap-2">
               <ZButton :disabled="!previousCursors.length || loading || saving" @click="previousPage">
                 上一页
@@ -828,12 +1048,103 @@ function openTokenView(session: AffinitySession) {
       </template>
     </ZCard>
     <NewApiRuleDialog v-model="showRule" :mode="ruleMode" :identity="ruleIdentity" :client-key-id="ruleClientKeyId" :label="ruleLabel" />
+    <ZDialog v-model="showSessions" :title="sessionDialogTitle" width="56rem" :show-close="!saving" :close-on-click-modal="!saving" :close-on-press-escape="!saving">
+      <template v-if="sessionDetailRow">
+        <div class="flex flex-wrap items-center gap-2 text-z-sm text-z-text-secondary">
+          <span class="break-all">{{ callerLabel(sessionDetailRow) }}</span>
+          <span v-if="sessionDetailRow.observation.caller.mode === 'newApi'">
+            · {{ sourceNames.get(sessionDetailRow.observation.caller.sourceId) ?? sessionDetailRow.observation.caller.sourceId }} · {{ sessionDetailRow.provider }}
+          </span>
+        </div>
+        <div class="mt-3 flex flex-wrap items-center gap-2 text-z-xs text-z-text-secondary">
+          <span>{{ statsFor(sessionDetailRow).total }} 个已观测未过期会话</span>
+          <span>进行中 {{ statsFor(sessionDetailRow).active }}</span>
+          <ZTag v-if="sessionDetailToken && (sessionDetailToken.manualTarget || sessionDetailToken.directive)" type="warning">
+            {{ sessionDetailKeyState }}
+          </ZTag>
+          <ZTag v-else type="default">
+            自动调度
+          </ZTag>
+          <span v-if="sessionDetailKeyBlocked">先取消 Key 指定后再调整单会话</span>
+        </div>
+        <div v-if="statsFor(sessionDetailRow).distribution.length" class="mt-2 flex flex-wrap items-center gap-1 text-z-xs text-z-text-secondary">
+          <span>绑定账号分布</span>
+          <ZTag v-for="item in statsFor(sessionDetailRow).distribution" :key="item.accountId" size="small" type="info">
+            {{ item.label }} × {{ item.count }}
+          </ZTag>
+        </div>
+        <div v-if="!sessionDetailSessions.length" class="mt-4 text-z-sm text-z-text-tertiary">
+          当前 Key 没有已观测且未过期的会话绑定
+        </div>
+        <div v-else class="mt-4 grid max-h-96 gap-2 overflow-auto pr-1">
+          <div v-for="session in sessionDetailSessions" :key="key(session)" class="grid gap-2 rounded-z-lg border border-z-border p-3 md:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)_minmax(0,1.2fr)_minmax(0,0.9fr)_auto] md:items-center">
+            <div class="min-w-0">
+              <div class="truncate font-mono text-z-xs text-z-text-secondary" :title="maskedReference(session.reference)">
+                {{ maskedReference(session.reference) }}
+              </div>
+              <div class="mt-1 truncate text-z-xs text-z-text-tertiary">
+                会话绑定
+              </div>
+              <ZTag v-if="session.directive" size="small" type="warning" class="mt-1">
+                {{ pendingLabel(session.directive) }}
+              </ZTag>
+            </div>
+            <div class="min-w-0">
+              <div class="text-z-xs text-z-text-tertiary">
+                绑定账号
+              </div>
+              <div class="truncate text-z-sm" :title="session.accountId">
+                {{ accountLabel(session.accountId) }}
+              </div>
+            </div>
+            <div class="min-w-0">
+              <div class="text-z-xs text-z-text-tertiary">
+                最近请求
+              </div>
+              <div class="truncate text-z-sm" :title="session.observation.actualAccountId">
+                {{ accountLabel(session.observation.actualAccountId) }}
+              </div>
+              <div class="mt-1 truncate font-mono text-z-xs text-z-text-tertiary" :title="session.observation.requestId">
+                {{ session.observation.requestId }}
+              </div>
+            </div>
+            <div class="min-w-0">
+              <div class="text-z-xs text-z-text-tertiary">
+                最近准入
+              </div>
+              <div class="font-mono text-z-xs text-z-text-secondary">
+                {{ session.lastAdmissionAtDisplay }}
+              </div>
+              <div class="mt-1 text-z-xs text-z-text-tertiary">
+                到期 {{ session.expiresAtDisplay }}
+              </div>
+            </div>
+            <div class="flex flex-wrap gap-1">
+              <ZButton v-if="!sessionDetailKeyBlocked && canManageSession(session)" size="small" :disabled="saving || loading" aria-label="为会话指定账号" @click="openSessionTarget(session)">
+                指定账号
+              </ZButton>
+              <ZButton size="small" @click="viewRequests(session)">
+                查看 Key 请求
+              </ZButton>
+            </div>
+          </div>
+        </div>
+      </template>
+      <template #footer>
+        <ZButton v-if="sessionDetailToken && canCancelTarget(sessionDetailToken)" :disabled="saving || loading" @click="clearSessionTarget">
+          {{ clearKeyActionLabel(sessionDetailToken) }}
+        </ZButton>
+        <ZButton :disabled="saving" @click="showSessions = false">
+          关闭
+        </ZButton>
+      </template>
+    </ZDialog>
     <ZDialog ref="operationDialog" v-model="showOperation" :title="operationTitle" width="48rem" :show-close="!saving" :close-on-click-modal="!saving" :close-on-press-escape="!saving">
       <template v-if="!operation">
         <p class="mt-0 text-z-sm text-z-text-secondary">
           本次调整 {{ operationSelection.length }} 个{{ tokenOperation ? ' New API Key' : '会话绑定' }}
         </p>
-        <ZFormItem v-if="action === 'target'" :label="tokenOperation ? '目标主账号' : '目标账号'" required>
+        <ZFormItem v-if="action === 'target'" :label="tokenOperation ? '目标账号' : '目标会话账号'" required>
           <ZSelect v-model="targetAccount" class="w-full" aria-label="目标账号" :title="targetAccount" placeholder="搜索账号名称、邮箱或 ID" filterable remote :loading="accountsLoading" :disabled="saving" :options="targetAccounts.map(account => ({ label: accountLabel(account.id), value: account.id, disabled: affinityTargetDisabled(account) }))" @query-change="loadTargetAccounts">
             <template #option="{ option }">
               <span :title="String(option.value)">{{ option.label }}</span>
@@ -845,9 +1156,6 @@ function openTokenView(session: AffinitySession) {
             </ZButton>
           </div>
         </ZFormItem>
-        <p v-else class="text-z-sm text-z-text-secondary">
-          {{ action === 'reassign' ? '排除当前账号，由系统重新选择可用账号' : '清除当前偏好，重新选号时仍可能选中原账号' }}
-        </p>
         <ul class="m-0 grid max-h-72 list-none gap-3 overflow-auto p-0">
           <li v-for="session in operationSelection" :key="key(session)" class="rounded-z-lg bg-z-bg-layout p-3">
             <p class="m-0 text-z-sm">
@@ -857,14 +1165,14 @@ function openTokenView(session: AffinitySession) {
               {{ bindingContext(session) }}
             </p>
             <p class="mb-0 mt-1 break-all text-z-sm text-z-text-secondary">
-              {{ accountLabel(session.accountId) }} → {{ action === 'target' ? targetAccount ? accountLabel(targetAccount) : '请选择目标账号' : action === 'reassign' ? '系统重选其他账号' : '重新选号' }}
+              {{ currentTargetLabel(session) }} → {{ targetOutcomeLabel(selectedDirective, tokenOperation) }}
             </p>
           </li>
         </ul>
       </template>
       <template v-if="operation">
         <p class="mt-0" :title="operation.plan.directive.action === 'target' ? operation.plan.directive.accountId : undefined">
-          {{ directiveLabel(operation.plan.directive, operation.plan.items.every(item => item.session.observation.bindingScope === 'token')) }} · {{ operation.plan.items.length }} 个{{ operation.plan.items.every(item => item.session.observation.bindingScope === 'token') ? ' New API Key' : '会话绑定' }}
+          {{ directiveLabel(operation.plan.directive, tokenOperation) }} · {{ operation.plan.items.length }} 个{{ tokenOperation ? ' New API Key' : '会话绑定' }}
         </p>
         <p class="text-z-sm text-z-text-secondary">
           预览有效至 {{ operation.plan.expiresAtDisplay }}，执行时复核账号范围和绑定版本，冲突项不会覆盖
@@ -876,10 +1184,10 @@ function openTokenView(session: AffinitySession) {
             </p><p class="my-1 break-all text-z-xs text-z-text-tertiary">
               {{ bindingContext(item.session) }}
             </p><p class="my-1 break-all text-z-sm text-z-text-secondary">
-              {{ accountLabel(item.session.accountId) }} → {{ operation.plan.directive.action === 'target' ? accountLabel(operation.plan.directive.accountId) : operation.plan.directive.action === 'reassign' ? '系统重选其他账号' : '重新选号' }}
+              {{ currentTargetLabel(item.session) }} → {{ targetOutcomeLabel(operation.plan.directive, tokenOperation) }}
             </p>
             <p v-if="operation.results[key(item.session)]" class="m-0 text-z-sm" :class="operation.results[key(item.session)]!.status === 'applied' ? 'text-z-success' : 'text-z-error'" role="status">
-              {{ operation.results[key(item.session)]!.status === 'applied' ? '操作已保存，等待生效' : operation.results[key(item.session)]!.message }}{{ operation.results[key(item.session)]!.auditRecorded ? '' : '（审计待补写，请重试）' }}
+              {{ operation.results[key(item.session)]!.status === 'applied' ? operationResultText(operation, item.session) : operation.results[key(item.session)]!.message }}{{ operation.results[key(item.session)]!.auditRecorded ? '' : '（审计待补写，请重试）' }}
             </p>
             <p v-else class="m-0 text-z-sm" :class="item.rejection ? 'text-z-error' : 'text-z-text-secondary'">
               {{ item.rejection ?? '待执行' }}
@@ -887,11 +1195,8 @@ function openTokenView(session: AffinitySession) {
           </li>
         </ul>
       </template>
-      <p v-if="tokenOperation" class="mb-0 text-z-sm text-z-text-secondary">
-        后续符合条件的新请求生效，旧会话不迁移，目标不可用时仍可能分流
-      </p>
-      <p v-else class="mb-0 text-z-sm text-z-text-secondary">
-        已准入请求继续完成，原生续接保留其账号归属
+      <p class="mb-0 text-z-sm text-z-text-secondary">
+        {{ operationHint }}
       </p>
       <template #footer>
         <ZButton v-if="operation && !hasResults && operationSelection.length" :disabled="saving" @click="operation = null">

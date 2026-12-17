@@ -24,6 +24,8 @@ export interface AffinitySession {
   lastAdmissionAt: string
   expiresAt: string
   active?: boolean
+  /** Token 管理记录由管理员手动指定的目标账号；缺省或 false 表示自动调度 */
+  manualTarget?: boolean
 }
 export interface AffinityFilters {
   bindingScope?: AffinityScope

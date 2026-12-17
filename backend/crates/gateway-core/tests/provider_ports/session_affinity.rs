@@ -73,6 +73,20 @@ fn binding() -> ProviderSessionBinding {
 }
 
 #[test]
+fn binding_manual_target_defaults_false_and_preserves_identity_when_toggled() {
+    let binding = binding();
+    assert!(!binding.manual_target());
+    assert_eq!(binding.clone().with_manual_target(false), binding);
+    let manual = binding.clone().with_manual_target(true);
+    assert!(manual.manual_target());
+    assert_eq!(manual.account_id(), binding.account_id());
+    assert_eq!(manual.revision(), binding.revision());
+    assert_ne!(manual, binding);
+    let with_directive = manual.with_directive(None);
+    assert!(with_directive.manual_target());
+}
+
+#[test]
 fn strict_waits_only_while_primary_remains_eligible_and_queuing_is_enabled() {
     let key = ProviderSessionAffinityKey::try_new("session").unwrap();
     let mut context = context(AccountAffinity::Strict);

@@ -682,6 +682,10 @@ impl CodexCredentialSelector {
             } else {
                 None
             };
+            // Token 记录承担管理和计数，只有显式指定才覆盖普通会话选号
+            let manual_target = token_snapshot
+                .as_ref()
+                .filter(|binding| binding.manual_target());
             let token_request_state = if let (Some(key), Some(_)) = (token_key.as_ref(), token_rule)
             {
                 Some(
@@ -702,10 +706,11 @@ impl CodexCredentialSelector {
             };
             // 手工操作暂停本轮；已有轮次的不匹配结果不能被后续配置变化复活
             let rule = token_rule.filter(|_| {
-                token_snapshot.is_none()
-                    || token_request_state
-                        .as_ref()
-                        .is_none_or(|state| !state.paused && state.eligible != Some(false))
+                manual_target.is_none()
+                    && (token_snapshot.is_none()
+                        || token_request_state
+                            .as_ref()
+                            .is_none_or(|state| !state.paused && state.eligible != Some(false)))
             });
             let round_eligible =
                 rule.zip(token_request_state.as_ref())
@@ -724,7 +729,8 @@ impl CodexCredentialSelector {
                     .flatten()
             });
             let prior_matches_round = token_request_state.as_ref().is_some_and(|state| {
-                token_snapshot.is_some()
+                manual_target.is_none()
+                    && token_snapshot.is_some()
                     && !state.paused
                     && request
                         .attempt
@@ -781,11 +787,26 @@ impl CodexCredentialSelector {
                     CredentialSelectionError::NoEligibleCredential,
                 )));
             }
-            if binding_snapshot
+            // 已有 Key 指定或自动切换优先于更早挂起的单会话调整
+            // 续接、重试与后代跟随保留旧会话，不能提前消费会话指令
+            let safe_chain = prior_rule_admission.is_none()
+                && request.attempt.attempt_index().get() == 1
+                && request.attempt.continuation_attempt() == ContinuationAttempt::None
+                && !follow_only
+                && pinned_account.is_none()
+                && matches!(
+                    request.attempt.recovery_stage(),
+                    gateway_core::engine::recovery::AccountRecoveryStage::Initial
+                );
+            let token_selection = token_key.is_some() && safe_chain && !defer_token_directive;
+            let manual_preference = manual_target.filter(|_| token_selection);
+            let session_pending = binding_snapshot
                 .as_ref()
-                .is_some_and(|binding| binding.directive().is_some())
-                && continuation_account.is_some()
-            {
+                .filter(|binding| binding.directive().is_some());
+            let defer_session = session_pending.is_some() && token_key.is_some() && !safe_chain;
+            let session_directive = session_pending
+                .filter(|_| !defer_session && manual_preference.is_none() && rule_target.is_none());
+            if session_directive.is_some() && continuation_account.is_some() {
                 return Err(CredentialSelectionError::ContinuationOwnerChanged);
             }
             let normal_admission = matches!(
@@ -794,7 +815,7 @@ impl CodexCredentialSelector {
             ) || follow_only;
             let binding = binding_snapshot
                 .as_ref()
-                .filter(|binding| normal_admission && binding.directive().is_none())
+                .filter(|_| normal_admission && session_directive.is_none())
                 .cloned();
             // 非严格模式的续写可以归属分流账号；严格绑定迁移后才拒绝旧 owner
             if affinity_mode == AccountAffinity::Strict
@@ -806,18 +827,6 @@ impl CodexCredentialSelector {
                 // 旧账号的增量状态不能把已迁移的会话拉回去，交回客户端完整历史重放
                 return Err(CredentialSelectionError::ContinuationOwnerChanged);
             }
-            // 只有安全新链可以迁移主绑定；恢复轮询、保底和旧 owner 不改写用户偏好
-            let token_selection = token_key.is_some()
-                && prior_rule_admission.is_none()
-                && !defer_token_directive
-                && request.attempt.attempt_index().get() == 1
-                && request.attempt.continuation_attempt() == ContinuationAttempt::None
-                && !follow_only
-                && pinned_account.is_none()
-                && matches!(
-                    request.attempt.recovery_stage(),
-                    gateway_core::engine::recovery::AccountRecoveryStage::Initial
-                );
             let force_full = std::mem::take(&mut refresh_candidates);
             // 可分流请求仍复核整个池；只有固定归属的等待者可以缩小读取范围
             let queued_account = waiting
@@ -836,18 +845,14 @@ impl CodexCredentialSelector {
                 })
                 .cloned();
             queued_binding = binding.clone();
-            let healthy_binding = token_snapshot
-                .as_ref()
-                .filter(|_| token_selection)
-                .or(binding.as_ref())
-                .filter(|_| {
-                    !defer_token_directive
-                        && token_snapshot
-                            .iter()
-                            .chain(binding_snapshot.iter())
-                            .all(|binding| binding.directive().is_none())
-                        && (token_key.is_none() || token_snapshot.is_some())
-                });
+            let healthy_binding = manual_preference.or(binding.as_ref()).filter(|_| {
+                !defer_token_directive
+                    && token_snapshot
+                        .iter()
+                        .chain(binding_snapshot.iter())
+                        .all(|binding| binding.directive().is_none())
+                    && (token_key.is_none() || token_snapshot.is_some())
+            });
             let (projection, projection_fill) = match (projection_key.as_ref(), healthy_binding) {
                 (Some(key), Some(_))
                     if !force_full && queued_account.is_none() && rule_target.is_none() =>
@@ -907,25 +912,26 @@ impl CodexCredentialSelector {
                     .collect::<Vec<_>>();
                 self.repository.list_for_accounts(&ids).await?
             };
-            let token_unavailable = token_snapshot.as_ref().is_some_and(|binding| {
-                self.primary_migration_reason(
-                    request.attempt,
-                    binding.account_id(),
-                    accounts
-                        .iter()
-                        .find(|account| account.id() == binding.account_id()),
-                )
-                .is_some()
+            // 普通管理记录只在账号失效时更新，不因不同会话选到不同账号而逐次回查旧账号
+            let stale_token = token_snapshot.as_ref().filter(|binding| {
+                token_selection
+                    && manual_target.is_none()
+                    && binding.directive().is_none()
+                    && (single_target.is_none() || disabled_target)
+                    && self
+                        .primary_migration_reason(
+                            request.attempt,
+                            binding.account_id(),
+                            accounts
+                                .iter()
+                                .find(|account| account.id() == binding.account_id()),
+                        )
+                        .is_some()
             });
             let token_directive = token_snapshot
                 .as_ref()
                 .filter(|_| token_selection)
                 .and_then(ProviderSessionBinding::directive);
-            let token_primary = token_snapshot.as_ref().filter(|binding| {
-                (token_selection || defer_token_directive)
-                    && !token_unavailable
-                    && (binding.directive().is_none() || defer_token_directive)
-            });
             let image_primary = binding
                 .as_ref()
                 .filter(|_| {
@@ -1228,7 +1234,11 @@ impl CodexCredentialSelector {
                 && pinned_account.is_none()
                 && queued_account.is_none()
                 && binding_snapshot.is_none()
-                && token_snapshot.is_none();
+                && manual_target.is_none()
+                && rule_target.is_none()
+                && token_snapshot
+                    .as_ref()
+                    .is_none_or(|binding| binding.directive().is_none());
             let scheduling = if queue_replay_probe {
                 self.leases
                     .load_state_for_replay(&account_ids, concurrency_pool)
@@ -1317,7 +1327,7 @@ impl CodexCredentialSelector {
                     .publish(key.clone(), projection_started, &candidates);
             }
             drop(projection_fill);
-            let mut affinity = token_primary
+            let mut affinity = manual_preference
                 .or(binding.as_ref())
                 .filter(|_| affinity_mode != AccountAffinity::Relaxed)
                 .map_or_else(AffinitySelection::default, |binding| {
@@ -1354,7 +1364,7 @@ impl CodexCredentialSelector {
                         .map(|candidate| candidate.account.id().clone()),
                 );
             }
-            if let Some(pending) = binding_snapshot.as_ref() {
+            if let Some(pending) = session_directive {
                 match pending.directive() {
                     Some(gateway_core::provider_ports::SessionBindingDirective::Reassign) => {
                         excluded.insert(pending.account_id().clone());
@@ -1517,7 +1527,8 @@ impl CodexCredentialSelector {
                 }
                 let preferred_wait = preferred.as_ref().filter(|account| {
                     !diagnostic
-                        && ((affinity_mode == AccountAffinity::Strict && token_primary.is_none())
+                        && ((affinity_mode == AccountAffinity::Strict
+                            && manual_preference.is_none())
                             || pinned_account.is_some())
                         && queue_policy.max_waiting > 0
                         && wait_candidates.contains(account)
@@ -1529,7 +1540,8 @@ impl CodexCredentialSelector {
                 // 只约束内置调度；插件的显式选号保留原裁决和完整候选
                 // 首次绑定由任意会话请求原子认领；后代只在已有绑定时限制为跟随当前账号
                 let selection = if ((follow_only && binding.is_some())
-                    || ((affinity_mode == AccountAffinity::Preferred || token_primary.is_some())
+                    || ((affinity_mode == AccountAffinity::Preferred
+                        || manual_preference.is_some())
                         && affinity.preferred_account().is_some()))
                     && selection.is_none_or(|selection| !selection.is_policy_choice())
                 {
@@ -1692,8 +1704,8 @@ impl CodexCredentialSelector {
                     return Err(CredentialSelectionError::NoEligibleCredential);
                 }
                 // 管理员挂起指令属于发送边界，插件的显式选号也不能绕过
-                if binding_snapshot
-                    .iter()
+                if session_directive
+                    .into_iter()
                     .chain(token_snapshot.iter().filter(|_| token_selection))
                     .any(|binding| match binding.directive() {
                         Some(gateway_core::provider_ports::SessionBindingDirective::Reassign) => {
@@ -1822,6 +1834,22 @@ impl CodexCredentialSelector {
                                 continue 'capacity;
                             }
                         }
+                        let migration_reason = if let Some(primary) =
+                            stale_token.filter(|binding| {
+                                regular_account
+                                    && token_selection
+                                    && request_switched.is_none()
+                                    && binding.account_id() != account.id()
+                            }) {
+                            self.current_primary_migration_reason(request.attempt, primary)
+                                .await?
+                        } else {
+                            None
+                        };
+                        let token_account = token_snapshot
+                            .as_ref()
+                            .filter(|_| migration_reason.is_none() && token_directive.is_none())
+                            .map_or(account.id(), ProviderSessionBinding::account_id);
                         let rule_admitted = if token_rule.is_some()
                             && prior_rule_admission.is_some()
                         {
@@ -1867,19 +1895,8 @@ impl CodexCredentialSelector {
                                 }
                             } else if switched {
                                 &rule.target_account
-                            } else if let Some(primary) = token_snapshot.as_ref() {
-                                if request_switched.is_none()
-                                    && token_selection
-                                    && primary.account_id() != account.id()
-                                    && self
-                                        .current_primary_migration_reason(request.attempt, primary)
-                                        .await?
-                                        .is_some()
-                                {
-                                    account.id()
-                                } else {
-                                    primary.account_id()
-                                }
+                            } else if token_snapshot.is_some() {
+                                token_account
                             } else {
                                 image_primary_to_keep.unwrap_or_else(|| account.id())
                             };
@@ -1905,6 +1922,7 @@ impl CodexCredentialSelector {
                             if let Some(session_key) = binding_key.filter(|_| {
                                 regular_account
                                     && normal_admission
+                                    && !defer_session
                                     && !(state.latched && request_switched == Some(false))
                             }) {
                                 let session_account = if switched {
@@ -1994,7 +2012,8 @@ impl CodexCredentialSelector {
                                 claims.push(ProviderSessionClaim {
                                     key,
                                     expected: token_snapshot.as_ref(),
-                                    account: account.id(),
+                                    // 同一 Key 下的新会话也推进游标，不用本次分配覆盖 Key 的管理记录
+                                    account: token_account,
                                     ttl: policy.openai_session_affinity_ttl(),
                                 });
                             }
@@ -2038,8 +2057,7 @@ impl CodexCredentialSelector {
                         } else {
                             false
                         };
-                        // Token 主绑定先认领，冲突者释放租约重读，不能让不同窗口各发各的
-                        // 分流和恢复只续期已有偏好；缺失绑定不能由增量或保底认领
+                        // 先校验 Key 管理版本，冲突后重读指令，不把其他会话的分配当作本次偏好
                         if let Some(key) = token_key.as_ref().filter(|_| {
                             !round_robin_admitted
                                 && !rule_admitted
@@ -2049,31 +2067,11 @@ impl CodexCredentialSelector {
                                         .as_ref()
                                         .is_some_and(|binding| binding.directive().is_none()))
                         }) {
-                            let migration_reason = if token_selection && !defer_token_directive {
-                                if let Some(primary) = token_snapshot.as_ref().filter(|binding| {
-                                    binding.directive().is_none()
-                                        && binding.account_id() != account.id()
-                                }) {
-                                    self.current_primary_migration_reason(request.attempt, primary)
-                                        .await?
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            };
-                            let primary = token_snapshot
-                                .as_ref()
-                                .filter(|_| {
-                                    !token_selection
-                                        || (migration_reason.is_none() && token_directive.is_none())
-                                })
-                                .map_or(account.id(), ProviderSessionBinding::account_id);
                             if !self
                                 .admit_token(
                                     key,
                                     token_snapshot.as_ref(),
-                                    primary,
+                                    token_account,
                                     policy.openai_session_affinity_ttl(),
                                 )
                                 .await?
@@ -2106,16 +2104,18 @@ impl CodexCredentialSelector {
                             )
                             .await?;
                         }
+                        let assigned_by_key = manual_preference
+                            .is_some_and(|target| target.account_id() == account.id())
+                            || matches!(
+                                token_directive,
+                                Some(
+                                    gateway_core::provider_ports::SessionBindingDirective::Target { .. }
+                                )
+                            );
                         let session_migration_reason = if !rule_admitted
+                            && !assigned_by_key
                             && regular_account
-                            && request.attempt.attempt_index().get() == 1
-                            && request.attempt.continuation_attempt() == ContinuationAttempt::None
-                            && matches!(
-                                request.attempt.recovery_stage(),
-                                gateway_core::engine::recovery::AccountRecoveryStage::Initial
-                            )
-                            && !follow_only
-                            && pinned_account.is_none()
+                            && safe_chain
                             && affinity_mode == AccountAffinity::Preferred
                         {
                             if let Some(primary) = binding
@@ -2133,6 +2133,7 @@ impl CodexCredentialSelector {
                         if let Some(key) = binding_key.filter(|_| {
                             !round_robin_admitted
                                 && !rule_admitted
+                                && !defer_session
                                 && regular_account
                                 && (normal_admission
                                     || binding_snapshot
@@ -2148,7 +2149,8 @@ impl CodexCredentialSelector {
                                         binding
                                             .as_ref()
                                             .filter(|_| {
-                                                affinity_mode == AccountAffinity::Preferred
+                                                !assigned_by_key
+                                                    && affinity_mode == AccountAffinity::Preferred
                                                     && session_migration_reason.is_none()
                                             })
                                             .map(ProviderSessionBinding::account_id)

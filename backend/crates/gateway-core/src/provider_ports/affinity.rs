@@ -11,7 +11,7 @@ use std::{collections::BTreeSet, fmt, time::Duration};
 pub struct ProviderSessionAffinityKey(String);
 
 impl ProviderSessionAffinityKey {
-    /// 可信 New API Token 的稳定主绑定引用，供数据面与管理配置共用
+    /// 可信 New API Token 的管理与计数引用，不代表普通会话的账号偏好
     #[must_use]
     pub fn newapi_token_primary(caller: &crate::policy::CallerIdentity) -> Option<Self> {
         if !matches!(caller, crate::policy::CallerIdentity::NewApi { .. }) {
@@ -99,6 +99,7 @@ pub struct ProviderSessionBinding {
     account_id: ProviderAccountId,
     revision: String,
     directive: Option<SessionBindingDirective>,
+    manual_target: bool,
 }
 
 impl ProviderSessionBinding {
@@ -111,6 +112,17 @@ impl ProviderSessionBinding {
     #[must_use]
     pub const fn directive(&self) -> Option<&SessionBindingDirective> {
         self.directive.as_ref()
+    }
+
+    #[must_use]
+    pub const fn manual_target(&self) -> bool {
+        self.manual_target
+    }
+
+    #[must_use]
+    pub fn with_manual_target(mut self, manual_target: bool) -> Self {
+        self.manual_target = manual_target;
+        self
     }
 
     pub fn new(
@@ -127,6 +139,7 @@ impl ProviderSessionBinding {
             account_id,
             revision,
             directive: None,
+            manual_target: false,
         })
     }
 
@@ -246,7 +259,7 @@ pub trait ProviderSessionAffinityPort: Send + Sync {
         ttl: Duration,
     ) -> BoxFuture<'a, Result<Option<ProviderSessionBinding>, ProviderStoreError>>;
 
-    /// Token 主绑定首次认领时原子记录首账号，续期时保留本轮状态
+    /// Token 管理记录首次认领时原子记录首账号，续期时保留本轮状态
     fn compare_and_bind_token<'a>(
         &'a self,
         provider: &'a ProviderKind,

@@ -229,7 +229,7 @@ watch([timeRange, healthPoint], () => {
                   type="button"
                   class="block max-w-full cursor-pointer truncate rounded-z-sm border-0 bg-transparent p-0 text-left font-mono text-z-sm leading-none font-bold text-z-primary-text outline-none hover:underline focus-visible:ring-2 focus-visible:ring-z-control-outline"
                   :title="row.callerTokenName || row.callerIdentity.tokenId"
-                  :aria-label="`调整 ${row.callerTokenName || row.callerIdentity.tokenId} 的会话亲和`"
+                  :aria-label="`指定 ${row.callerTokenName || row.callerIdentity.tokenId} 的 Key 账号`"
                   @click="editAffinity(row)"
                 >
                   {{ row.callerTokenName || row.callerIdentity.tokenId }}

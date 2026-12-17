@@ -1,6 +1,6 @@
 import type { Ref } from 'vue'
 import type { Account, UsageListRecord } from '@/api'
-import type { AffinityOperation, AffinitySession } from '@/api/modules/affinity'
+import type { AffinityOperation, AffinitySession, BindingDirective } from '@/api/modules/affinity'
 import { computed, shallowRef, watch } from 'vue'
 import { getAccounts } from '@/api'
 import { applyAffinity, getAffinitySessions, previewAffinity } from '@/api/modules/affinity'
@@ -12,10 +12,13 @@ import { affinityTargetDisabled } from '@/utils/affinity'
 import { notification } from '@/utils/notification'
 import { errorMessage, generateRequestId } from '@/utils/operation'
 
+type KeyTargetAction = 'target' | 'clear'
+
 export function useUsageAffinity(record: Readonly<Ref<UsageListRecord | null>>, open: Ref<boolean>) {
   const binding = shallowRef<AffinitySession | null>(null)
   const accounts = shallowRef<Account[]>([])
   const targetAccount = shallowRef<string>()
+  const action = shallowRef<KeyTargetAction>('target')
   const operation = shallowRef<AffinityOperation | null>(null)
   const saveError = shallowRef('')
   const bindingQuery = useRequestState()
@@ -33,8 +36,31 @@ export function useUsageAffinity(record: Readonly<Ref<UsageListRecord | null>>, 
     value: account.id,
     disabled: affinityTargetDisabled(account),
   })))
-  const canSave = computed(() => binding.value && targetAccount.value && !rejected.value
-    && !bindingQuery.loading.value && !accountQuery.loading.value && !mutation.loading.value)
+  const canSave = computed(() => binding.value !== null
+    && !rejected.value
+    && !bindingQuery.loading.value
+    && !accountQuery.loading.value
+    && !mutation.loading.value
+    && (action.value !== 'target' || !!targetAccount.value))
+  const canCancelTarget = computed(() => binding.value !== null
+    && (binding.value.manualTarget === true || binding.value.directive !== null))
+  const directive = computed<BindingDirective>(() => action.value === 'target'
+    ? { action: 'target', accountId: targetAccount.value ?? '' }
+    : { action: 'clear' })
+  const title = computed(() => binding.value?.manualTarget ? '更改 Key 指定账号' : '指定 Key 账号')
+  const currentLabel = computed(() => {
+    const current = binding.value
+    if (!current)
+      return ''
+    if (current.directive) {
+      return current.directive.action === 'target'
+        ? `待指定 ${accountLabel(current.directive.accountId)}`
+        : '待执行调整'
+    }
+    if (current.manualTarget)
+      return `手动指定 ${accountLabel(current.accountId)}`
+    return '自动调度'
+  })
 
   function accountLabel(id: string) {
     const account = accounts.value.find(account => account.id === id)
@@ -71,6 +97,7 @@ export function useUsageAffinity(record: Readonly<Ref<UsageListRecord | null>>, 
     accounts.value = []
     targetAccount.value = undefined
     operation.value = null
+    action.value = 'target'
     saveError.value = ''
     accountQuery.invalidate()
     const requestId = bindingQuery.start()
@@ -80,8 +107,14 @@ export function useUsageAffinity(record: Readonly<Ref<UsageListRecord | null>>, 
       if (caller?.mode !== 'newApi' || !provider)
         return
       let cursor: string | undefined
+      const seen = new Set<string>()
       do {
-        // 以稳定调用方身份定位主绑定，历史请求及临时分流账号不能缩小该范围
+        if (cursor) {
+          if (seen.has(cursor))
+            return
+          seen.add(cursor)
+        }
+        // 以稳定调用方身份定位 Key 管理记录，历史请求及临时分流账号不能缩小该范围
         const page = await getAffinitySessions({
           bindingScope: 'token',
           mode: 'newApi',
@@ -107,15 +140,14 @@ export function useUsageAffinity(record: Readonly<Ref<UsageListRecord | null>>, 
 
   async function save() {
     const session = binding.value
-    const accountId = targetAccount.value
-    if (!canSave.value || !session || !accountId)
+    if (!canSave.value || !session)
       return
     saveError.value = ''
     await mutation.run(async () => {
       if (!operation.value) {
         operation.value = await previewAffinity({
           operationId: generateRequestId(),
-          directive: { action: 'target', accountId },
+          directive: directive.value,
           selection: [
             { provider: session.provider, reference: session.reference, revision: session.revision },
           ],
@@ -130,16 +162,30 @@ export function useUsageAffinity(record: Readonly<Ref<UsageListRecord | null>>, 
       operation.value = await applyAffinity({ operationId: operation.value.plan.operationId })
       const applied = result.value
       if (applied?.status === 'applied' && applied.auditRecorded) {
-        notification.success({ message: '绑定调整已保存，后续符合条件的新请求生效' })
+        notification.success({
+          message: operation.value.plan.directive.action === 'clear'
+            ? '已取消指定，新请求恢复自动调度，已有会话保持当前绑定，本轮切换规则暂停'
+            : '已指定，后续符合条件的新请求优先使用该账号，本轮切换规则暂停',
+        })
         open.value = false
         return
       }
       saveError.value = applied?.status === 'applied'
-        ? '绑定调整已保存，操作记录待补写，请重试保存'
+        ? '调整已保存，操作记录待补写，请重试保存'
         : `${applied?.message || '未收到操作结果，请重试保存'}${applied && !applied.auditRecorded
           ? '（操作记录待补写，请重试保存）'
           : ''}`
     })
+  }
+
+  function setAction(next: KeyTargetAction) {
+    if (mutation.loading.value || operation.value)
+      return
+    action.value = next
+    if (next !== 'target')
+      targetAccount.value = undefined
+    operation.value = null
+    saveError.value = ''
   }
 
   watch([
@@ -158,11 +204,15 @@ export function useUsageAffinity(record: Readonly<Ref<UsageListRecord | null>>, 
   return {
     binding,
     targetAccount,
+    action,
     operation,
     saveError,
     rejected,
     accountOptions,
     canSave,
+    canCancelTarget,
+    title,
+    currentLabel,
     accountLabel,
     loading: bindingQuery.loading,
     error: bindingQuery.error,
@@ -172,5 +222,6 @@ export function useUsageAffinity(record: Readonly<Ref<UsageListRecord | null>>, 
     loadBinding,
     loadAccounts,
     save,
+    setAction,
   }
 }

@@ -202,6 +202,7 @@ fn session(provider: &str, reference: &str) -> AffinitySession {
         last_admission_at: Utc::now(),
         expires_at: Utc::now() + Duration::hours(1),
         active: false,
+        manual_target: false,
     }
 }
 fn fixture() -> (Arc<Stores>, AffinityService) {
@@ -545,48 +546,76 @@ fn scope_filter_distinguishes_token_primary_and_legacy_session_observations() {
 }
 
 #[tokio::test]
-async fn newapi_session_operations_are_rejected_but_token_primary_can_be_managed() {
-    use gateway_core::provider_ports::ProviderAffinityScope;
+async fn newapi_session_operations_follow_token_manual_target_but_token_primary_can_be_managed() {
+    use gateway_core::provider_ports::{ProviderAffinityScope, ProviderSessionAffinityKey};
     let (stores, service) = fixture();
-    for scope in [ProviderAffinityScope::Session, ProviderAffinityScope::Token] {
-        {
-            let mut sessions = stores.sessions.lock().unwrap();
-            let item = sessions.get_mut("openai:same").unwrap();
-            item.observation.caller = CallerIdentity::NewApi {
-                source_id: "source".into(),
-                user_id: "1".into(),
-                token_id: "2".into(),
-            };
-            item.observation.binding_scope = scope;
-        }
+    let caller = CallerIdentity::NewApi {
+        source_id: "source".into(),
+        user_id: "1".into(),
+        token_id: "2".into(),
+    };
+    let token_reference = ProviderSessionAffinityKey::newapi_token_primary(&caller)
+        .unwrap()
+        .expose_to_store()
+        .to_owned();
+    {
+        let mut sessions = stores.sessions.lock().unwrap();
+        let item = sessions.get_mut("openai:same").unwrap();
+        item.observation.caller = caller.clone();
+        item.observation.binding_scope = ProviderAffinityScope::Session;
+        let mut token = item.clone();
+        token.reference = token_reference.clone();
+        token.observation.binding_scope = ProviderAffinityScope::Token;
+        token.manual_target = false;
+        sessions.insert(format!("openai:{token_reference}"), token);
+    }
+    for manual_target in [false, true] {
+        stores
+            .sessions
+            .lock()
+            .unwrap()
+            .get_mut(&format!("openai:{token_reference}"))
+            .unwrap()
+            .manual_target = manual_target;
         let op = preview(
             &service,
             &[("openai", "same")],
             SessionBindingDirective::Clear,
         )
         .await;
-        assert_eq!(
-            op.plan.items[0].rejection.is_some(),
-            scope == ProviderAffinityScope::Session
-        );
+        assert_eq!(op.plan.items[0].rejection.is_some(), manual_target);
         let result = service
             .apply(&context(), &op.plan.operation_id)
             .await
             .unwrap();
         assert_eq!(
             result.results["openai:same"].status,
-            if scope == ProviderAffinityScope::Session {
-                "rejected"
-            } else {
-                "applied"
-            }
+            if manual_target { "rejected" } else { "applied" }
         );
     }
-    assert_eq!(stores.mutations.load(Ordering::SeqCst), 1);
+    let token_op = preview(
+        &service,
+        &[("openai", &token_reference)],
+        SessionBindingDirective::Target {
+            account_id: "acct_b".into(),
+        },
+    )
+    .await;
+    assert!(token_op.plan.items[0].rejection.is_none());
+    assert_eq!(
+        service
+            .apply(&context(), &token_op.plan.operation_id)
+            .await
+            .unwrap()
+            .results[&format!("openai:{token_reference}")]
+            .status,
+        "applied"
+    );
+    assert_eq!(stores.mutations.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
-async fn token_status_filters_separate_recent_routing_from_pending_changes() {
+async fn token_status_filters_require_manual_target_and_pending_changes() {
     use gateway_core::provider_ports::ProviderAffinityScope;
     let (_, service) = fixture();
     let query = |value: &str| AffinityQuery {
@@ -595,6 +624,10 @@ async fn token_status_filters_separate_recent_routing_from_pending_changes() {
     };
     let mut item = session("openai", "routing-status");
     item.observation.binding_scope = ProviderAffinityScope::Token;
+    // 未手动指定时记录账号不代表当前偏好，不参与 primary/spillover 误导显示
+    assert!(!query("primary").matches(&item));
+    assert!(!query("spillover").matches(&item));
+    item.manual_target = true;
     assert!(query("primary").matches(&item));
     assert!(!query("spillover").matches(&item));
     service.list(&query("primary")).await.unwrap();
@@ -609,4 +642,48 @@ async fn token_status_filters_separate_recent_routing_from_pending_changes() {
     item.directive = None;
     item.observation.binding_scope = ProviderAffinityScope::Session;
     assert!(!query("spillover").matches(&item));
+}
+
+#[test]
+fn affinity_session_manual_target_defaults_false_and_omits_false_on_serialization() {
+    let item = session("openai", "manual-serialization");
+    assert!(!item.manual_target);
+    let mut value = serde_json::to_value(&item).unwrap();
+    assert!(value.get("manualTarget").is_none());
+    value
+        .as_object_mut()
+        .unwrap()
+        .insert("manualTarget".into(), true.into());
+    let restored: AffinitySession = serde_json::from_value(value.clone()).unwrap();
+    assert!(restored.manual_target);
+    assert_eq!(
+        serde_json::to_value(&restored).unwrap()["manualTarget"],
+        true
+    );
+    value.as_object_mut().unwrap().remove("manualTarget");
+    let legacy: AffinitySession = serde_json::from_value(value).unwrap();
+    assert!(!legacy.manual_target);
+}
+
+#[test]
+fn affinity_plan_and_legacy_snapshot_deserialize_missing_manual_target() {
+    let item = session("openai", "legacy-snapshot");
+    let plan = AffinityPlan {
+        operation_id: uuid::Uuid::new_v4().to_string(),
+        directive: SessionBindingDirective::Clear,
+        items: vec![AffinityPlanItem {
+            session: item,
+            next_revision: "b".repeat(32),
+            rejection: None,
+        }],
+        created_at: Utc::now(),
+        expires_at: Utc::now() + Duration::minutes(15),
+    };
+    let mut value = serde_json::to_value(&plan).unwrap();
+    assert!(value["items"][0]["session"].get("manualTarget").is_none());
+    let restored: AffinityPlan = serde_json::from_value(value.clone()).unwrap();
+    assert!(!restored.items[0].session.manual_target);
+    value["items"][0]["session"]["manualTarget"] = true.into();
+    let restored: AffinityPlan = serde_json::from_value(value).unwrap();
+    assert!(restored.items[0].session.manual_target);
 }

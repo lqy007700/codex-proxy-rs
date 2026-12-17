@@ -96,6 +96,7 @@ impl AffinityBindingStore for NamedBindings {
                     last_admission_at: now,
                     expires_at: now + chrono::Duration::hours(1),
                     active: false,
+                    manual_target: index == 0,
                 })
                 .collect(),
             next_cursor: Some("next-page".into()),
@@ -272,9 +273,14 @@ async fn affinity_list_projects_optional_name_outside_strict_observation_and_kee
     assert_eq!(page["nextCursor"], "next-page");
     assert_eq!(page["items"][0]["tokenName"], "开发用 Key");
     assert!(page["items"][1]["tokenName"].is_null());
-    for item in page["items"].as_array().unwrap() {
+    for (index, item) in page["items"].as_array().unwrap().iter().enumerate() {
         assert!(item["observation"].get("tokenName").is_none());
         assert_eq!(item["accountId"], "acct_primary");
+        if index == 0 {
+            assert_eq!(item["manualTarget"], true);
+        } else {
+            assert!(item.get("manualTarget").is_none());
+        }
         assert_eq!(item["observation"]["actualAccountId"], "acct_recent");
         assert!(item["lastAdmissionAtDisplay"].is_string());
         assert!(item["expiresAtDisplay"].is_string());

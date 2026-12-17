@@ -118,6 +118,12 @@ struct BindingRecord {
     revision: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     directive: Option<gateway_core::provider_ports::SessionBindingDirective>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    manual_target: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl BindingRecord {
@@ -126,6 +132,7 @@ impl BindingRecord {
             account_id: binding.account_id().as_str().to_owned(),
             revision: binding.revision().to_owned(),
             directive: binding.directive().cloned(),
+            manual_target: binding.manual_target(),
         })
         .map_err(|_| provider_invalid("encode provider session binding"))
     }
@@ -137,6 +144,7 @@ impl BindingRecord {
             .map_err(|_| provider_invalid("decode provider session binding account"))?;
         ProviderSessionBinding::new(account, record.revision)
             .map(|binding| binding.with_directive(record.directive))
+            .map(|binding| binding.with_manual_target(record.manual_target))
     }
 }
 
@@ -176,7 +184,7 @@ impl RedisProviderSessionAffinityRepository {
             .map(BindingRecord::encode)
             .transpose()?
             .unwrap_or_default();
-        let binding = next_binding(expected, account)?;
+        let binding = next_binding(expected, account, token)?;
         let applied = redis::Script::new(COMPARE_AND_BIND_SCRIPT)
             .key(self.key(provider, key)?)
             .arg(expected_raw)
@@ -357,7 +365,8 @@ impl ProviderSessionAffinityPort for RedisProviderSessionAffinityRepository {
                 .arg(admission.cursor.wrapping_add(1))
                 .arg(CURSOR_TTL_MILLIS);
             for claim in admission.claims {
-                let binding = next_binding(claim.expected, claim.account)?;
+                let token_claim = admission.token_key == Some(claim.key);
+                let binding = next_binding(claim.expected, claim.account, token_claim)?;
                 invocation
                     .key(self.key(provider, claim.key)?)
                     .arg(
@@ -369,11 +378,7 @@ impl ProviderSessionAffinityPort for RedisProviderSessionAffinityRepository {
                     )
                     .arg(BindingRecord::encode(&binding)?)
                     .arg(session_affinity_ttl_millis(claim.ttl)?)
-                    .arg(if admission.token_key == Some(claim.key) {
-                        "1"
-                    } else {
-                        "0"
-                    })
+                    .arg(if token_claim { "1" } else { "0" })
                     .arg(claim.account.as_str())
                     .arg(binding.revision());
             }
@@ -575,7 +580,11 @@ return (redis.call('GET', KEYS[1]) or '') == ARGV[1]
                             .cloned()
                             .ok_or_else(|| provider_invalid("preserve token directive"))?
                     } else {
-                        next_binding(claim.expected, claim.account)?
+                        next_binding(
+                            claim.expected,
+                            claim.account,
+                            claim.key == admission.token_key,
+                        )?
                     };
                 invocation
                     .key(self.key(provider, claim.key)?)
@@ -854,6 +863,7 @@ return {binding, metadata, tostring(ttl), tostring(tonumber(time[1])*1000+math.f
             last_admission_at: datetime(record.last_admission_ms)?,
             expires_at: datetime(now.saturating_add(ttl))?,
             active,
+            manual_target: binding.manual_target(),
         }))
     }
 
@@ -889,10 +899,40 @@ return {binding, metadata, tostring(ttl), tostring(tonumber(time[1])*1000+math.f
         let account = ProviderAccountId::new(&session.account_id).map_err(admin_unavailable)?;
         let expected = ProviderSessionBinding::new(account.clone(), session.revision.clone())
             .map_err(admin_unavailable)?
-            .with_directive(session.directive.clone());
-        let replacement = ProviderSessionBinding::new(account, item.next_revision.clone())
-            .map_err(admin_unavailable)?
-            .with_directive(Some(plan.directive.clone()));
+            .with_directive(session.directive.clone())
+            .with_manual_target(session.manual_target);
+        let token_key = ProviderSessionAffinityKey::newapi_token_primary(session.caller());
+        let newapi_token = token_key.is_some()
+            && session.observation.binding_scope
+                == gateway_core::provider_ports::ProviderAffinityScope::Token;
+        // New API Token 指定和取消直接更新管理记录；旧 reassign 仍是一次性指令
+        let (replacement_account, replacement_directive, manual_target) = if newapi_token {
+            match &plan.directive {
+                gateway_core::provider_ports::SessionBindingDirective::Target { account_id } => (
+                    ProviderAccountId::new(account_id.clone()).map_err(admin_unavailable)?,
+                    None,
+                    true,
+                ),
+                gateway_core::provider_ports::SessionBindingDirective::Clear => {
+                    (account, None, false)
+                }
+                // 旧 Token reassign 保留一次性指令语义
+                gateway_core::provider_ports::SessionBindingDirective::Reassign => {
+                    (account, Some(plan.directive.clone()), false)
+                }
+            }
+        } else {
+            (account, Some(plan.directive.clone()), false)
+        };
+        let replacement =
+            ProviderSessionBinding::new(replacement_account, item.next_revision.clone())
+                .map_err(admin_unavailable)?
+                .with_directive(replacement_directive)
+                .with_manual_target(manual_target);
+        let guarded_token = token_key.as_ref().filter(|_| !newapi_token);
+        let token_binding_key = self
+            .key(&provider, guarded_token.unwrap_or(&key))
+            .map_err(admin_unavailable)?;
         let result = |status: &str, message: &str| {
             serde_json::to_string(&AffinityItemResult {
                 provider: session.provider.clone(),
@@ -909,6 +949,13 @@ if previous then return previous end
 local time=redis.call('TIME')
 local now=tonumber(time[1])*1000+math.floor(tonumber(time[2])/1000)
 if now >= tonumber(ARGV[6]) then redis.call('SET', KEYS[2], ARGV[7], 'EX', 2592000); return ARGV[7] end
+if ARGV[10] == '1' then
+  local token=redis.call('GET', KEYS[3])
+  if token and cjson.decode(token).manualTarget == true then
+    redis.call('SET', KEYS[2], ARGV[11], 'EX', 2592000)
+    return ARGV[11]
+  end
+end
 local current=redis.call('GET', KEYS[1])
 local result=ARGV[4]
 local ttl=redis.call('PTTL', KEYS[1])
@@ -926,14 +973,16 @@ elseif ttl > 0 and current == ARGV[1] then
 end
 redis.call('SET', KEYS[2], result, 'EX', 2592000)
 return result
-"#).key(self.key(&provider, &key).map_err(admin_unavailable)?).key(self.operation_key(plan, item))
+"#).key(self.key(&provider, &key).map_err(admin_unavailable)?).key(self.operation_key(plan, item)).key(token_binding_key)
             .arg(BindingRecord::encode(&expected).map_err(admin_unavailable)?).arg(BindingRecord::encode(&replacement).map_err(admin_unavailable)?)
             .arg(result("applied", "已更新，将在下一次安全选号时生效；原生续接不迁移账号")?)
             .arg(result("conflict", "绑定已变化或过期，请重新预览")?)
             .arg(rejection.map(|reason| result("rejected", reason)).transpose()?.unwrap_or_default())
             .arg(plan.expires_at.timestamp_millis()).arg(result("rejected", "预览已过期，未执行此项")?)
-            .arg(if session.observation.binding_scope == gateway_core::provider_ports::ProviderAffinityScope::Token && matches!(session.observation.caller, gateway_core::policy::CallerIdentity::NewApi { .. }) && provider.as_str() == "openai" { "1" } else { "0" })
+            .arg(if newapi_token && provider.as_str() == "openai" { "1" } else { "0" })
             .arg(expected.revision())
+            .arg(if guarded_token.is_some() { "1" } else { "0" })
+            .arg(result("rejected", "该 Token 已手动指定目标账号，请先取消指定后再调整会话")?)
             .invoke_async(&mut self.connection.clone()).await.map_err(admin_unavailable)?;
         serde_json::from_str(&raw).map_err(admin_unavailable)
     }
@@ -954,17 +1003,32 @@ impl RedisProviderSessionAffinityRepository {
     }
 }
 
-/// 同账号无指令时只续期；首次认领、换号和消费指令共同生成新版本
+/// 同账号无指令时只续期并保留手动指定；首次认领、换号和消费指令共同生成新版本
 fn next_binding(
     expected: Option<&ProviderSessionBinding>,
     account: &ProviderAccountId,
+    token: bool,
 ) -> Result<ProviderSessionBinding, ProviderStoreError> {
+    // 旧 Token 待执行的目标指令只有在目标匹配并消耗时才升级为手动指定
+    let legacy_target = token
+        && matches!(
+            expected.and_then(ProviderSessionBinding::directive),
+            Some(gateway_core::provider_ports::SessionBindingDirective::Target { account_id })
+                if account_id == account.as_str()
+        );
     match expected
         .filter(|binding| binding.account_id() == account && binding.directive().is_none())
     {
-        Some(binding) => Ok(binding.clone()),
-        None => {
-            ProviderSessionBinding::new(account.clone(), uuid::Uuid::new_v4().simple().to_string())
-        }
+        Some(binding) => Ok(if token {
+            binding.clone()
+        } else {
+            // 手动标志只属于 Token 管理记录，会话续期不能继承
+            binding.clone().with_manual_target(false)
+        }),
+        None => Ok(ProviderSessionBinding::new(
+            account.clone(),
+            uuid::Uuid::new_v4().simple().to_string(),
+        )?
+        .with_manual_target(legacy_target)),
     }
 }

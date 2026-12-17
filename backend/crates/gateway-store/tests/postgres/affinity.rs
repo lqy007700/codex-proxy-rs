@@ -188,6 +188,7 @@ fn plan() -> AffinityPlan {
                 last_admission_at: now,
                 expires_at: now + Duration::hours(1),
                 active: false,
+                manual_target: false,
             },
             next_revision: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
             rejection: None,
