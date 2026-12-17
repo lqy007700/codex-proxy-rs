@@ -569,6 +569,303 @@ async fn api_key_session_reset_supports_plain_string_input_and_incremental_reque
     );
 }
 
+fn rebuild_unknown() -> ResponseTemplate {
+    ResponseTemplate::new(409).set_body_json(json!({
+        "error": {
+            "code": "rebuild_outcome_unknown",
+            "type": "invalid_request_error",
+            "message": "当前会话暂不可用，可以尝试新开会话。",
+        }
+    }))
+}
+
+fn rebuild_history() -> Value {
+    let mut body = mixed_history();
+    let session = "01a27831-3503-7502-963b-2331521e8572";
+    body["session_id"] = json!(session);
+    body["thread_id"] = json!(session);
+    body["prompt_cache_key"] = json!(session);
+    body
+}
+
+async fn rebuild_provider(server: &MockServer) -> Arc<CodexProvider> {
+    let accounts = Arc::new(MemoryAccountStore::default());
+    accounts
+        .seed_api_key(
+            "acct_provider_contract",
+            server.uri(),
+            provider_openai::credential::ResponsesTransport::Http,
+        )
+        .await;
+    with_cache(
+        provider_with_base_url(&accounts, server.uri()),
+        Arc::new(HistoryCache::default()),
+    )
+}
+
+#[tokio::test]
+async fn api_key_session_reset_recovers_unknown_rebuild_after_reset_and_transient_retry() {
+    let server = MockServer::start().await;
+    let calls = AtomicUsize::new(0);
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(
+            move |_: &wiremock::Request| match calls.fetch_add(1, Ordering::SeqCst) {
+                0 => session_unavailable_409("当前会话不可用"),
+                1 => ResponseTemplate::new(503).set_body_json(json!({
+                    "error": {"type":"server_error", "message":"temporarily unavailable"}
+                })),
+                2 => rebuild_unknown(),
+                _ => ResponseTemplate::new(200)
+                    .set_body_raw(CAPTURE_COMPLETED_SSE, "text/event-stream"),
+            },
+        )
+        .expect(5)
+        .mount(&server)
+        .await;
+    let provider = rebuild_provider(&server).await;
+    let operation = session_operation(rebuild_history(), None);
+    let events = run_session_reset(provider.clone(), operation.clone(), true, false)
+        .await
+        .expect("one client request should recover transparently");
+    // 原生 Responses 直接交付 wire，客户端只能看到最后一次成功响应
+    let delivered: Vec<_> = events
+        .iter()
+        .filter_map(ProviderEvent::wire_event)
+        .collect();
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].data()["type"], "response.completed");
+    assert_eq!(delivered[0].data()["response"]["id"], "resp_scope_capture");
+    run_session_reset(provider, operation, true, false)
+        .await
+        .expect("next turn should reuse the new session");
+    let requests = server.received_requests().await.unwrap();
+    let sessions: Vec<_> = requests
+        .iter()
+        .map(|r| header_value(r, "session-id").unwrap())
+        .collect();
+    assert_ne!(sessions[0], sessions[1]);
+    assert_eq!(sessions[1], sessions[2]);
+    assert_ne!(sessions[2], sessions[3]);
+    assert_ne!(sessions[0], sessions[3]);
+    assert_eq!(sessions[3], sessions[4]);
+    let previous = captured_request_body(&requests[2]);
+    let rebuilt = captured_request_body(&requests[3]);
+    assert_ne!(previous["prompt_cache_key"], rebuilt["prompt_cache_key"]);
+    assert_eq!(previous["input"], rebuilt["input"]);
+    assert_eq!(
+        rebuilt["input"],
+        captured_request_body(&requests[4])["input"]
+    );
+    assert!(
+        rebuilt["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["type"] != "reasoning")
+    );
+    assert_eq!(rebuilt["tools"], previous["tools"]);
+    assert!(rebuilt["client_metadata"]["x-codex-turn-state"].is_null());
+}
+
+#[tokio::test]
+async fn api_key_session_reset_unknown_rebuild_is_final_even_on_transient_failure() {
+    let busy = ResponseTemplate::new(503)
+        .set_body_json(json!({"error":{"type":"server_error","message":"busy"}}));
+    let cases = [
+        ("final_rebuild_unknown", 409, rebuild_unknown(), true),
+        ("final_transient_busy", 503, busy, false),
+        (
+            "final_session_unavailable",
+            409,
+            session_unavailable_409("当前会话不可用"),
+            true,
+        ),
+        (
+            "final_non_session_409",
+            409,
+            session_unavailable_409("并发写入冲突"),
+            false,
+        ),
+    ];
+    for (name, status, final_response, next_session_id_changes) in cases {
+        let server = MockServer::start().await;
+        let calls = AtomicUsize::new(0);
+        Mock::given(method("POST"))
+            .respond_with(
+                move |_: &wiremock::Request| match calls.fetch_add(1, Ordering::SeqCst) {
+                    0 => rebuild_unknown(),
+                    1 => final_response.clone(),
+                    _ => ResponseTemplate::new(200)
+                        .set_body_raw(CAPTURE_COMPLETED_SSE, "text/event-stream"),
+                },
+            )
+            .expect(3)
+            .mount(&server)
+            .await;
+        let provider = rebuild_provider(&server).await;
+        let operation = session_operation(rebuild_history(), None);
+        let error = provider_error_from_engine(
+            run_session_reset(provider.clone(), operation.clone(), true, false)
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(error.upstream_status(), Some(status), "{name}");
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            2,
+            "{name}: final rebuild failure must stop the current request"
+        );
+        run_session_reset(provider, operation, true, false)
+            .await
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 3, "{name}");
+        let sid = |i: usize| header_value(&requests[i], "session-id").unwrap();
+        assert_ne!(sid(0), sid(1), "{name}");
+        assert_ne!(sid(0), sid(2), "{name}");
+        if next_session_id_changes {
+            assert_ne!(
+                sid(1),
+                sid(2),
+                "{name}: next turn should skip the rejected session epoch"
+            );
+        } else {
+            assert_eq!(
+                sid(1),
+                sid(2),
+                "{name}: next turn should keep the current session epoch"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn api_key_session_reset_unknown_rebuild_excludes_outbound_rewrites_only() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(rebuild_unknown())
+        .expect(2)
+        .mount(&server)
+        .await;
+    let provider = rebuild_provider(&server).await;
+    for rewrite in [false, true] {
+        // 两条请求都带中间件，只有命中出站改写的一条不能申请末次恢复
+        let plan: Arc<dyn MiddlewarePlan> = if rewrite {
+            Arc::new(super::super::outbound::OutboundMiddleware(Arc::new(
+                |request| {
+                    let mut body: Value = serde_json::from_slice(&request.body).unwrap();
+                    body["tools"] = json!([{"type":"image_generation"}]);
+                    request.body = serde_json::to_vec(&body).unwrap().into();
+                    Ok(())
+                },
+            )))
+        } else {
+            Arc::new(PassThroughMiddleware)
+        };
+        let middleware = FrozenMiddlewarePlan::new(
+            plan,
+            ExtensionSetReference::new(
+                ExtensionSetId::new("session-reset-outbound".to_owned()).unwrap(),
+                Arc::new(TestExtensionLease),
+            ),
+        );
+        let context = AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new("req_rebuild_outbound").unwrap(),
+                ClientApiKeyId::new("key_openai_contract").unwrap(),
+            )
+            .with_middleware(
+                Some(middleware),
+                Arc::from([]),
+                "/v1/responses".into(),
+                ClientTransport::HttpSse,
+            ),
+            NonZeroU32::MIN,
+            SystemTime::now() + Duration::from_secs(30),
+            account_policy().with_api_key_session_reset_recovery(true),
+            AccountAttemptContext::new(BTreeSet::new(), None, None)
+                .with_account_scope(contract_account_scope()),
+            None,
+            CancellationToken::new(),
+        );
+        let mut stream = provider
+            .clone()
+            .execute(
+                planned_request("openai", session_operation(rebuild_history(), None)),
+                context,
+            )
+            .await
+            .unwrap();
+        let error = loop {
+            match stream.next().await {
+                Some(Err(error)) => break error,
+                Some(Ok(_)) => (),
+                None => panic!("expected upstream rejection"),
+            }
+        };
+        assert_eq!(error.upstream_status(), Some(409));
+        assert_eq!(error.retry_is_prohibited(), rewrite);
+        assert_eq!(
+            error
+                .request_recovery()
+                .is_some_and(|data| data.is_final_attempt()),
+            !rewrite
+        );
+    }
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(
+        captured_request_body(&requests[0])["tools"][0]["type"],
+        "function"
+    );
+    assert_eq!(
+        captured_request_body(&requests[1])["tools"][0]["type"],
+        "image_generation"
+    );
+}
+
+#[tokio::test]
+async fn api_key_session_reset_unknown_rebuild_respects_switch_and_tool_boundaries() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(rebuild_unknown())
+        .mount(&server)
+        .await;
+    let provider = rebuild_provider(&server).await;
+    let mut hosted = rebuild_history();
+    hosted["tools"] = json!([{"type":"mcp", "server_label":"example"}]);
+    let mut embedded = rebuild_history();
+    embedded["input"][0] = json!({"type":"additional_tools","tools":[{"type":"image_generation"}]});
+    let mut unknown = rebuild_history();
+    unknown["tools"] = json!([{"type":"future_hosted_tool"}]);
+    let mut background = rebuild_history();
+    background["background"] = json!(true);
+    let mut reference = rebuild_history();
+    reference["input"][0] = json!({"type":"item_reference","id":"msg_reference"});
+    for (enabled, body) in [
+        (false, rebuild_history()),
+        (true, hosted),
+        (true, embedded),
+        (true, unknown),
+        (true, background),
+        (true, reference),
+    ] {
+        let before = server.received_requests().await.unwrap().len();
+        let err = provider_error_from_engine(
+            run_session_reset(
+                provider.clone(),
+                session_operation(body, None),
+                enabled,
+                false,
+            )
+            .await
+            .unwrap_err(),
+        );
+        assert_eq!(err.upstream_status(), Some(409));
+        assert_eq!(server.received_requests().await.unwrap().len(), before + 1);
+    }
+}
+
 #[tokio::test]
 async fn api_key_session_reset_burns_epoch_on_first_output_attempt_ended_after_recovery() {
     let server = MockServer::start().await;

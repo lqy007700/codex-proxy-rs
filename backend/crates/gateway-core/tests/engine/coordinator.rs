@@ -8455,6 +8455,70 @@ fn transport_keepalive_preserves_pre_output_recovery_and_first_business_commit()
 }
 
 #[test]
+fn transport_keepalive_preserves_final_same_account_request_recovery() {
+    use gateway_core::upstream::RequestRecoveryData;
+    let operation = generate_operation();
+    let route_plan = plan(&operation);
+    let (coordinator, store, provider) = coordinator(vec![
+        Script::Stream {
+            account_id: "acct_first",
+            items: vec![Err(ProviderError::new(
+                ProviderErrorKind::InvalidRequest,
+                UpstreamSendState::Sent,
+            )
+            .with_approved_request_recovery(
+                RequestRecoveryData::new(17_u32).into_final_attempt(),
+            ))],
+        },
+        Script::Stream {
+            account_id: "acct_first",
+            items: complete_stream(Some(2)),
+        },
+    ]);
+    let mut session = block_on(coordinator.start(
+        model_request(&operation, SystemTime::now() + Duration::from_secs(30)),
+        operation,
+        route_plan,
+        None,
+        None,
+        CancellationToken::new(),
+    ))
+    .expect("session");
+    let transport = session.response_commit();
+    assert!(transport.record(Some(200)));
+    let keepalive_at = transport.committed_at().expect("keepalive commit");
+    let event = block_on(session.next_event())
+        .expect("final request recovery")
+        .expect("event");
+    assert_eq!(
+        event.commit_requirement(),
+        CommitRequirement::CommitBeforeDelivery
+    );
+    block_on(session.commit_downstream(Some(200))).expect("business commit");
+    while block_on(session.next_event())
+        .expect("remaining stream")
+        .is_some()
+    {}
+    assert_eq!(transport.committed_at(), Some(keepalive_at));
+    assert_eq!(transport.status_code(), Some(200));
+    let contexts = provider.contexts.lock().unwrap();
+    assert_eq!(contexts.len(), 2);
+    assert_eq!(
+        contexts[1].required_account().unwrap().as_str(),
+        "acct_first"
+    );
+    let recovery = contexts[1].request_recovery().expect("approved recovery");
+    assert!(recovery.is_final_attempt());
+    assert_eq!(recovery.downcast_ref::<u32>(), Some(&17));
+    drop(contexts);
+    let state = store.state.lock().unwrap();
+    assert_eq!(state.finalizations.len(), 1);
+    assert_eq!(state.finalizations[0].outcome, ExecutionOutcome::Succeeded);
+    assert_eq!(state.finalizations[0].client_status_code, Some(200));
+    assert!(state.finalizations[0].committed);
+}
+
+#[test]
 fn atomic_http_failure_uses_wire_only_after_downstream_data_or_keepalive() {
     for (prelude, keepalive) in [(false, false), (true, false), (false, true)] {
         let operation = generate_operation();
@@ -8881,9 +8945,13 @@ fn request_recovery_has_one_independent_attempt_and_keeps_original_send_facts() 
 #[test]
 fn request_recovery_cannot_override_ambiguous_send_or_committed_output() {
     use gateway_core::upstream::RequestRecoveryData;
-    for (send, with_output) in [
-        (UpstreamSendState::Ambiguous, false),
-        (UpstreamSendState::Sent, true),
+    let normal = RequestRecoveryData::new(17_u32);
+    let last = normal.clone().into_final_attempt();
+    for (send, with_output, recovery) in [
+        (UpstreamSendState::Ambiguous, false, normal.clone()),
+        (UpstreamSendState::Sent, true, normal),
+        (UpstreamSendState::Ambiguous, false, last.clone()),
+        (UpstreamSendState::Sent, true, last),
     ] {
         let operation = generate_operation();
         let mut items = if with_output {
@@ -8898,7 +8966,7 @@ fn request_recovery_cannot_override_ambiguous_send_or_committed_output() {
             ProviderErrorKind::InvalidRequest,
             send,
         )
-        .with_request_recovery(RequestRecoveryData::new(17_u32))));
+        .with_request_recovery(recovery)));
         let (coordinator, _, provider) = coordinator(vec![Script::Stream {
             account_id: "acct_first",
             items,
@@ -8916,7 +8984,11 @@ fn request_recovery_cannot_override_ambiguous_send_or_committed_output() {
             assert!(block_on(session.next_event()).unwrap().is_some());
             block_on(session.commit_downstream(Some(200))).unwrap();
         }
-        assert!(block_on(session.collect_uncommitted()).is_err());
+        // 提交后继续拉取，确保实际经过错误决策，而不是被未提交收集接口提前拒绝
+        assert!(matches!(
+            block_on(session.next_event()),
+            Err(EngineError::Provider(_))
+        ));
         assert_eq!(provider.contexts.lock().unwrap().len(), 1);
     }
 }

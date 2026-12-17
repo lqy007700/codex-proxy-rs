@@ -1359,6 +1359,9 @@ where
             ProviderBoundary::Result(result) => match *result {
                 Ok(stream) => stream,
                 Err(mut error) => {
+                    if self.is_final_request_recovery() {
+                        error = error.with_retry_prohibited();
+                    }
                     attempt_trace.record_provider_failure(&error);
                     if let ContinuationAttempt::RotateForClientReplay(trigger) =
                         self.continuation_attempt
@@ -1848,11 +1851,20 @@ where
         current.response_observation = Some(observation);
     }
 
+    fn is_final_request_recovery(&self) -> bool {
+        self.request_recovery
+            .as_ref()
+            .is_some_and(|(_, data)| data.is_final_attempt())
+    }
+
     /// 失败可重试时要求丢弃本 attempt；预算耗尽时可返回最后一批原始失败事件
     async fn handle_stream_error(
         &mut self,
         mut error: ProviderError,
     ) -> Result<StreamErrorOutcome, EngineError> {
+        if self.is_final_request_recovery() {
+            error = error.with_retry_prohibited();
+        }
         // 原始 wire 只活在 request-local 决策状态；clone、attempt 记录与持久化终态
         // 均只接触已剥离的稳定错误字段
         self.trace
@@ -1905,8 +1917,20 @@ where
         let same_account_retry_blocked = error.same_account_retry_blocked();
         let request_recovery = error
             .request_recovery()
-            .filter(|_| {
-                self.request_recovery.is_none()
+            .filter(|data| {
+                // 常规转换仍只允许一次，末次转换不能借用其他 Provider 的恢复状态
+                let within_budget = if data.is_final_attempt() {
+                    // SSE 心跳只提交传输头，不代表首批业务事件已经交付
+                    !self.delivery_committed
+                        && self.routing_attempts < self.plan.max_attempts().get()
+                        && self
+                            .request_recovery
+                            .as_ref()
+                            .is_none_or(|(provider, _)| provider == current.metadata.provider())
+                } else {
+                    self.request_recovery.is_none()
+                };
+                within_budget
                     && matches!(
                         error.pre_delivery_retry(),
                         Some(crate::error::PreDeliveryRetry::SameAccountRequestRecovery)

@@ -6,17 +6,35 @@ use crate::validation::{IdentifierError, validate_text};
 
 /// 仅在当前逻辑请求内搬运的 Provider 私有恢复数据，不进入诊断快照或持久化
 #[derive(Clone)]
-pub struct RequestRecoveryData(std::sync::Arc<dyn std::any::Any + Send + Sync>);
+pub struct RequestRecoveryData {
+    data: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+    final_attempt: bool,
+}
 
 impl RequestRecoveryData {
     #[must_use]
     pub fn new<T: Send + Sync + 'static>(data: T) -> Self {
-        Self(std::sync::Arc::new(data))
+        Self {
+            data: std::sync::Arc::new(data),
+            final_attempt: false,
+        }
+    }
+
+    /// 允许同一 Provider 在普通请求恢复后再转换一次，失败后不再重试或换号
+    #[must_use]
+    pub const fn into_final_attempt(mut self) -> Self {
+        self.final_attempt = true;
+        self
+    }
+
+    #[must_use]
+    pub const fn is_final_attempt(&self) -> bool {
+        self.final_attempt
     }
 
     #[must_use]
     pub fn downcast_ref<T: 'static>(&self) -> Option<&T> {
-        self.0.downcast_ref()
+        self.data.downcast_ref()
     }
 }
 

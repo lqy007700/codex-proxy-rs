@@ -26,6 +26,7 @@ struct HistoryRecovery {
 struct ReplayEligibility {
     portable: Result<(), &'static str>,
     session_reset: Result<(), &'static str>,
+    rebuild: Result<(), &'static str>,
 }
 
 pub(super) struct HistoryAttempt {
@@ -66,6 +67,7 @@ fn session_reset_enabled(context: &AttemptContext, lease: &CodexCredentialLease)
 enum ApiKeySessionResetRejection {
     SessionUnavailable,
     FirstOutputAttemptEnded,
+    RebuildOutcomeUnknown,
 }
 
 impl ApiKeySessionResetRejection {
@@ -73,6 +75,7 @@ impl ApiKeySessionResetRejection {
         match self {
             Self::SessionUnavailable => "session_unavailable",
             Self::FirstOutputAttemptEnded => "first_output_attempt_ended",
+            Self::RebuildOutcomeUnknown => "rebuild_outcome_unknown",
         }
     }
 }
@@ -89,6 +92,9 @@ fn classify_api_key_session_reset_rejection(
         return None;
     }
     let code = fields.code.as_deref()?.trim();
+    if fields.status == Some(409) && code.eq_ignore_ascii_case("rebuild_outcome_unknown") {
+        return Some(ApiKeySessionResetRejection::RebuildOutcomeUnknown);
+    }
     if fields.status == Some(409) && code.eq_ignore_ascii_case("request_rejected") {
         let message = fields.message.as_deref().or_else(|| {
             error
@@ -176,6 +182,24 @@ fn filter(request: &mut CodexResponsesRequest, excluded: &BTreeSet<String>) -> u
     before - input.len()
 }
 
+// 重建结果未知时无法证明上游未执行，只接受必须由客户端接收调用后才能执行的工具
+fn client_tools_only(tools: Option<&Value>) -> bool {
+    let client_function =
+        |tool: &Value| matches!(tool["type"].as_str(), Some("function" | "custom"));
+    match tools {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(tools)) => tools.iter().all(|tool| match tool["type"].as_str() {
+            Some("namespace") => tool["tools"]
+                .as_array()
+                .is_some_and(|nested| nested.iter().all(client_function)),
+            Some("tool_search") => tool["execution"] == "client",
+            Some("local_shell") => true,
+            _ => client_function(tool),
+        }),
+        _ => false,
+    }
+}
+
 /// 单次遍历同时计算跨账号可移植历史与同账号 API Key 会话重置的准入资格
 ///
 /// 同账号会话重置只轮换出站会话标识并剔除旧加密推理项，不改写客户端原有工具调用历史，
@@ -187,6 +211,7 @@ fn replay_eligibility(
     let both_err = |reason| ReplayEligibility {
         portable: Err(reason),
         session_reset: Err(reason),
+        rebuild: Err(reason),
     };
     if request.previous_response_id().is_some() || context.continuation().is_some() {
         return both_err("incremental_history");
@@ -198,6 +223,16 @@ fn replay_eligibility(
     {
         return both_err("conversation_reference");
     }
+    let mut rebuild = if request.body().get("background") == Some(&Value::Bool(true))
+        || request.body().get("prompt").is_some_and(|v| !v.is_null())
+        || !request.generate()
+    {
+        Err("unsupported_rebuild_request")
+    } else if !client_tools_only(request.body().get("tools")) {
+        Err("server_or_unknown_tools")
+    } else {
+        Ok(())
+    };
     if let Some(Value::String(text)) = request.body().get("input") {
         return if text.trim().is_empty() {
             both_err("readable_history_missing")
@@ -205,6 +240,7 @@ fn replay_eligibility(
             ReplayEligibility {
                 portable: Ok(()),
                 session_reset: Ok(()),
+                rebuild,
             }
         };
     }
@@ -219,6 +255,11 @@ fn replay_eligibility(
             return both_err("invalid_history_item");
         };
         let kind = item.get("type").and_then(Value::as_str);
+        if matches!(kind, Some("additional_tools" | "tool_search_output"))
+            && !client_tools_only(item.get("tools"))
+        {
+            rebuild = Err("server_or_unknown_tools");
+        }
         if kind == Some("reasoning") {
             continue;
         }
@@ -283,6 +324,7 @@ fn replay_eligibility(
     ReplayEligibility {
         portable,
         session_reset,
+        rebuild: session_reset.and(rebuild),
     }
 }
 
@@ -297,6 +339,7 @@ impl HistoryAttempt {
         session_reset: &CodexSessionResetState,
         session_key: Option<&ProviderSessionAffinityKey>,
         thread: Option<&str>,
+        has_outbound_middleware: bool,
     ) -> Result<Option<Self>, ProviderError> {
         let portable_enabled = portable_history_enabled(context);
         let reset_enabled = session_reset_enabled(context, lease);
@@ -382,7 +425,11 @@ impl HistoryAttempt {
         let session_reset_scope = session_reset_cache_scope
             .as_ref()
             .map(|key| session_reset.scope(lease.account_id(), key));
-        let eligibility = replay_eligibility(request, context);
+        let mut eligibility = replay_eligibility(request, context);
+        // 出站插件可替换最终正文，原请求的工具检查不能证明实际发送内容适合末次重建
+        if has_outbound_middleware {
+            eligibility.rebuild = Err("outbound_middleware");
+        }
         if portable_enabled {
             context.trace().record_evidence(
                 "provider.history_prepared",
@@ -396,6 +443,9 @@ impl HistoryAttempt {
         let approved = context
             .request_recovery()
             .and_then(RequestRecoveryData::downcast_ref::<HistoryRecovery>);
+        let final_attempt = context
+            .request_recovery()
+            .is_some_and(RequestRecoveryData::is_final_attempt);
         let mut excluded = BTreeSet::new();
         let mut pending_history_commit = false;
         let mut pending_session_commit = false;
@@ -403,7 +453,12 @@ impl HistoryAttempt {
             if approved.account_id == lease.account_id().as_str() && approved.target != target {
                 return Err(unavailable("history_target_changed"));
             }
-            if reset_enabled && approved.session_epoch.is_some() {
+            if final_attempt {
+                if !reset_enabled || approved.account_id != lease.account_id().as_str() {
+                    return Err(unavailable("history_target_changed"));
+                }
+                eligibility.rebuild.map_err(unavailable)?;
+            } else if reset_enabled && approved.session_epoch.is_some() {
                 eligibility.session_reset.map_err(unavailable)?;
             } else {
                 eligibility.portable.map_err(unavailable)?;
@@ -493,8 +548,9 @@ impl HistoryAttempt {
             session_reset_scope,
             session_reset_cache_scope,
             active_session_epoch,
-            pending_history_commit,
-            pending_session_commit,
+            // 末次重建在上次拒绝时已作废旧代次并记录排除集，不重复提交
+            pending_history_commit: pending_history_commit && !final_attempt,
+            pending_session_commit: pending_session_commit && !final_attempt,
             ttl,
         }))
     }
@@ -641,6 +697,12 @@ impl HistoryAttempt {
         session_reset: &CodexSessionResetState,
         cache: &dyn ProviderHistoryExclusionPort,
     ) -> ProviderError {
+        let rebuild = rejection == ApiKeySessionResetRejection::RebuildOutcomeUnknown;
+        let final_attempt = context
+            .request_recovery()
+            .is_some_and(RequestRecoveryData::is_final_attempt);
+        let already_attempted = context.request_recovery().is_some()
+            && (!rebuild || final_attempt || !self.pending_session_commit);
         let blocker = [
             (replay_closed, "output_delivered"),
             (
@@ -649,19 +711,21 @@ impl HistoryAttempt {
             ),
             (context.cancellation().is_cancelled(), "cancelled"),
             (context.deadline().is_elapsed(), "deadline_elapsed"),
-            (
-                context.request_recovery().is_some(),
-                "recovery_already_attempted",
-            ),
+            (already_attempted, "recovery_already_attempted"),
             (self.session_reset_scope.is_none(), "session_scope_missing"),
         ]
         .into_iter()
         .find_map(|(blocked, reason)| blocked.then_some(reason));
+        let blocker = if rebuild {
+            blocker.or(self.eligibility.rebuild.err())
+        } else {
+            blocker
+        };
         if let Some(reason) = blocker {
-            // 只要上游明确返回 first_output_attempt_ended，当前代次就已锁死，
-            // 推进并作废该代次可防止后续请求反复算回同一坏代次
-            if rejection == ApiKeySessionResetRejection::FirstOutputAttemptEnded
-                && reason != "session_scope_missing"
+            // 末次重建再次被拒绝时也跳过该代次，但不再发送当前请求
+            if (rejection == ApiKeySessionResetRejection::FirstOutputAttemptEnded
+                && reason != "session_scope_missing")
+                || (final_attempt && reason == "recovery_already_attempted")
             {
                 self.burn_session_epoch(context, session_reset, cache).await;
             }
@@ -695,8 +759,22 @@ impl HistoryAttempt {
         recovery
             .fingerprints
             .extend(self.candidates.iter().cloned());
-        context.trace().record_evidence("provider.session_reset", json!({"eligible":true,"action":"same_account_session_reset","trigger":rejection.as_str(),"fromEpoch":self.active_session_epoch,"toEpoch":next_epoch,"excludedItems":recovery.fingerprints.len()}));
-        error.with_approved_request_recovery(RequestRecoveryData::new(recovery))
+        let excluded_items = recovery.fingerprints.len();
+        let mut data = RequestRecoveryData::new(recovery);
+        if rebuild {
+            // 仅作废已拒绝的会话，不把结果未知当作普通重放或换号的安全证明
+            self.burn_session_epoch(context, session_reset, cache).await;
+            data = data.into_final_attempt();
+        }
+        context.trace().record_evidence(
+            "provider.session_reset",
+            json!({
+                "eligible":true, "action":"same_account_session_reset", "trigger":rejection.as_str(),
+                "fromEpoch":self.active_session_epoch, "toEpoch":next_epoch,
+                "excludedItems":excluded_items, "finalAttempt":rebuild,
+            }),
+        );
+        error.with_approved_request_recovery(data)
     }
 
     pub(super) fn wrap(
@@ -730,6 +808,8 @@ impl HistoryAttempt {
                         && wire.data().pointer("/response/status").and_then(Value::as_str) == Some("completed"));
                 replay_closed |= event.has_client_event() && !event.is_replayable_prelude();
                 if semantic_output || completed {
+                    // 即使事件未直接投递客户端，已观察到正文、工具调用或成功终态也不能再次重建
+                    state.eligibility.rebuild = Err("execution_observed");
                     let committed_session = state.pending_session_commit;
                     if state.pending_session_commit {
                         state.pending_session_commit = false;

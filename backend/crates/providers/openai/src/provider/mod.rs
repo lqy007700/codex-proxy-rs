@@ -1337,6 +1337,11 @@ impl CodexProvider {
             .as_ref()
             .map(CodexSessionAffinity::key)
             .or(session_transport_key.as_ref());
+        let outbound_middleware = context.outbound_middleware(
+            provider_kind.clone(),
+            Some(upstream_model.as_str().to_owned()),
+            lease.account_id().clone(),
+        );
         let history_attempt = portable_history::HistoryAttempt::prepare(
             &mut upstream_request,
             &context,
@@ -1346,6 +1351,7 @@ impl CodexProvider {
             &self.session_reset_state,
             session_reset_key,
             history_thread.as_deref(),
+            outbound_middleware.is_some(),
         )
         .await?;
         let session_epoch = history_attempt
@@ -1398,11 +1404,6 @@ impl CodexProvider {
             ));
         }
         apply_transport(&mut upstream_request, transport);
-        let outbound_middleware = context.outbound_middleware(
-            provider_kind.clone(),
-            Some(upstream_model.as_str().to_owned()),
-            lease.account_id().clone(),
-        );
         let metadata = ProviderCallMetadata::new(
             provider_kind,
             upstream_model.clone(),

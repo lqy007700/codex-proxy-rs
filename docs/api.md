@@ -2344,7 +2344,10 @@ New API 已识别 Token 在 `preferred` 与 `strict` 下额外保留一个主账
 省略 `recoveryRotationAttempts` 或 `apiKeySessionResetRecovery` 时保留已有值。
 `apiKeySessionResetRecovery` 默认 `false`，显式 `null` 按参数校验拒绝。
 开启后，仅对 OpenAI API Key 账号生效：当上游返回 HTTP `409`（`code: "request_rejected"`、`type: "invalid_request_error"` 且错误消息指向会话不可用）或 `code: "first_output_attempt_ended"`（`type: "invalid_request_error"`）时，全量历史请求在当前账号递增会话代次并重新派生出站会话标识、清除旧 turn state 与加密推理项后静默重试 1 次，成功后在会话有效期内沿用新代次；增量续接请求则投影客户端完整重放信号，不跳过 `previous_response_id`。
-单次请求最多重置 1 次，不触发跨账号换号；`409` 二次尝试仍失败时不提交新代次，若命中 `first_output_attempt_ended` 且无法继续当前请求重放，会主动推进并作废当前已锁死代次（同时记录待排除的旧加密推理项），供后续请求直接从下一代次起步；账号「恢复状态」会同时清除该账号的进程内会话代次。
+常规会话重置每个请求最多 1 次，不触发换号。再次收到 `request_rejected` 时不提交新代次；若命中 `first_output_attempt_ended` 且无法继续重放，会作废当前代次并记录待排除的旧加密推理项。账号「恢复状态」会清除该账号的进程内会话代次
+
+同一开关还允许在 HTTP `409`、`type: "invalid_request_error"`、`code: "rebuild_outcome_unknown"` 时，作废异常代次并在原账号用新会话做最后 1 次尝试。可直接触发，也可接在一次常规会话重置之后；失败后不再重试或换号。仅适用于尚未向客户端交付业务事件、未观察到执行副作用且历史自包含的请求，单独的 SSE 注释心跳不阻止恢复。增量引用、后台任务、服务端工具、未知工具及命中出站插件的请求不参与末次重建。末次仍明确拒绝该会话时，下一轮跳过失效代次。上游可能已执行前一次请求，重试可能产生额外用量，不保证幂等
+
 保存后对新请求生效，执行中请求及其重试沿用冻结值
 
 ### 请求解压上限

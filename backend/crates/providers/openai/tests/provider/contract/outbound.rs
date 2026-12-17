@@ -6,7 +6,7 @@ use gateway_core::engine::middleware::outbound::{self, Request, Target};
 
 type Rewrite = dyn Fn(&mut Request) -> Result<(), MiddlewareError> + Send + Sync;
 
-struct OutboundMiddleware(Arc<Rewrite>);
+pub(super) struct OutboundMiddleware(pub(super) Arc<Rewrite>);
 
 impl std::fmt::Debug for OutboundMiddleware {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
