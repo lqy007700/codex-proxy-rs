@@ -412,6 +412,7 @@ where
             request_recovery: None,
             transient_retry_counts: BTreeMap::new(),
             bounded_transient_retries: 0,
+            request_retry_used: false,
             account_recovery,
             request_profiles: BTreeMap::new(),
             current: None,
@@ -590,6 +591,7 @@ pub struct ResponseExecutionSession<S: ?Sized> {
     transient_retry_counts: BTreeMap<crate::account::ProviderAccountId, u32>,
     /// 分阶段业务恢复共享请求总预算，切换账号或错误码不重新获得同账号重试阶段
     bounded_transient_retries: u32,
+    request_retry_used: bool,
     account_recovery: super::recovery::AccountRecovery,
     /// 只在首次进入对应 Provider 时解析，避免后台发布更新改变同一请求的重试身份
     request_profiles: BTreeMap<crate::identity::ProviderKind, crate::account::OpaqueProviderData>,
@@ -2080,6 +2082,21 @@ where
         );
         let (mut transient_retry, mut rotation_delay) = match error.pre_delivery_retry() {
             Some(crate::error::PreDeliveryRetry::SameAccountTransientRetry {
+                policy: crate::error::TransientRetryPolicy::RetryOncePerRequest,
+                initial_delay,
+                ..
+            }) => {
+                let allowed = ordinary_retry
+                    && !same_account_retry_blocked
+                    && !retry_after_exceeds_limit
+                    && !self.request_retry_used
+                    && self.response_commit.committed_at().is_none();
+                (
+                    allowed.then_some(error.retry_after().unwrap_or(initial_delay)),
+                    None,
+                )
+            }
+            Some(crate::error::PreDeliveryRetry::SameAccountTransientRetry {
                 max_retries,
                 initial_delay,
                 max_delay,
@@ -2195,9 +2212,20 @@ where
             } else {
                 self.has_account_rotation_budget()
             });
+        // 保底限制业务恢复，独立补试仍须通过原账号、交付和请求预算检查
+        let once_per_request_retry = transient_retry.is_some()
+            && matches!(
+                error.pre_delivery_retry(),
+                Some(crate::error::PreDeliveryRetry::SameAccountTransientRetry {
+                    policy: crate::error::TransientRetryPolicy::RetryOncePerRequest,
+                    ..
+                })
+            );
         let retryable = request_recovery.is_some()
             || (!error.retry_is_prohibited()
-                && !(self.account_recovery.is_fallback() && rotation_delay.is_none())
+                && (!self.account_recovery.is_fallback()
+                    || rotation_delay.is_some()
+                    || once_per_request_retry)
                 && (continuation_retry
                     || same_account_retry
                     || transient_retry.is_some()
@@ -2286,6 +2314,9 @@ where
             .attempt(current.index.get())
             .record("retry.decided", retry_decision);
         if retryable {
+            if once_per_request_retry {
+                self.request_retry_used = true;
+            }
             if bounded_transient_retry && (transient_retry.is_some() || rotation_retry) {
                 self.bounded_transient_retries = self.bounded_transient_retries.saturating_add(1);
             }
@@ -2629,7 +2660,8 @@ where
                         self.bounded_transient_retries
                             <= self.account_recovery.retry_limit(max_total_retries.get())
                     }
-                    crate::error::TransientRetryPolicy::RetryThenReturnError => false,
+                    crate::error::TransientRetryPolicy::RetryThenReturnError
+                    | crate::error::TransientRetryPolicy::RetryOncePerRequest => false,
                 }
             }
             _ => false,
@@ -3149,7 +3181,8 @@ fn is_return_error_retry(error: &ProviderError) -> bool {
     matches!(
         error.pre_delivery_retry(),
         Some(crate::error::PreDeliveryRetry::SameAccountTransientRetry {
-            policy: crate::error::TransientRetryPolicy::RetryThenReturnError,
+            policy: crate::error::TransientRetryPolicy::RetryThenReturnError
+                | crate::error::TransientRetryPolicy::RetryOncePerRequest,
             ..
         })
     )

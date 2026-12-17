@@ -90,6 +90,7 @@ pub struct CodexUpstreamFailure {
     pub(crate) rate_limit_headers: Vec<(String, String)>,
     pub(crate) headers_observed_at: Option<std::time::SystemTime>,
     pub(crate) send_phase: CodexUpstreamSendPhase,
+    pub(crate) tunnel_unavailable: bool,
     category: CodexFailureCategory,
 }
 
@@ -120,6 +121,15 @@ impl CodexUpstreamFailure {
             diagnostics.identity_error_code.as_deref(),
         );
         Self {
+            // 仅识别 Cloudflare 边缘明确拒绝的 HTTP 请求，不能凭 530 或正文子串推断可重放
+            tunnel_unavailable: status.as_u16() == 530
+                && send_phase == CodexUpstreamSendPhase::AfterPayload
+                && category == CodexFailureCategory::Unavailable
+                && body.trim() == "error code: 1033"
+                && diagnostics
+                    .trace_headers
+                    .iter()
+                    .any(|(name, _)| name == "cf-ray"),
             status: Some(status),
             upstream_fields: fields.upstream_fields,
             code: fields.code.clone(),
@@ -175,6 +185,7 @@ impl CodexUpstreamFailure {
             diagnostics.identity_error_code.as_deref(),
         );
         Self {
+            tunnel_unavailable: false,
             status,
             upstream_fields: fields.upstream_fields,
             code: fields.code.clone(),
@@ -231,7 +242,8 @@ impl CodexUpstreamFailure {
     #[must_use]
     pub fn replay_is_safe(&self) -> bool {
         !matches!(self.send_phase, CodexUpstreamSendPhase::Ambiguous)
-            && (self.is_retryable_service_failure()
+            && (self.tunnel_unavailable
+                || self.is_retryable_service_failure()
                 || matches!(
                     self.category,
                     CodexFailureCategory::ModelUnsupported

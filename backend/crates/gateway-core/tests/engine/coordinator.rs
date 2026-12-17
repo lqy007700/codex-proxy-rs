@@ -5867,6 +5867,122 @@ fn transient_retries_back_off_on_the_same_account_then_rotate_with_a_fresh_budge
     );
 }
 
+fn tunnel_rejection() -> ProviderError {
+    ProviderError::new(ProviderErrorKind::Unavailable, UpstreamSendState::Sent)
+        .with_status(530)
+        .with_replay_safe()
+        .with_transient_retry(
+            NonZeroU32::MIN,
+            Duration::from_millis(1),
+            Duration::from_millis(1),
+            Duration::ZERO,
+            TransientRetryPolicy::RetryOncePerRequest,
+        )
+}
+
+#[test]
+fn tunnel_retry_keeps_the_fallback_account_after_business_recovery_is_exhausted() {
+    use gateway_core::engine::recovery::AccountRecoveryStage;
+    let operation = generate_operation();
+    let route_plan = dual_provider_plan_with_budget(&operation, true, 1, 0);
+    let (coordinator, _, provider) = coordinator(vec![
+        Script::Stream {
+            account_id: "acct_openai_first",
+            items: vec![Err(bounded_rejection(1))],
+        },
+        Script::Stream {
+            account_id: "acct_openai_second",
+            items: vec![Err(tunnel_rejection())],
+        },
+        Script::Stream {
+            account_id: "acct_openai_second",
+            items: complete_stream(None),
+        },
+    ]);
+    let mut session = block_on(coordinator.start(
+        model_request(&operation, SystemTime::now() + Duration::from_secs(30)),
+        operation,
+        route_plan,
+        None,
+        None,
+        CancellationToken::new(),
+    ))
+    .unwrap();
+    block_on(session.collect_uncommitted()).expect("tunnel retry on fallback");
+    block_on(session.commit_downstream(Some(200))).unwrap();
+    let contexts = provider.contexts.lock().unwrap();
+    assert_eq!(contexts.len(), 3);
+    assert_eq!(
+        contexts[2].recovery_stage(),
+        &AccountRecoveryStage::Fallback
+    );
+    assert_eq!(
+        contexts[2].required_account(),
+        Some(&ProviderAccountId::new("acct_openai_second").unwrap())
+    );
+}
+
+#[test]
+fn tunnel_retry_is_once_per_request_regardless_of_account_recovery_settings() {
+    for attempts in [1, 4] {
+        for succeeds in [false, true] {
+            let operation = generate_operation();
+            let route_plan = plan_with_policy(
+                &operation,
+                AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(10).unwrap())
+                    .with_recovery_attempts(attempts)
+                    .with_max_account_rotations(2),
+            );
+            let mut scripts = vec![Script::Stream {
+                account_id: "acct_first",
+                items: vec![Err(tunnel_rejection())],
+            }];
+            // 穿插普通服务故障，验证独立补试不占用配置次数，普通恢复也不会重置补试资格
+            scripts.extend((1..attempts).map(|_| Script::Stream {
+                account_id: "acct_first",
+                items: vec![Err(bounded_rejection(1))],
+            }));
+            scripts.push(Script::Stream {
+                account_id: "acct_first",
+                items: if succeeds {
+                    complete_stream(None)
+                } else {
+                    vec![Err(tunnel_rejection())]
+                },
+            });
+            scripts.push(Script::Stream {
+                account_id: "acct_second",
+                items: complete_stream(None),
+            });
+            let (coordinator, _, provider) = coordinator(scripts);
+            let mut session = block_on(coordinator.start(
+                model_request(&operation, SystemTime::now() + Duration::from_secs(30)),
+                operation,
+                route_plan,
+                None,
+                None,
+                CancellationToken::new(),
+            ))
+            .unwrap();
+            let result = block_on(session.collect_uncommitted());
+            if succeeds {
+                result.unwrap();
+                block_on(session.commit_downstream(Some(200))).unwrap();
+            } else {
+                assert!(
+                    matches!(result, Err(EngineError::Provider(error)) if error.upstream_status() == Some(530))
+                );
+            }
+            let contexts = provider.contexts.lock().unwrap();
+            assert_eq!(contexts.len(), attempts as usize + 1);
+            assert_eq!(
+                contexts[1].required_account(),
+                Some(&ProviderAccountId::new("acct_first").unwrap())
+            );
+        }
+    }
+}
+
 #[test]
 fn transient_return_to_client_policy_keeps_the_account_and_preserves_the_final_error() {
     for succeeds in [false, true] {

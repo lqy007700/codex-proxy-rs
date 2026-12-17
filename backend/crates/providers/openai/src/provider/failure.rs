@@ -1542,6 +1542,7 @@ fn transient_retry_policy(
     failure: &CodexUpstreamFailure,
 ) -> Option<TransientRetryPolicy> {
     match category {
+        _ if failure.tunnel_unavailable => Some(TransientRetryPolicy::RetryOncePerRequest),
         // 容量与可恢复服务故障共用已消耗次数，错误类别变化不能重置计数
         _ if category == CodexFailureCategory::CapacityUnavailable
             || failure.is_retryable_service_failure() =>
@@ -1642,6 +1643,9 @@ pub(super) fn map_upstream_failure(
         && error.replay_is_safe()
     {
         let (max_retries, max_delay, jitter) = match policy {
+            TransientRetryPolicy::RetryOncePerRequest => {
+                (1, Duration::from_secs(1), Duration::ZERO)
+            }
             TransientRetryPolicy::RetryThenRotateAccount => {
                 (3, Duration::from_secs(8), Duration::ZERO)
             }
@@ -1659,7 +1663,11 @@ pub(super) fn map_upstream_failure(
         };
         error = error.with_transient_retry(
             NonZeroU32::new(max_retries).unwrap_or(NonZeroU32::MIN),
-            Duration::from_millis(500),
+            if policy == TransientRetryPolicy::RetryOncePerRequest {
+                max_delay
+            } else {
+                Duration::from_millis(500)
+            },
             max_delay,
             jitter,
             policy,

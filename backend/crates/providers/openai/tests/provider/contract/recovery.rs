@@ -189,6 +189,55 @@ async fn transient_failure_recovery_requires_open_replay_boundary() {
 }
 
 #[tokio::test]
+async fn tunnel_retry_requires_cloudflare_http_530_and_exact_1033_body() {
+    for (status, body, ray, retry) in [
+        (530, "error code: 1033\n", true, true),
+        (530, "error code: 1033", false, false),
+        (530, "error code: 10330", true, false),
+        (502, "error code: 1033", true, false),
+    ] {
+        let store = Arc::new(MemoryAccountStore::default());
+        create_account(&store, "acct_provider_contract").await;
+        let server = MockServer::start().await;
+        let mut response = ResponseTemplate::new(status).set_body_string(body);
+        if ray {
+            response = response.insert_header("cf-ray", "123456789abcdef0-LAX");
+        }
+        Mock::given(method("POST"))
+            .and(path("/codex/responses"))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut stream = provider_with_base_url(&store, server.uri())
+            .execute(
+                planned_request("openai", http_generate_operation()),
+                context("req_tunnel", CancellationToken::new()),
+            )
+            .await
+            .unwrap();
+        let (_, error) = stream_failure(&mut stream).await;
+        assert_eq!(error.retry_is_prohibited(), !retry);
+        assert_eq!(error.replay_is_safe(), retry);
+        assert_eq!(
+            error
+                .client_visible_upstream_response()
+                .unwrap()
+                .body()
+                .as_ref(),
+            body.as_bytes()
+        );
+        assert_eq!(
+            matches!(error.pre_delivery_retry(),
+            Some(PreDeliveryRetry::SameAccountTransientRetry {
+                policy: TransientRetryPolicy::RetryOncePerRequest, initial_delay, max_retries, ..
+            }) if initial_delay == Duration::from_secs(1) && max_retries.get() == 1),
+            retry
+        );
+    }
+}
+
+#[tokio::test]
 async fn service_failure_opening_rejections_request_bounded_retry_and_keep_response() {
     for (websocket, status) in [false, true]
         .into_iter()

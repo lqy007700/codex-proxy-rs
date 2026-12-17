@@ -133,6 +133,8 @@ pub enum TransientRetryPolicy {
     RetryThenRotateAccount,
     /// 同账号退避重试，耗尽后返回最后一次上游错误，不因该错误换号
     RetryThenReturnError,
+    /// 每个请求仅在原账号补试一次，独立于可配置的业务恢复次数，耗尽不换号
+    RetryOncePerRequest,
     /// 先在原账号退避，再逐次换号；两个阶段共享请求内的额外重试总预算
     RetryThenRotateAccountWithBudget {
         /// 换号不重置此预算，耗尽后返回最后一次上游错误

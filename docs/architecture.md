@@ -258,7 +258,7 @@ Client Key 鉴权完成后，API adapter 从有界请求头识别客户端，Cor
 
 - 一个客户端请求对应一条 `model_requests`；attempt 是请求内事实，不建立第二张权威表
 - Provider 的一次 `execute` 只选择一个 credential 并返回一个冷流；换号、重试和 fallback 由 Core 决定
-- OpenAI 的自动恢复限于明确识别的账号、容量、普通显式 `500/503`、无状态码且 `error.code` 为 `server_error` 或 `server_busy`、通用 HTTP `400` 拒绝、续接、密文兼容、API Key 会话重置和传输场景；
+- OpenAI 的自动恢复限于明确识别的账号、容量、Cloudflare 隧道不可用（HTTP `530/1033`）、普通显式 `500/503`、无状态码且 `error.code` 为 `server_error` 或 `server_busy`、通用 HTTP `400` 拒绝、续接、密文兼容、API Key 会话重置和传输场景；
   其他上游拒绝保留响应与重试提示，交由客户端决策。WS opening 尚未发送业务 payload 也不扩大该恢复范围，明确的 `426` 仍允许 HTTP 回退
   通用 HTTP `400` 的形态由 transport 首次解析时识别，Provider 选择既有有界恢复策略，Core 不解释错误正文；适用边界见[容量拒绝与重试](api.md#容量拒绝与重试)
 - `not_sent`、`sent`、`ambiguous` 是单调的上游发送边界；结果不明确时不能假定上游未收到请求
@@ -279,7 +279,7 @@ Client Key 鉴权完成后，API adapter 从有界请求头识别客户端，Cor
 - Provider 为有界退避显式选择耗尽动作及预算范围，Core 在既有安全重放边界内执行
   OpenAI 明确容量拒绝与普通服务故障共用恢复预算，普通服务故障包含显式 `500/503`（不要求特定 error code）与无状态码且 `error.code` 为 `server_error` 或 `server_busy` 的流内失败，保留上游原始状态码
   普通账号先按既有调度与亲和选出 A，请求冻结的 `recoveryAttempts=N`（默认 4）包含 A 的首次尝试
-  Core 对 A 最多尝试 N 次，之后排除 A，按独立的 `recoveryRotationAttempts=M`（默认 1）在其他合格普通账号中合计尝试 M 次，最后保底最多尝试 1 次
+  Core 对 A 最多尝试 N 次，之后排除 A，按独立的 `recoveryRotationAttempts=M`（默认 1）在其他合格普通账号中合计尝试 M 次，最后保底最多尝试 1 次。隧道不可用的请求级补试独立计数，保底阶段仍可使用，不能突破总路由上限
   M 为 0 时直接保底；换号不重置初始预算，N 与 M 合计最多 31 次，其他恢复占用路由次数时提前为保底预留最后一个槽位
   恢复轮询不按权重截断候选，允许复用仍然合格的瞬态失败账号；普通池为空时直接保底，没有保底或保底失败时返回最后一次原始上游错误
   容量、普通服务故障与通用 HTTP `400` 拒绝共用已消耗次数，换号、错误码或传输变化不重置计数；Provider 声明的较小请求预算仍然有效
