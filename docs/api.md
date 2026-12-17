@@ -329,7 +329,7 @@ print(completion.choices[0].message.content)
 | `metadata`、`prompt_cache_options`、`moderation` | 同结构对象原样携带，不递归清理业务字段 |
 | `instructions`、`reasoning`、`text`、`include`、`max_tool_calls`、`truncation`、`context_management` | Responses 原生扩展，保留原值；`reasoning`、`text` 须为对象 |
 | `logprobs`、`top_logprobs` | `logprobs: true` 请求输出文本 logprobs，并携带 `top_logprobs`；返回值位于 Chat 的 `choices[].logprobs` |
-| 内容块的 `prompt_cache_breakpoint` | 对象原样携带；assistant 输出消息不支持此选项 |
+| 内容块的 `prompt_cache_breakpoint` | 接受对象，assistant 输出消息不支持。Codex OAuth 在[出站时省略断点](#正文兼容)，Responses API Key 保留原值 |
 
 可选映射参数为 `null` 时按未提供处理。`stop`、`seed`、`frequency_penalty`、`presence_penalty`、
 `logit_bias` 和 `prediction` 没有对应的 Responses 控制语义，接受后忽略，不保证生效。
@@ -606,6 +606,7 @@ Grok 客户端经 Codex/OAuth 上游执行时，仅在带有 `x-grok-model-overr
 | `top_p`、`frequency_penalty`、`presence_penalty`、`chat_template_kwargs`、`user`、`metadata`、`safety_identifier` | 省略；采样参数取默认值时也省略 |
 | `stream_options.include_usage` | 省略该成员，保留其他流式选项 |
 | `truncation`、`stop_sequences`、`prompt_cache_options` | 分别仅在值为 `"disabled"`、`[]`、`{}` 时省略；显式策略交给上游校验 |
+| `input[].prompt_cache_breakpoint`、`input[].content[].prompt_cache_breakpoint`、`input[].output[].prompt_cache_breakpoint` | HTTP 和 WebSocket 均省略这些缓存断点。工具参数、工具定义和更深层业务数据中的同名字段保持原样 |
 | `max_completion_tokens`、`max_tokens` | 转为 `max_output_tokens`。原生字段优先，其次按左列顺序取首个非 `null` 值 |
 
 Codex/OAuth 上游的历史回填按字段形状兼容，不以 User-Agent 品牌区分：显式 `type: "reasoning"`
@@ -646,18 +647,19 @@ HTTP/SSE 与 WS 入站共用此判断；新链在发送前重新建连，依赖�
 在下游空闲时以关闭码 1000 提示客户端重连并发送完整输入
 续接请求与失效通知同时到达时，仍按 `previous_response_not_found` 合同处理，不通过控制帧重建上游连接
 
-其余文本消息发送到当前执行绑定的上游 WebSocket，未知类型、模式和扩展字段由上游校验。
-`response.interrupt` 的 `discard_partial_items` 模式若指向当前逻辑请求已交付的响应 ID，
-网关会保留中断意图；重试交付新的 `response.created` 后，以新 ID 转发中断，避免换号空档丢失控制消息。
-跨账号缺少原连接上下文时，仍通过恢复错误要求客户端完整重放
+其余文本消息默认发送到当前执行绑定的上游 WebSocket，未知类型、模式和扩展字段由上游校验。
+控制帧不重新选号、不创建推理 attempt；响应结束后原连接仍可接收控制帧并返回上游事件，下一轮执行使用新绑定的控制入口
 
-控制帧不重新选号、不创建推理 attempt。响应结束后原连接仍可接收控制帧并返回上游事件；
-下一轮执行使用新绑定的控制入口。没有绑定上游控制通道时（包括实际走 HTTP），有效的
-`response.interrupt` / `discard_partial_items` 请求返回带原 `response_id` 的
-`response.interrupt.failed`，当前模型响应继续交付真实事件与终态，客户端可收完后再续接。
+生成期间，`response.interrupt` 的 `discard_partial_items` 模式若指向当前逻辑请求已交付的响应 ID，网关根据本轮上游策略处理；
+重试交付新的 `response.created` 后，尚未明确拒绝的中断按新连接的策略处理，转发时使用新 ID
+
+- OpenAI API Key 连接官方 `api.openai.com/v1/responses` 时，网关在发送前本地拒绝该中断（适用所有模型），避免上游因 `unsupported_native_inflight_message` 关闭连接；Codex OAuth 与第三方地址仍转发中断
+- 没有绑定上游控制通道时（包括实际走 HTTP），网关同样本地拒绝有效的中断请求；未知控制消息、未知模式或无效响应 ID 字段在无控制通道时仍返回 `400`
+
+网关拒绝中断时返回带原 `response_id` 的 `response.interrupt.failed`，当前模型响应继续交付真实事件与终态，客户端可收完后再续接。
 该事件只表示网关无法转发中断，不表示上游已停止生成或丢弃部分输出。
-未知控制消息、未知模式或无效响应 ID 字段在无控制通道时仍返回 `400`。
-除上述重试期间保留中断的情况外，已绑定的原连接失效或发送失败仍返回 `400`，不能通过控制帧新建上游连接
+除上述重试期间保留中断的情况外，已绑定的原连接失效或发送失败仍返回 `400`，不能通过控制帧新建上游连接；
+跨账号缺少原连接上下文时，仍通过恢复错误要求客户端完整重放
 
 中断后继续转发上游事件与终态；只有 `response.incomplete` 的 `incomplete_details.reason` 为
 `interrupted` 时，才按官方中断语义保留原连接续接能力。部分输出是否被丢弃以上游终态为准。
@@ -668,6 +670,12 @@ OAuth 账号默认 `prefer_websocket`，客户端使用 HTTP/SSE 时仍可能选
 也可配置 `prefer_websocket`。必须依赖 WS 的协议预热、非持久化新链和连接内续接不使用 HTTP-only 账号。
 客户端配置的 `supports_websockets` 只控制第一段连接，不是服务端传输策略开关。
 上游在响应终态前发送 Close 1000 仍属于失败，不能按“正常关闭”计为成功
+
+同一账号和逻辑会话的 WS 传输失败耗尽重试预算后，允许回退的请求暂用 HTTP/SSE。
+冷却从降级时开始，默认持续 5 分钟，若上游给出的 `Retry-After` 更长则按该值等待。
+到期后，下一个允许选择 WS 的新请求会重新尝试 WS；期间的 HTTP 流量不延长冷却，同一次请求的重试或回退不触发恢复。
+握手返回 `426` 时保持会话级 HTTP/SSE，空闲 8 小时后释放状态。
+协议预热和连接内续接仍要求 WS，消息超限只影响当前请求
 
 内建 xAI 适配器不支持 `generate=false` 的非生成预热请求，在发送推理请求前返回
 `400 unsupported_prewarm`，不会将其当作普通生成调用。`generate=true` 或省略该字段正常执行；
@@ -1147,8 +1155,10 @@ config 返回 `{ name, plaintextKey }`，仅读取服务端会话绑定的当前
 - `provider`: `openai` 或 `xai`，省略或空值表示不过滤
 - `groupId`: 分组 ID、`ungrouped`，或省略以不过滤
 - `status`: `normal`、`quota_paused`、`quota_exhausted`、`rate_limited`、`disabled`、`error`
-- `sortBy`: `email`、`status`、`planType`、`usage`、`lastUsedAt`、`expiresAt`
+- `sortBy`: `email`、`status`、`planType`、`usage`、`groups`、`lastUsedAt`、`expiresAt`
 - `sortDirection`: `asc`、`desc`
+
+`sortBy=groups` 忽略大小写，先将每个账号的分组名称按升序排列，再逐项比较；未分组账号在升序时排最前，降序时排最后，分组相同时按本地 ID 排列
 
 账号视图的 `schedulingRole` 为 `regular`（常规）或 `fallback`（仅保底），与 OAuth / API Key 认证类型独立。
 新建和已有账号默认 `regular`；单账号与批量更新可修改该字段，省略时保留原值，重新导入不覆盖用途。
@@ -1170,9 +1180,10 @@ OpenAI API Key 账号不主动发现或同步远端额度，账号列表展示�
 读取运行态失败时为 `null`；`totalSlots` 是应用账号独立配置或全局默认值后的上限，`null` 表示不限。
 该上限不代表上游实际允许的并发数
 
-账号视图的 `websocketDegraded` 表示 OpenAI 账号是否至少有一个仍在保留期内的逻辑会话因 WebSocket
-失败而临时使用 HTTP/SSE。会话成功恢复 WebSocket 或空闲超过 8 小时后相应状态消失；不提供此运行状态的
-Provider 固定返回 `false`。调用账号恢复接口会清除目标账号的全部临时传输降级，不影响其他账号
+账号视图的 `websocketDegraded` 表示 OpenAI 账号是否至少有一个仍在冷却或保留期内的逻辑会话因 WebSocket
+失败而临时使用 HTTP/SSE。普通传输失败冷却到期（默认 5 分钟，或更长的 `Retry-After`）后新请求会重新尝试 WS，
+握手 `426` 降级在会话空闲超过 8 小时后清除；不提供此运行状态的 Provider 固定返回 `false`。
+调用账号恢复接口会清除目标账号的全部临时传输降级，不影响其他账号
 
 并发明细返回 `accountId`、`entries`、`total`、`page`、`pageSize` 和 `observedAt`，只统计普通并发池。每条包含 `leaseId`、`requestId`、`clientKeyId`、`clientKeyName`、`model`（入口请求模型）、`clientIp`、`startedAt`、`startedAtDisplay` 和 `occupiedMs`。占用时长从取得账号租约开始，不包含排队；缺少入口事实时相应字段为 `null`，租约仍计入总数
 
@@ -1222,7 +1233,13 @@ OpenAI 主动额度刷新和正常响应携带的明确套餐会同步到账号�
 `outboundProxyUrl` 兼容 HTTP、HTTPS、SOCKS5、SOCKS5H 代理 URL，可带用户名和密码；不能与 ID 同时设置。
 编辑时省略或 `null` 表示保持原配置，空字符串表示清除代理并直连。列表和详情返回绑定的
 `outboundProxyId`（未绑定时为 `null`，禁用代理仍保留 ID）和不含认证信息的 `outboundProxyEndpoint`
-（未配置时为 `null`）；只有显式敏感导出包含完整 URL。
+（未配置时为 `null`）；只有显式敏感导出包含完整 URL
+
+`outboundProxySummary` 为绑定受管代理的摘要，未绑定受管代理时为 `null`。摘要包含名称 `name`、启用状态
+`enabled`、最近一次测试的 `lastTestSuccess`（未测试时为 `null`）、`exitIpv4`、`exitIpv6`、
+位置解析状态 `locationStatus` 以及保存的 `detectedLocation`，位置字段见[独立代理管理](#独立代理管理--managed-proxies)。
+仅当测试成功、解析状态不是 `failed` 或 `conflict`，且出口 IP 与检测记录一致时，才将检测位置作为该次测试的出口位置。
+禁用代理保留摘要，关联账号的新请求使用服务器直连
 指定代理后，推理、OAuth 服务端交换/刷新及账号辅助请求使用同一出口；代理失败不会退回直连。
 浏览器打开的第三方 OAuth 授权页仍使用浏览器自身网络。
 账号出口与连接隔离见 [架构说明](architecture.md#账号出站代理)

@@ -73,6 +73,7 @@ pub(super) fn account_view(
     time: crate::time::TimePresenter,
 ) -> AccountView {
     let AccountDirectoryItem {
+        outbound_proxy_summary,
         account,
         capacity,
         capabilities,
@@ -145,6 +146,7 @@ pub(super) fn account_view(
             .outbound_proxy
             .as_ref()
             .map(|proxy| proxy.endpoint()),
+        outbound_proxy_summary,
         access_token_expires_at: expires_at,
         access_token_expires_at_display: account
             .access_token_expires_at

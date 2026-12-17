@@ -152,6 +152,16 @@ async fn account_proxy_binding_is_distinct_from_the_redacted_endpoint() {
             last_error_message: None,
         };
         let mut item = account_page_item(facts, now, "oauth");
+        item.outbound_proxy_summary =
+            proxy_id.map(|_| gateway_admin::model::proxies::AccountProxySummary {
+                name: "Tokyo".to_owned(),
+                enabled,
+                detected_location: None,
+                last_test_success: None,
+                exit_ipv4: None,
+                exit_ipv6: None,
+                location_status: "notRequested".to_owned(),
+            });
         item.account.platform_icon = Some("xai".to_owned());
         item.account.outbound_proxy_id = proxy_id.map(str::to_owned);
         item.account.outbound_proxy = proxy_url.map(|url| OutboundProxy::parse(url).unwrap());
@@ -175,6 +185,13 @@ async fn account_proxy_binding_is_distinct_from_the_redacted_endpoint() {
         let account = &value["data"]["items"][0];
         assert_eq!(account["platformIcon"], "xai");
         assert_eq!(account["outboundProxyId"], serde_json::json!(proxy_id));
+        let summary = &account["outboundProxySummary"];
+        if proxy_id.is_some() {
+            assert_eq!(summary["name"], "Tokyo");
+            assert_eq!(summary["enabled"], enabled);
+        } else {
+            assert!(summary.is_null());
+        }
         assert_eq!(
             account["outboundProxyEndpoint"],
             serde_json::json!(proxy_url.map(|_| "socks5h://127.0.0.1:50101"))
@@ -305,6 +322,7 @@ fn account_page_item(
     use gateway_core::account::resolve_account_status;
 
     AccountPageItem {
+        outbound_proxy_summary: None,
         protection_rules: Vec::new(),
         account: AccountRecord {
             platform_icon: None,

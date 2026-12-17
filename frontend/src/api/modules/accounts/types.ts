@@ -1,4 +1,6 @@
+import type { RequestLocationDetection } from '../../types/location'
 import type { AccountGroupRef } from '../groups'
+import type { DetectedProxyLocation } from '../proxies'
 
 export type AccountSchedulingRole = 'regular' | 'fallback'
 
@@ -136,12 +138,23 @@ export interface AccountModelAccess {
 
 export type FastMode = 'default' | 'enabled' | 'disabled' | 'ultrafast'
 
+export interface AccountProxySummary {
+  name: string
+  enabled: boolean
+  detectedLocation: DetectedProxyLocation | null
+  lastTestSuccess: boolean | null
+  exitIpv4: string | null
+  exitIpv6: string | null
+  locationStatus: RequestLocationDetection['status']
+}
+
 export interface Account {
   platformIcon?: string | null
   quotaLimits: Record<string, number>
   capabilities: AccountCapabilities
   outboundProxyId: string | null
   outboundProxyEndpoint: string | null
+  outboundProxySummary: AccountProxySummary | null
   id: string
   name: string
   displayName: string | null

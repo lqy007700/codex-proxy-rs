@@ -1,13 +1,36 @@
 //! 管理账号目录的数据库分页 read model
 
 use super::*;
+use gateway_admin::model::proxies::AccountProxySummary;
+
+pub(crate) struct AdminAccountRow {
+    pub(crate) summary: ProviderAccountSummary,
+    pub(crate) outbound_proxy_summary: Option<AccountProxySummary>,
+}
 
 pub(crate) struct AdminAccountPageRows {
     pub(crate) config_revision: AdminRevision,
     pub(crate) default_concurrency: u64,
-    pub(crate) accounts: Vec<ProviderAccountSummary>,
+    pub(crate) accounts: Vec<AdminAccountRow>,
     pub(crate) total: u64,
     pub(crate) summary: AccountSummary,
+}
+
+pub(super) fn account_proxy_summary(
+    row: &sqlx::postgres::PgRow,
+) -> StoreResult<Option<AccountProxySummary>> {
+    let Some(name) = get(row, "proxy_name")? else {
+        return Ok(None);
+    };
+    Ok(Some(AccountProxySummary {
+        name,
+        enabled: get(row, "outbound_proxy_enabled")?,
+        detected_location: super::super::proxies::detected_location_from_row(row)?,
+        last_test_success: get(row, "last_test_success")?,
+        exit_ipv4: get(row, "last_test_ipv4")?,
+        exit_ipv6: get(row, "last_test_ipv6")?,
+        location_status: get(row, "location_status")?,
+    }))
 }
 
 pub(crate) async fn load_admin_account_page(
@@ -42,8 +65,29 @@ pub(crate) async fn load_admin_account_page(
             AdminAccountSortField::Usage | AdminAccountSortField::LastUsedAt
         )
     });
+    let needs_groups = query
+        .sort
+        .is_some_and(|sort| sort.field == AdminAccountSortField::Groups);
     let usage_join = if needs_usage {
         "left join usage_values usage on usage.provider_account_ref = a.id"
+    } else {
+        ""
+    };
+    let group_cte = if needs_groups {
+        ",
+         group_values as (
+           select a.id,
+                  array_agg(lower(g.name) order by lower(g.name)) filter (where g.id is not null) as label
+             from filtered a
+             left join account_group_accounts m on m.provider_account_id = a.id
+             left join account_groups g on g.id = m.account_group_id
+            group by a.id
+         )"
+    } else {
+        ""
+    };
+    let group_join = if needs_groups {
+        "left join group_values on group_values.id = a.id"
     } else {
         ""
     };
@@ -101,7 +145,7 @@ pub(crate) async fn load_admin_account_page(
                        from account_group_accounts membership
                       where membership.provider_account_id = a.id
                    )))
-         ),
+         ){group_cte},
          filtered_total as (
            select count(*)::bigint as filtered_total from filtered
          ),
@@ -110,7 +154,10 @@ pub(crate) async fn load_admin_account_page(
              from runtime_settings
             where id = 1
          )
-         select coalesce(p.enabled, true) as outbound_proxy_enabled, coalesce(p.max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, p.auto_location, p.detected_location_json, p.location_country, p.location_region, p.location_city, p.location_timezone, a.outbound_proxy_id, a.outbound_proxy_url, a.id, a.provider_kind, a.name, a.display_name, a.platform_icon, a.fast_mode, a.notes, a.email, a.upstream_user_id,
+         select coalesce(p.enabled, true) as outbound_proxy_enabled, coalesce(p.max_websocket_connections, 0) as outbound_proxy_max_websocket_connections, p.auto_location, p.detected_location_json, p.location_country, p.location_region, p.location_city, p.location_timezone,
+                p.name as proxy_name, p.last_test_success, p.last_test_ipv4, p.last_test_ipv6,
+                p.last_location_detection_json->>'status' as location_status,
+                a.outbound_proxy_id, a.outbound_proxy_url, a.id, a.provider_kind, a.name, a.display_name, a.platform_icon, a.fast_mode, a.notes, a.email, a.upstream_user_id,
                 a.upstream_account_id, a.plan_type, a.authentication_kind,
                 a.credential_revision, a.has_refresh_token, a.access_token_expires_at,
                 a.next_refresh_at, a.enabled, a.quota_limits, a.quota_paused, a.concurrency_limit, a.weight, a.scheduling_role, a.model_access_json, a.model_mappings_json, a.allow_credits,
@@ -133,6 +180,7 @@ pub(crate) async fn load_admin_account_page(
                    from filtered
                    join provider_accounts a on a.id = filtered.id
                    {usage_join}
+                   {group_join}
                   order by {order_by}
                   limit $8 offset $9
                ) ordered
@@ -207,7 +255,12 @@ pub(crate) async fn load_admin_account_page(
                 .flatten()
                 .map(|_| row)
         })
-        .map(account_summary_from_row)
+        .map(|row| {
+            Ok(AdminAccountRow {
+                outbound_proxy_summary: account_proxy_summary(&row)?,
+                summary: account_summary_from_row(row)?,
+            })
+        })
         .collect::<StoreResult<Vec<_>>>()
         .map_err(|error| admin_store_error(ENTITY, error))?;
     Ok(AdminAccountPageRows {
@@ -269,6 +322,7 @@ fn admin_account_order(sort: Option<AdminAccountSort>) -> String {
         }
         AdminAccountSortField::PlanType => "a.plan_type",
         AdminAccountSortField::Usage => "usage.total_tokens",
+        AdminAccountSortField::Groups => "group_values.label",
         AdminAccountSortField::LastUsedAt => "usage.last_used_at",
         AdminAccountSortField::ExpiresAt => "a.access_token_expires_at",
     };

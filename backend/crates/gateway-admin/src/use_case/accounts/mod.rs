@@ -506,6 +506,7 @@ impl DefaultAccountsService {
             lookback,
         );
         Ok(AccountDirectoryItem {
+            outbound_proxy_summary: stored.outbound_proxy_summary,
             protection_rules: stored.protection_rules,
             capacity: stored.capacity,
             capabilities: provider
@@ -638,6 +639,7 @@ impl AccountsService for DefaultAccountsService {
                     lookback,
                 );
                 Ok(AccountDirectoryItem {
+                    outbound_proxy_summary: item.outbound_proxy_summary,
                     protection_rules: item.protection_rules,
                     capacity: crate::model::accounts::AccountCapacity {
                         used_slots: in_flight

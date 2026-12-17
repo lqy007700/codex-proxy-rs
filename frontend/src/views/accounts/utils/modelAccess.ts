@@ -1,9 +1,11 @@
 import type { AccountModelAccess } from '@/api'
 
-// Codex 原生生图使用 gpt-image-2，另保留 gpt-image-1.5 供客户端显式选择
 export const commonImageModels = [
+  'gpt-image-2.6-sunburst',
+  'gpt-image-2.6-flare',
+  'gpt-image-2.5-sunburst',
+  'gpt-image-2.5-flare',
   'gpt-image-2',
-  'gpt-image-1.5',
 ]
 
 export function accountModelAccessError(value: AccountModelAccess | undefined): string | undefined {

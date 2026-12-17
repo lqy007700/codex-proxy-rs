@@ -375,7 +375,10 @@ OpenAI 仅按结构化模型拒绝写入冷却，具体字段与状态见 [模�
   不持有账号身份保护或会话规范化逻辑。
   Provider 在 `transport/request.rs` 解码不透明头时组合兼容、身份与 HTTP 规则，
   同时调用不依赖账号的正文兼容规则。`body.rs` 中非官方客户端及跨客户端历史回填兼容的入口，
-  由 Provider 在选定 Codex/OAuth 账号后、HTTP/WS 分流前调用；API Key 上游跳过该入口。
+  由 Provider 在选定 Codex/OAuth 账号后、HTTP/WS 分流前调用；仅影响上游编码的输入兼容规则（如移除 `prompt_cache_breakpoint`）
+  在生成 HTTP 与 WebSocket 出站正文时执行，出站插件接收已兼容的完整帧，API Key 上游跳过这些 Codex 兼容规则。
+  WebSocket 生成期间的中断策略在 `transport/downstream/interrupt.rs` 按所选协议和最终上游端点判断，
+  传输层在请求写入后将策略与控制通道一并绑定到本次尝试，API 按已交付响应 ID 与绑定快照转发或本地拒绝，见 [WebSocket 与上游传输](api.md#websocket-与上游传输)。
   Codex OAuth WS 在首个请求写入后记录搜索声明；握手完成但未写入的连接仍未初始化。
   连接池回收首次启用搜索时不兼容的旧连接，复用失效登记、锁外关闭和物理容量释放路径；
   状态随 socket 生命周期维护，不缓存对话正文，HTTP 与 WS 入站共用该判断

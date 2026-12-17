@@ -24,6 +24,7 @@ import AccountFilters from './components/AccountFilters.vue'
 import AccountIdentityCell from './components/AccountIdentityCell.vue'
 import AccountModelTestHistory from './components/AccountModelTestHistory.vue'
 import AccountModelTestModal from './components/AccountModelTestModal.vue'
+import AccountProxyCell from './components/AccountProxyCell.vue'
 import AccountSchedulingSwitch from './components/AccountSchedulingSwitch.vue'
 import AccountTableActions from './components/AccountTableActions.vue'
 import AccountUsagePanel from './components/AccountUsagePanel.vue'
@@ -351,6 +352,10 @@ const {
                 :provider="row.provider"
                 :authentication-kind="row.authenticationKind"
               />
+            </template>
+
+            <template #outboundProxy="{ row }">
+              <AccountProxyCell :proxy="row.outboundProxySummary" :endpoint="row.outboundProxyEndpoint" />
             </template>
 
             <template #status="{ row }">

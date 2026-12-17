@@ -60,6 +60,7 @@ pub enum AccountSortField {
     Status,
     PlanType,
     Usage,
+    Groups,
     LastUsedAt,
     ExpiresAt,
 }
@@ -229,6 +230,7 @@ pub struct AccountPage {
 /// 同一状态快照下的账号事实与唯一状态投影
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountPageItem {
+    pub outbound_proxy_summary: Option<super::proxies::AccountProxySummary>,
     pub protection_rules: Vec<gateway_core::account::AccountProtectionMatch>,
     pub account: AccountRecord,
     pub projection: AccountStatusProjection,

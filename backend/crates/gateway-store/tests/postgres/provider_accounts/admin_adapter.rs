@@ -614,3 +614,72 @@ async fn model_test_history_keeps_ten_completed_runs_per_account() {
     );
     database.close().await;
 }
+
+#[tokio::test]
+async fn accounts_sort_by_group_names_case_insensitively_across_pages() {
+    let Some(database) = TestDatabase::create("account_group_name_sort").await else {
+        return;
+    };
+    let repository = PgProviderAccountRepository::new(database.pool.clone());
+    for id in ["z", "y", "x", "a", "b"] {
+        repository
+            .insert_provider_account(account(id, id))
+            .await
+            .unwrap();
+    }
+    // 分组 ID 与名称顺序相反，z 同时属于两个分组，b 未分组
+    let alpha = format!("grp_{}", "2".repeat(32));
+    let beta = format!("grp_{}", "1".repeat(32));
+    sqlx::query(
+        "insert into account_groups (id, name, color, enabled, created_at, updated_at)
+         values ($1, 'alpha', '#2563EBFF', true, now(), now()),
+                ($2, 'Beta', '#16A34AFF', false, now(), now())",
+    )
+    .bind(&alpha)
+    .bind(&beta)
+    .execute(&database.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into account_group_accounts (account_group_id, provider_account_id, created_at)
+         values ($1, 'z', now()), ($2, 'z', now()), ($1, 'y', now()),
+                ($1, 'x', now()), ($2, 'a', now())",
+    )
+    .bind(&alpha)
+    .bind(&beta)
+    .execute(&database.pool)
+    .await
+    .unwrap();
+
+    let store = admin_account_store(&database.pool);
+    for (direction, expected) in [
+        (SortDirection::Asc, ["b", "x", "y", "z", "a"]),
+        (SortDirection::Desc, ["a", "z", "y", "x", "b"]),
+    ] {
+        let mut actual = Vec::new();
+        for page in 1..=3 {
+            let result = store
+                .list_accounts(
+                    AccountListQuery {
+                        page,
+                        page_size: PageSize::new(2).unwrap(),
+                        provider_kind: None,
+                        group_filter: None,
+                        search: None,
+                        status: None,
+                        sort: Some(AccountSort {
+                            field: AccountSortField::Groups,
+                            direction,
+                        }),
+                    },
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(result.total, 5);
+            actual.extend(result.items.into_iter().map(|item| item.account.id));
+        }
+        assert_eq!(actual, expected, "{direction:?}");
+    }
+    database.close().await;
+}

@@ -1368,10 +1368,15 @@ impl CodexProvider {
             self.session_transport_recovery
                 .scope(lease.account_id(), key)
         });
-        let session_http_fallback = requirement.allows_pre_send_http_fallback()
-            && session_transport_scope
-                .as_ref()
-                .is_some_and(|scope| self.session_transport_recovery.uses_http(scope));
+        let session_http_fallback = requested_transport == CodexProviderTransport::PreferWebSocket
+            && requirement.allows_pre_send_http_fallback()
+            && session_transport_scope.as_ref().is_some_and(|scope| {
+                self.session_transport_recovery.uses_http(
+                    scope,
+                    context.attempt_index().get() == 1
+                        && context.transport() == AttemptTransport::Default,
+                )
+            });
         let transport = if requirement.requires_websocket() {
             CodexProviderTransport::PreferWebSocket
         } else if context.transport() == AttemptTransport::Fallback || session_http_fallback {

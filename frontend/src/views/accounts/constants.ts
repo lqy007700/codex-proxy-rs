@@ -36,6 +36,14 @@ export const accountColumns = defineTableColumns<Account>([
       : null),
   },
   {
+    key: 'outboundProxy',
+    label: '代理',
+    kind: 'custom',
+    size: 'xs',
+    align: 'center',
+    defaultHidden: true,
+  },
+  {
     key: 'status',
     label: '状态',
     kind: 'status',
@@ -56,7 +64,12 @@ export const accountColumns = defineTableColumns<Account>([
     size: '2xl',
     sortable: true,
   },
-  { key: 'groups', label: '账号分组', kind: 'status' },
+  {
+    key: 'groups',
+    label: '账号分组',
+    kind: 'status',
+    sortable: true,
+  },
   {
     key: 'lastUsedAt',
     label: '最后使用',

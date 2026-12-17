@@ -8,6 +8,7 @@ use gateway_core::account::ProviderAccountId;
 use gateway_core::provider_ports::ProviderSessionAffinityKey;
 use tokio::time::Instant;
 
+const WEBSOCKET_COOLDOWN: Duration = Duration::from_mins(5);
 const SESSION_IDLE_RETENTION: Duration = Duration::from_secs(8 * 60 * 60);
 const MAX_SESSION_TRANSPORTS: usize = 16_384;
 
@@ -41,7 +42,23 @@ pub(crate) struct SessionTransportScope {
 
 enum TransportState {
     WebSocket { failures: u32 },
+    Cooldown { since: Instant, duration: Duration },
     Http,
+}
+
+impl SessionTransport {
+    fn expired(&self, now: Instant, fresh_request: bool) -> bool {
+        if let TransportState::Cooldown { since, duration } = self.state {
+            // 活跃的 HTTP 流量不能延长冷却，长 Retry-After 也不能被空闲回收提前截断
+            if now.saturating_duration_since(since) < duration {
+                return false;
+            }
+            if fresh_request {
+                return true;
+            }
+        }
+        now.saturating_duration_since(self.last_used) >= SESSION_IDLE_RETENTION
+    }
 }
 
 impl CodexSessionTransportRecovery {
@@ -64,7 +81,7 @@ impl CodexSessionTransportRecovery {
         }
     }
 
-    pub(crate) fn uses_http(&self, scope: &SessionTransportScope) -> bool {
+    pub(crate) fn uses_http(&self, scope: &SessionTransportScope, fresh_request: bool) -> bool {
         let now = Instant::now();
         let mut state = self.lock();
         if !scope.is_current(&state) {
@@ -73,12 +90,13 @@ impl CodexSessionTransportRecovery {
         let Some(session) = state.sessions.get_mut(&scope.key) else {
             return false;
         };
-        if now.saturating_duration_since(session.last_used) >= SESSION_IDLE_RETENTION {
+        // 只让新请求重新尝试 WS；同一次执行中的恢复不能切回原传输
+        if session.expired(now, fresh_request) {
             state.sessions.remove(&scope.key);
             return false;
         }
         session.last_used = now;
-        matches!(session.state, TransportState::Http)
+        !matches!(session.state, TransportState::WebSocket { .. })
     }
 
     /// 返回连续失败是否已耗尽首发加重试预算
@@ -86,17 +104,21 @@ impl CodexSessionTransportRecovery {
         &self,
         scope: &SessionTransportScope,
         max_retries: u32,
+        retry_after: Option<Duration>,
     ) -> bool {
         self.update(scope, |session| {
-            session.state = match session.state {
-                TransportState::WebSocket { failures } if failures < max_retries => {
-                    TransportState::WebSocket {
-                        failures: failures + 1,
-                    }
+            // 已降级后到达的旧连接失败不重新计时
+            if let TransportState::WebSocket { failures } = &mut session.state {
+                if *failures < max_retries {
+                    *failures += 1;
+                    return false;
                 }
-                _ => TransportState::Http,
-            };
-            matches!(session.state, TransportState::Http)
+                session.state = TransportState::Cooldown {
+                    since: Instant::now(),
+                    duration: retry_after.unwrap_or_default().max(WEBSOCKET_COOLDOWN),
+                };
+            }
+            true
         })
     }
 
@@ -108,8 +130,11 @@ impl CodexSessionTransportRecovery {
     }
 
     pub(crate) fn websocket_succeeded(&self, scope: &SessionTransportScope) {
+        // 并发的早先请求和强制 WS 续接不能撤销已生效的降级
         self.update(scope, |session| {
-            session.state = TransportState::WebSocket { failures: 0 };
+            if let TransportState::WebSocket { failures } = &mut session.state {
+                *failures = 0;
+            }
             false
         });
     }
@@ -119,7 +144,8 @@ impl CodexSessionTransportRecovery {
         let mut state = self.lock();
         retain_active_sessions(&mut state.sessions, now);
         state.sessions.iter().any(|(key, session)| {
-            key.account_id == *account_id && matches!(session.state, TransportState::Http)
+            key.account_id == *account_id
+                && !matches!(session.state, TransportState::WebSocket { .. })
         })
     }
 
@@ -148,9 +174,7 @@ impl CodexSessionTransportRecovery {
         let mut session = state
             .sessions
             .remove(&scope.key)
-            .filter(|session| {
-                now.saturating_duration_since(session.last_used) < SESSION_IDLE_RETENTION
-            })
+            .filter(|session| !session.expired(now, false))
             .unwrap_or(SessionTransport {
                 state: TransportState::WebSocket { failures: 0 },
                 last_used: now,
@@ -198,7 +222,5 @@ fn retain_active_sessions(
     sessions: &mut HashMap<AccountSessionTransportKey, SessionTransport>,
     now: Instant,
 ) {
-    sessions.retain(|_, session| {
-        now.saturating_duration_since(session.last_used) < SESSION_IDLE_RETENTION
-    });
+    sessions.retain(|_, session| !session.expired(now, true));
 }

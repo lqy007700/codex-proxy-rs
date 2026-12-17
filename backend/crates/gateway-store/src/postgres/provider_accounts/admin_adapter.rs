@@ -460,22 +460,23 @@ impl AccountStore for PgAdminAccountStore {
         let item_ids = page
             .accounts
             .iter()
-            .map(|account| account.id.clone())
+            .map(|row| row.summary.id.clone())
             .collect::<Vec<_>>();
         let mut groups_by_account = self.account_groups_by_account(&item_ids).await?;
         let items = page
             .accounts
             .into_iter()
-            .map(|summary| {
-                let account_id = summary.id.clone();
+            .map(|row| {
+                let account_id = row.summary.id.clone();
                 let projection = account_status_projection(
-                    &summary,
+                    &row.summary,
                     now.into(),
                     cooldown.get(&account_id).copied(),
                 );
-                let mut account = admin_account_record(summary)?;
+                let mut account = admin_account_record(row.summary)?;
                 account.groups = groups_by_account.remove(&account_id).unwrap_or_default();
                 Ok(AccountPageItem {
+                    outbound_proxy_summary: row.outbound_proxy_summary,
                     protection_rules: runtime
                         .protection_rules
                         .get(&account.id)
@@ -521,17 +522,26 @@ impl AccountStore for PgAdminAccountStore {
             .await?;
         let mut account = admin_account_record(record.summary)?;
         account.groups = groups.remove(&account_id).unwrap_or_default();
-        let default_concurrency: i64 = sqlx::query_scalar(
-            "select max_concurrent_per_account from runtime_settings where id = 1",
+        let row = sqlx::query(
+            "select s.max_concurrent_per_account, p.name as proxy_name,
+                    p.enabled as outbound_proxy_enabled, p.detected_location_json,
+                    p.last_test_success, p.last_test_ipv4, p.last_test_ipv6,
+                    p.last_location_detection_json->>'status' as location_status
+               from runtime_settings s
+               left join outbound_proxies p on p.id = $1
+              where s.id = 1",
         )
+        .bind(&account.outbound_proxy_id)
         .fetch_one(&self.pool)
         .await
         .map_err(|source| {
             admin_store_error(
                 ENTITY,
-                postgres_unavailable("load account concurrency", source),
+                postgres_unavailable("load account display settings", source),
             )
         })?;
+        let default_concurrency: i64 = get(&row, "max_concurrent_per_account")
+            .map_err(|error| admin_store_error(ENTITY, error))?;
         let default_concurrency = u64::try_from(default_concurrency).map_err(|_| {
             AdminStoreError::new(
                 AdminStoreErrorKind::Invalid,
@@ -540,6 +550,8 @@ impl AccountStore for PgAdminAccountStore {
             )
         })?;
         Ok(Some(AccountPageItem {
+            outbound_proxy_summary: account_proxy_summary(&row)
+                .map_err(|error| admin_store_error(ENTITY, error))?,
             protection_rules: runtime
                 .protection_rules
                 .get(&account_id)

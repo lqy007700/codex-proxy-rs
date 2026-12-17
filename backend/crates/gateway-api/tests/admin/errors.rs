@@ -573,6 +573,7 @@ mod provider {
             last_error_message: None,
         };
         AccountPageItem {
+            outbound_proxy_summary: None,
             protection_rules: Vec::new(),
             capacity: gateway_admin::model::accounts::AccountCapacity {
                 used_slots: None,

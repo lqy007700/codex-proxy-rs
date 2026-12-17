@@ -57,6 +57,29 @@ pub(super) fn normalize_replayed_responses_input_ids(body: &mut Map<String, Valu
     }
 }
 
+/// Copilot 等客户端的缓存断点会触发 Codex invalid_parameter
+/// 只清理输入项和内容块的直属字段，待上游支持断点后移除此兼容
+pub(crate) fn normalize_codex_outbound_input(body: &mut Map<String, Value>) {
+    const FIELD: &str = "prompt_cache_breakpoint";
+    const PARTS: [&str; 2] = ["content", "output"];
+    let Some(Value::Array(input)) = body.get_mut("input") else {
+        return;
+    };
+    for item in input.iter_mut() {
+        let Some(item) = item.as_object_mut() else {
+            continue;
+        };
+        item.shift_remove(FIELD);
+        for key in PARTS {
+            if let Some(Value::Array(parts)) = item.get_mut(key) {
+                for part in parts.iter_mut().filter_map(Value::as_object_mut) {
+                    part.shift_remove(FIELD);
+                }
+            }
+        }
+    }
+}
+
 fn invalid_inline_item_id<'a>(item: &'a Map<String, Value>, kind: Option<&str>) -> Option<&'a str> {
     let id = item.get("id")?.as_str()?;
     let expected_prefix = match kind {

@@ -1,6 +1,7 @@
 //! Codex Responses 流式传输编排、HTTP SSE 解码与 WebSocket 连接复用
 
 use gateway_core::diagnostics::{StreamCapture, TraceContext, diagnostic_json};
+use gateway_core::engine::response_control::InFlightInterruptPolicy;
 
 use std::{
     sync::Arc,
@@ -94,6 +95,11 @@ impl CodexBackendClient {
                 .flatten(),
         );
         self.apply_privacy(&mut upstream_body, &mut headers)?;
+        if self.protocol == OpenAiUpstreamProtocol::Codex
+            && let Some(body) = upstream_body.as_object_mut()
+        {
+            crate::transport::downstream::normalize_codex_outbound_input(body);
+        }
         let body =
             serde_json::to_vec(&upstream_body).map_err(CodexClientError::RequestBodyEncode)?;
         let trace = context
@@ -290,7 +296,7 @@ impl CodexBackendClient {
         let original_headers = self.privacy.as_ref().map(|_| headers.clone());
         self.apply_privacy(&mut body, &mut headers)?;
         // 正文已归当前请求所有，移回对象避免再次复制完整对话
-        let serde_json::Value::Object(body) = body else {
+        let serde_json::Value::Object(mut body) = body else {
             return Err(CodexClientError::Privacy(
                 gateway_core::settings::privacy::PrivacyError {
                     rule_index: 0,
@@ -298,6 +304,9 @@ impl CodexBackendClient {
                 },
             ));
         };
+        if self.protocol == OpenAiUpstreamProtocol::Codex {
+            crate::transport::downstream::normalize_codex_outbound_input(&mut body);
+        }
         *websocket_request.body_mut() = body;
         let trace = context.trace.cloned().unwrap_or_default();
         let record_body = |stage, request: &CodexResponsesRequest| {
@@ -605,11 +614,22 @@ impl CodexBackendClient {
                     request: websocket_request,
                     prepared,
                 } = *route;
+                let control = context.response_control.map(|control| {
+                    let policy = match self.protocol {
+                        OpenAiUpstreamProtocol::ResponsesApi => {
+                            crate::transport::downstream::responses_api_interrupt_policy(
+                                websocket_request.connection().endpoint(),
+                            )
+                        }
+                        _ => InFlightInterruptPolicy::Forward,
+                    };
+                    (control, policy)
+                });
                 let exchange = execute_prepared_response_create_request_stream(
                     &websocket_request,
                     request.generate(),
                     prepared,
-                    context.response_control.cloned(),
+                    control,
                     context
                         .trace
                         .cloned()
