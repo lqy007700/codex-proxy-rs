@@ -1,4 +1,9 @@
 import type { Account } from '@/api'
+import type { NewApiTokenIdentity } from '@/api/modules/affinity'
+
+export function tokenKey(identity: NewApiTokenIdentity) {
+  return JSON.stringify([identity.sourceId, identity.userId, identity.tokenId])
+}
 
 export function keyAffinityHint(clear: boolean) {
   return clear

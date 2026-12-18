@@ -28,12 +28,20 @@ struct Stores {
     eligible: AtomicBool,
     fail_audit: AtomicBool,
     mutations: AtomicUsize,
+    permanent: AtomicBool,
 }
 fn unavailable() -> AdminError {
     AdminError::internal("synthetic unavailable")
 }
 #[async_trait]
 impl AffinityBindingStore for Stores {
+    async fn reset_token_round(&self, token: &AffinitySession) -> Result<(), AdminError> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .remove(&format!("{}:{}", token.provider, token.reference));
+        Ok(())
+    }
     async fn list(&self, _: &AffinityQuery) -> Result<AffinityPage, AdminError> {
         Ok(AffinityPage {
             items: self.sessions.lock().unwrap().values().cloned().collect(),
@@ -101,6 +109,25 @@ impl AffinityBindingStore for Stores {
 }
 #[async_trait]
 impl AffinityJournalStore for Stores {
+    async fn permanent_bindings(&self) -> Result<Vec<PermanentAffinityItem>, AdminError> {
+        Ok(vec![])
+    }
+    async fn permanent_account(
+        &self,
+        _: &gateway_core::policy::NewApiTokenIdentity,
+    ) -> Result<Option<String>, AdminError> {
+        Ok(self
+            .permanent
+            .load(Ordering::SeqCst)
+            .then(|| "acct_a".to_owned()))
+    }
+    async fn save_permanent_binding(
+        &self,
+        _: &MutationContext,
+        _: &PermanentAffinityUpdate,
+    ) -> Result<Revision, AdminError> {
+        Revision::new(1).map_err(|_| unavailable())
+    }
     async fn newapi_affinity(
         &self,
         _: Option<&gateway_core::policy::NewApiTokenIdentity>,
@@ -322,6 +349,83 @@ async fn preview(
         .await
         .unwrap()
 }
+#[tokio::test]
+async fn releasing_permanent_binding_resets_only_the_expected_token_round() {
+    let (stores, service) = fixture();
+    stores.permanent.store(true, Ordering::SeqCst);
+    let caller = CallerIdentity::NewApi {
+        source_id: "b7bb7de9-7b06-4caa-8070-352af86a8a4a".into(),
+        user_id: "1".into(),
+        token_id: "2".into(),
+    };
+    let reference =
+        gateway_core::provider_ports::ProviderSessionAffinityKey::newapi_token_primary(&caller)
+            .unwrap();
+    let mut token = session("openai", reference.expose_to_store());
+    token.observation.caller = caller.clone();
+    token.observation.binding_scope = gateway_core::provider_ports::ProviderAffinityScope::Token;
+    token.manual_target = true;
+    let key = format!("openai:{}", token.reference);
+    stores.sessions.lock().unwrap().insert(key.clone(), token);
+    let mut update = PermanentAffinityUpdate {
+        identity: gateway_core::policy::NewApiTokenIdentity::from_caller(&caller).unwrap(),
+        account_id: None,
+        client_key_id: None,
+        expected_account_id: Some("acct_stale".into()),
+    };
+    assert!(
+        service
+            .save_permanent_binding(&context(), update.clone())
+            .await
+            .is_err()
+    );
+    assert!(stores.sessions.lock().unwrap().contains_key(&key));
+    update.expected_account_id = Some("acct_a".into());
+    service
+        .save_permanent_binding(&context(), update)
+        .await
+        .unwrap();
+    let sessions = stores.sessions.lock().unwrap();
+    assert!(!sessions.contains_key(&key));
+    assert!(sessions.contains_key("openai:same"));
+}
+
+#[tokio::test]
+async fn permanent_binding_rejects_preview_and_rechecks_existing_plan_on_apply() {
+    let (stores, service) = fixture();
+    let mut entry = session("openai", "permanent");
+    entry.observation.caller = CallerIdentity::NewApi {
+        source_id: uuid::Uuid::new_v4().to_string(),
+        user_id: "1".into(),
+        token_id: "2".into(),
+    };
+    stores
+        .sessions
+        .lock()
+        .unwrap()
+        .insert("openai:permanent".into(), entry);
+    let operation = preview(
+        &service,
+        &[("openai", "permanent")],
+        SessionBindingDirective::Clear,
+    )
+    .await;
+    stores.permanent.store(true, Ordering::SeqCst);
+    let blocked = preview(
+        &service,
+        &[("openai", "permanent")],
+        SessionBindingDirective::Clear,
+    )
+    .await;
+    assert!(blocked.plan.items[0].rejection.is_some());
+    let result = service
+        .apply(&context(), &operation.plan.operation_id)
+        .await
+        .unwrap();
+    assert_eq!(result.results.values().next().unwrap().status, "rejected");
+    assert_eq!(stores.mutations.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn exact_preview_partial_results_and_retries_keep_provider_namespaces_separate() {
     let (stores, service) = fixture();

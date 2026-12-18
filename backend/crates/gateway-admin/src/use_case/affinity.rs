@@ -25,6 +25,65 @@ impl AffinityService {
         Self { stores, snapshot }
     }
 
+    pub async fn permanent_bindings(&self) -> Result<PermanentAffinityList, AdminError> {
+        Ok(PermanentAffinityList {
+            items: self.stores.journal.permanent_bindings().await?,
+        })
+    }
+
+    pub async fn save_permanent_binding(
+        &self,
+        context: &MutationContext,
+        update: PermanentAffinityUpdate,
+    ) -> Result<(), AdminError> {
+        if !update.identity.is_valid()
+            || update
+                .account_id
+                .as_ref()
+                .is_some_and(|id| ProviderAccountId::new(id.clone()).is_err())
+            || update
+                .expected_account_id
+                .as_ref()
+                .is_some_and(|id| ProviderAccountId::new(id.clone()).is_err())
+            || (update.account_id.is_some()
+                && update.client_key_id.as_deref().is_none_or(str::is_empty))
+        {
+            return Err(AdminError::invalid("永久绑定参数无效"));
+        }
+        if update.account_id.is_none() {
+            let identity = &update.identity;
+            let caller = gateway_core::policy::CallerIdentity::NewApi {
+                source_id: identity.source_id.clone(),
+                user_id: identity.user_id.clone(),
+                token_id: identity.token_id.clone(),
+            };
+            let key = ProviderSessionAffinityKey::newapi_token_primary(&caller)
+                .ok_or_else(|| AdminError::invalid("无效的 Token 身份"))?;
+            // 先冻结临时记录的版本，避免并发解除时误删已经开始的新一轮
+            let token = self
+                .stores
+                .bindings
+                .session("openai", key.expose_to_store())
+                .await?;
+            if update.expected_account_id.is_none()
+                || self.stores.journal.permanent_account(identity).await?
+                    != update.expected_account_id
+            {
+                return Err(AdminError::conflict("永久绑定已变化，请刷新后重试"));
+            }
+            if let Some(token) = token {
+                self.stores.bindings.reset_token_round(&token).await?;
+            }
+        }
+        let revision = self
+            .stores
+            .journal
+            .save_permanent_binding(context, &update)
+            .await?;
+        publish_committed(self.snapshot.as_ref(), revision).await?;
+        Ok(())
+    }
+
     pub async fn newapi_affinity(
         &self,
         identity: Option<&gateway_core::policy::NewApiTokenIdentity>,
@@ -199,6 +258,17 @@ impl AffinityService {
         session: &AffinitySession,
         directive: &SessionBindingDirective,
     ) -> Result<Option<String>, AdminError> {
+        if let Some(identity) =
+            gateway_core::policy::NewApiTokenIdentity::from_caller(session.caller())
+            && self
+                .stores
+                .journal
+                .permanent_account(&identity)
+                .await?
+                .is_some()
+        {
+            return Ok(Some("该 Token 已永久绑定账号，请先解除永久绑定".to_owned()));
+        }
         // 同一 Key 已手动指定目标时，会话调整会与跨会话目标冲突
         let newapi_session = matches!(
             session.caller(),

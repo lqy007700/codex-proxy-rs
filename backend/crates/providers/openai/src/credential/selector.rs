@@ -565,7 +565,13 @@ impl CodexCredentialSelector {
             .attempt
             .account_selection_policy()
             .openai_account_affinity();
-        let token_key = (!diagnostic && affinity_mode != AccountAffinity::Relaxed)
+        // 永久配置独立于 Redis 的观测记录，宽松模式同样按 Token 选号
+        let permanent = request
+            .attempt
+            .newapi_permanent_account()
+            .filter(|_| !diagnostic);
+        let token_key = (!diagnostic
+            && (permanent.is_some() || affinity_mode != AccountAffinity::Relaxed))
             .then(|| {
                 ProviderSessionAffinityKey::newapi_token_primary(&request.attempt.caller_identity())
             })
@@ -664,6 +670,7 @@ impl CodexCredentialSelector {
         let projection_key = match (model, request.attempt.account_scope()) {
             (CodexSelectionModel::Requested(model), Some(scope))
                 if !diagnostic
+                    && permanent.is_none()
                     && !follow_only
                     && pinned_account.is_none()
                     && request.attempt.attempt_index().get() == 1
@@ -698,6 +705,7 @@ impl CodexCredentialSelector {
         let mut queued_binding = None;
         let mut snapshot_retries = 0;
         let mut defer_token_directive = false;
+        let mut permanent_wait_rejection = None;
         'capacity: loop {
             let prior_rule_admission =
                 token_rule.and_then(|_| request.attempt.newapi_token_affinity_admission());
@@ -709,7 +717,7 @@ impl CodexCredentialSelector {
             // Token 记录承担管理和计数，只有显式指定才覆盖普通会话选号
             let manual_target = token_snapshot
                 .as_ref()
-                .filter(|binding| binding.manual_target());
+                .filter(|binding| permanent.is_none() && binding.manual_target());
             let token_request_state = if let (Some(key), Some(_)) = (token_key.as_ref(), token_rule)
             {
                 Some(
@@ -824,12 +832,22 @@ impl CodexCredentialSelector {
                 );
             let token_selection = token_key.is_some() && safe_chain && !defer_token_directive;
             let manual_preference = manual_target.filter(|_| token_selection);
+            // 原生续接、显式归属和严格后代沿用已有约束，重试仍接受本轮排除列表
+            let permanent_preference = permanent.filter(|_| {
+                (!follow_only || binding_snapshot.is_none())
+                    && pinned_account.is_none()
+                    && !queue_replay_probe
+            });
             let session_pending = binding_snapshot
                 .as_ref()
                 .filter(|binding| binding.directive().is_some());
             let defer_session = session_pending.is_some() && token_key.is_some() && !safe_chain;
-            let session_directive = session_pending
-                .filter(|_| !defer_session && manual_preference.is_none() && rule_target.is_none());
+            let session_directive = session_pending.filter(|_| {
+                permanent.is_none()
+                    && !defer_session
+                    && manual_preference.is_none()
+                    && rule_target.is_none()
+            });
             if session_directive.is_some() && continuation_account.is_some() {
                 return Err(CredentialSelectionError::ContinuationOwnerChanged);
             }
@@ -954,12 +972,13 @@ impl CodexCredentialSelector {
             });
             let token_directive = token_snapshot
                 .as_ref()
-                .filter(|_| token_selection)
+                .filter(|_| token_selection && permanent.is_none())
                 .and_then(ProviderSessionBinding::directive);
             let image_primary = binding
                 .as_ref()
                 .filter(|_| {
-                    matches!(model, CodexSelectionModel::Image(_))
+                    permanent_preference.is_none()
+                        && matches!(model, CodexSelectionModel::Image(_))
                         && affinity_mode == AccountAffinity::Strict
                         && pinned_account.is_none()
                 })
@@ -1258,6 +1277,7 @@ impl CodexCredentialSelector {
                 && pinned_account.is_none()
                 && queued_account.is_none()
                 && binding_snapshot.is_none()
+                && permanent.is_none()
                 && manual_target.is_none()
                 && rule_target.is_none()
                 && token_snapshot
@@ -1351,16 +1371,16 @@ impl CodexCredentialSelector {
                     .publish(key.clone(), projection_started, &candidates);
             }
             drop(projection_fill);
-            let mut affinity = manual_preference
+            let session_preference = manual_preference
                 .or(binding.as_ref())
                 .filter(|_| affinity_mode != AccountAffinity::Relaxed)
-                .map_or_else(AffinitySelection::default, |binding| {
-                    affinity_selection_for_bound_account(
-                        binding.account_id().clone(),
-                        &candidates,
-                        SystemTime::now(),
-                    )
-                });
+                .map(ProviderSessionBinding::account_id);
+            let mut affinity = permanent_preference.or(session_preference).map_or_else(
+                AffinitySelection::default,
+                |id| {
+                    affinity_selection_for_bound_account(id.clone(), &candidates, SystemTime::now())
+                },
+            );
             let cyber_policy_scope = self
                 .prepare_cyber_policy_scope(cyber_policy_session_key)
                 .await;
@@ -1551,8 +1571,10 @@ impl CodexCredentialSelector {
                 }
                 let preferred_wait = preferred.as_ref().filter(|account| {
                     !diagnostic
-                        && ((affinity_mode == AccountAffinity::Strict
-                            && manual_preference.is_none())
+                        && permanent_wait_rejection.is_none()
+                        && (permanent_preference.is_some()
+                            || (affinity_mode == AccountAffinity::Strict
+                                && manual_preference.is_none())
                             || pinned_account.is_some())
                         && queue_policy.max_waiting > 0
                         && wait_candidates.contains(account)
@@ -1656,25 +1678,38 @@ impl CodexCredentialSelector {
                             .map_err(binding_wait_error)?;
                         continue 'capacity;
                     }
+                    if let Some(rejection) = permanent_wait_rejection {
+                        return Err(CredentialSelectionError::QueueRejected(rejection));
+                    }
                     if !diagnostic && queue_policy.max_waiting > 0 && !wait_candidates.is_empty() {
-                        AccountSelector
+                        let result = AccountSelector
                             .wait_for_capacity(
                                 &mut waiting,
                                 &wait_candidates,
                                 &candidates,
                                 &context,
                             )
-                            .await
-                            .map_err(|error| {
-                                tracing::info!(
-                                    request_id = request.attempt.request_id().as_str(),
-                                    queue_layer = "account",
-                                    queue_wait_ms = waiting.elapsed().as_millis() as u64,
-                                    reason = %error,
-                                    "OpenAI 账号排队请求被拒绝"
-                                );
-                                CredentialSelectionError::QueueRejected(error)
-                            })?;
+                            .await;
+                        if let Err(error) = result
+                            && permanent_preference.is_some()
+                            && preferred_wait.is_some()
+                            && !request.attempt.deadline().is_elapsed()
+                        {
+                            // 放弃队位后重读完整候选池，只尝试即时可用的账号，不重启等待预算
+                            waiting.leave_queue();
+                            permanent_wait_rejection = Some(error);
+                            continue 'capacity;
+                        }
+                        result.map_err(|error| {
+                            tracing::info!(
+                                request_id = request.attempt.request_id().as_str(),
+                                queue_layer = "account",
+                                queue_wait_ms = waiting.elapsed().as_millis() as u64,
+                                reason = %error,
+                                "OpenAI 账号排队请求被拒绝"
+                            );
+                            CredentialSelectionError::QueueRejected(error)
+                        })?;
                         continue 'capacity;
                     }
                     // 只判断本次账号范围；空池、认证失效和租约失败不能伪装成额度耗尽
@@ -1730,7 +1765,11 @@ impl CodexCredentialSelector {
                 // 管理员挂起指令属于发送边界，插件的显式选号也不能绕过
                 if session_directive
                     .into_iter()
-                    .chain(token_snapshot.iter().filter(|_| token_selection))
+                    .chain(
+                        token_snapshot
+                            .iter()
+                            .filter(|_| token_selection && permanent.is_none()),
+                    )
                     .any(|binding| match binding.directive() {
                         Some(gateway_core::provider_ports::SessionBindingDirective::Reassign) => {
                             binding.account_id() == selected.account.id()
@@ -1816,7 +1855,9 @@ impl CodexCredentialSelector {
                             refresh_candidates = true;
                             continue 'capacity;
                         }
-                        if preferred_wait != Some(account.id()) {
+                        if preferred_wait != Some(account.id())
+                            && permanent_preference != Some(account.id())
+                        {
                             affinity.observe_lease_busy(account.id());
                         }
                         shortest_retry = minimum_duration(shortest_retry, retry_after);
@@ -2128,8 +2169,9 @@ impl CodexCredentialSelector {
                             )
                             .await?;
                         }
-                        let assigned_by_key = manual_preference
-                            .is_some_and(|target| target.account_id() == account.id())
+                        let assigned_by_key = permanent_preference.is_some()
+                            || manual_preference
+                                .is_some_and(|target| target.account_id() == account.id())
                             || matches!(
                                 token_directive,
                                 Some(
@@ -2209,6 +2251,21 @@ impl CodexCredentialSelector {
                             .await?;
                         }
                         let affinity_observation = request.session_affinity_observation;
+                        if let Some(target) = permanent
+                            && request.attempt.trace().is_enabled()
+                        {
+                            let reason = if target == account.id() {
+                                None
+                            } else if permanent_preference.is_none() {
+                                Some(AffinityEscapeReason::PinnedAccount)
+                            } else {
+                                affinity.escape_reason
+                            };
+                            request.attempt.trace().record("account.affinity.permanent", serde_json::json!({
+                                "targetAccountId": target.as_str(), "accountId": account.id().as_str(),
+                                "reason": reason.map(AffinityEscapeReason::as_str),
+                            }));
+                        }
                         let preference_only = manual_preference.is_none()
                             && affinity_observation
                                 .is_some_and(CodexSessionAffinity::is_header_preference);

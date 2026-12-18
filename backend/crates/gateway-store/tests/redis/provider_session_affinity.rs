@@ -2001,6 +2001,26 @@ async fn newapi_token_manual_apply_clear_and_session_guard_work_with_real_redis(
     assert!(consumed.directive().is_none());
     assert!(!consumed.manual_target());
     assert_eq!(consumed.account_id(), &b);
+
+    // 解除永久绑定只能清理同一版本的 Token 轮次，保留各会话的续接归属
+    assert!(repo.reset_token_round(&token_item.session).await.is_err());
+    let current = repo
+        .session("openai", token_key.expose_to_store())
+        .await
+        .unwrap()
+        .unwrap();
+    repo.reset_token_round(&current).await.unwrap();
+    assert!(repo.load(&provider, &token_key).await.unwrap().is_none());
+    assert_eq!(
+        repo.load(&provider, &session_key).await.unwrap(),
+        Some(consumed)
+    );
+    let fresh = repo
+        .load_token_request_state(&provider, &token_key, "fresh")
+        .await
+        .unwrap();
+    assert!(!fresh.paused);
+    assert!(fresh.count.is_none() && fresh.round.is_none() && fresh.initial_account.is_none());
 }
 
 #[tokio::test]

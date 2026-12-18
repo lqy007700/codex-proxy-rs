@@ -9,6 +9,9 @@ use super::{
 pub enum MutationAuditOperation {
     CallerIdentitySourceSave,
     NewApiTokenAffinitySave,
+    PermanentAffinityCreate,
+    PermanentAffinityUpdate,
+    PermanentAffinityDelete,
     AffinityPreview,
     AffinityApply,
     AlertSettingsUpdate,
@@ -57,6 +60,9 @@ impl MutationAuditOperation {
         match self {
             Self::CallerIdentitySourceSave => ("save", "caller_identity_source"),
             Self::NewApiTokenAffinitySave => ("save", "newapi_token_affinity"),
+            Self::PermanentAffinityCreate => ("create", "newapi_token_account_binding"),
+            Self::PermanentAffinityUpdate => ("update", "newapi_token_account_binding"),
+            Self::PermanentAffinityDelete => ("delete", "newapi_token_account_binding"),
             Self::AffinityPreview => ("preview", "affinity_operation"),
             Self::AffinityApply => ("apply", "affinity_operation"),
             Self::AlertSettingsUpdate => ("alerts.settings_updated", "alert_settings"),

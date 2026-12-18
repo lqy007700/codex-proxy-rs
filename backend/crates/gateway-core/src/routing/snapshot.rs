@@ -24,6 +24,7 @@ use super::{
 
 const MAXIMUM_SNAPSHOT_STABILITY_ATTEMPTS: usize = 4;
 
+type PermanentAccounts = BTreeMap<crate::policy::NewApiTokenIdentity, ProviderAccountId>;
 type ModelCatalogAccounts = BTreeMap<ProviderKind, BTreeMap<String, BTreeSet<ProviderAccountId>>>;
 
 /// Store 读取到的一个启用 Client API Key 策略事实
@@ -227,6 +228,7 @@ pub struct SnapshotFacts {
     newapi_default: crate::policy::NewApiTokenAffinityConfig,
     newapi_overrides:
         BTreeMap<crate::policy::NewApiTokenIdentity, crate::policy::NewApiTokenAffinityConfig>,
+    newapi_permanent: PermanentAccounts,
 }
 
 impl SnapshotFacts {
@@ -250,6 +252,7 @@ impl SnapshotFacts {
             group_memberships,
             newapi_default: Default::default(),
             newapi_overrides: BTreeMap::new(),
+            newapi_permanent: BTreeMap::new(),
         }
     }
 
@@ -264,6 +267,12 @@ impl SnapshotFacts {
     ) -> Self {
         self.newapi_default = default;
         self.newapi_overrides = overrides;
+        self
+    }
+
+    #[must_use]
+    pub fn with_newapi_permanent_accounts(mut self, accounts: PermanentAccounts) -> Self {
+        self.newapi_permanent = accounts;
         self
     }
 
@@ -701,6 +710,7 @@ async fn compile_runtime_snapshot(
             .with_exhaustive_provider_catalogs(exhaustive_provider_catalogs)
             .with_model_catalog_accounts(catalog_accounts)
             .with_newapi_token_affinity(facts.newapi_default, facts.newapi_overrides)
+            .with_newapi_permanent_accounts(facts.newapi_permanent)
     })
 }
 
@@ -723,9 +733,28 @@ pub struct RuntimeSnapshot {
     newapi_default: crate::policy::NewApiTokenAffinityConfig,
     newapi_overrides:
         Arc<BTreeMap<crate::policy::NewApiTokenIdentity, crate::policy::NewApiTokenAffinityConfig>>,
+    newapi_permanent: Arc<PermanentAccounts>,
 }
 
 impl RuntimeSnapshot {
+    #[must_use]
+    pub fn with_newapi_permanent_accounts(mut self, accounts: PermanentAccounts) -> Self {
+        self.newapi_permanent = Arc::new(accounts);
+        self
+    }
+
+    #[must_use]
+    pub fn newapi_permanent_account(
+        &self,
+        caller: &crate::policy::CallerIdentity,
+    ) -> Option<&ProviderAccountId> {
+        if self.newapi_permanent.is_empty() {
+            return None;
+        }
+        self.newapi_permanent
+            .get(&crate::policy::NewApiTokenIdentity::from_caller(caller)?)
+    }
+
     #[must_use]
     pub fn newapi_token_affinity_rule(
         &self,
@@ -1004,6 +1033,7 @@ impl RuntimeSnapshot {
             client_policies: Arc::new(client_policy_map),
             newapi_default: Default::default(),
             newapi_overrides: Arc::default(),
+            newapi_permanent: Arc::default(),
         })
     }
 

@@ -3,12 +3,12 @@ import type { Account, UsageListRecord } from '@/api'
 import type { AffinityOperation, AffinitySession, BindingDirective } from '@/api/modules/affinity'
 import { computed, shallowRef, watch } from 'vue'
 import { getAccounts } from '@/api'
-import { applyAffinity, getAffinitySessions, previewAffinity } from '@/api/modules/affinity'
+import { applyAffinity, getAffinitySessions, getPermanentAffinity, previewAffinity } from '@/api/modules/affinity'
 import { usageAccountText } from '@/components/usage/shared/presenter'
 import { useAsyncAction } from '@/composables/useAsyncAction'
 import { useRequestState } from '@/composables/useRequestState'
 import { accountIdentityLabel } from '@/utils/accountIdentity'
-import { affinityTargetDisabled } from '@/utils/affinity'
+import { affinityTargetDisabled, tokenKey } from '@/utils/affinity'
 import { notification } from '@/utils/notification'
 import { errorMessage, generateRequestId } from '@/utils/operation'
 
@@ -16,6 +16,7 @@ type KeyTargetAction = 'target' | 'clear'
 
 export function useUsageAffinity(record: Readonly<Ref<UsageListRecord | null>>, open: Ref<boolean>) {
   const binding = shallowRef<AffinitySession | null>(null)
+  const permanentlyBound = shallowRef(false)
   const accounts = shallowRef<Account[]>([])
   const targetAccount = shallowRef<string>()
   const action = shallowRef<KeyTargetAction>('target')
@@ -36,13 +37,13 @@ export function useUsageAffinity(record: Readonly<Ref<UsageListRecord | null>>, 
     value: account.id,
     disabled: affinityTargetDisabled(account),
   })))
-  const canSave = computed(() => binding.value !== null
+  const canSave = computed(() => !permanentlyBound.value && binding.value !== null
     && !rejected.value
     && !bindingQuery.loading.value
     && !accountQuery.loading.value
     && !mutation.loading.value
     && (action.value !== 'target' || !!targetAccount.value))
-  const canCancelTarget = computed(() => binding.value !== null
+  const canCancelTarget = computed(() => !permanentlyBound.value && binding.value !== null
     && (binding.value.manualTarget === true || binding.value.directive !== null))
   const directive = computed<BindingDirective>(() => action.value === 'target'
     ? { action: 'target', accountId: targetAccount.value ?? '' }
@@ -50,6 +51,8 @@ export function useUsageAffinity(record: Readonly<Ref<UsageListRecord | null>>, 
   const title = computed(() => binding.value?.manualTarget ? '更改 Key 指定账号' : '指定 Key 账号')
   const currentLabel = computed(() => {
     const current = binding.value
+    if (permanentlyBound.value)
+      return '已永久绑定，请前往账号亲和管理'
     if (!current)
       return ''
     if (current.directive) {
@@ -94,6 +97,7 @@ export function useUsageAffinity(record: Readonly<Ref<UsageListRecord | null>>, 
     if (!open.value || mutation.loading.value)
       return
     binding.value = null
+    permanentlyBound.value = false
     accounts.value = []
     targetAccount.value = undefined
     operation.value = null
@@ -106,6 +110,10 @@ export function useUsageAffinity(record: Readonly<Ref<UsageListRecord | null>>, 
     try {
       if (caller?.mode !== 'newApi' || !provider)
         return
+      const permanent = await getPermanentAffinity({ signal: bindingQuery.signal, silent: true })
+      if (!bindingQuery.isCurrent(requestId))
+        return
+      permanentlyBound.value = provider === 'openai' && permanent.items.some(item => tokenKey(item.identity) === tokenKey(caller))
       let cursor: string | undefined
       const seen = new Set<string>()
       do {

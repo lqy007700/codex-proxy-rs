@@ -11,6 +11,14 @@ import UsageDetailCodePanel from './UsageDetailCodePanel.vue'
 const props = withDefaults(defineProps<{ requestId: string, metadata?: OpsErrorMetadata, active?: boolean }>(), { active: true })
 const { selectedId, detail, loading, error, refresh } = useRequestDiagnostics(() => props.requestId, () => props.active)
 const trace = computed(() => detail.value?.trace)
+const spilloverReasons: Record<string, string> = {
+  hard_unavailable: '固定账号不可用或不符合请求条件',
+  quota_exhausted: '额度耗尽',
+  cooldown: '账号冷却中',
+  lease_saturated: '并发已满',
+  pinned_account: '保留原请求的账号归属',
+  scheduling_policy: '调度策略限制',
+}
 const events = computed(() => (trace.value?.events ?? []).map(event => ({
   ...event,
   content: JSON.stringify(event.data, null, 2),
@@ -68,7 +76,13 @@ const events = computed(() => (trace.value?.events ?? []).map(event => ({
               <details class="group overflow-hidden rounded-z bg-z-bg-container">
                 <summary class="cursor-pointer px-3 py-2.5 break-all text-z-xs leading-relaxed transition-colors hover:bg-z-primary-container group-open:bg-z-primary-container focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-z-primary motion-reduce:transition-none">
                   <span class="font-mono tabular-nums text-z-text-secondary">+{{ event.elapsedMs }} ms · #{{ event.sequence }}</span>
-                  <span class="mx-2 font-mono text-z-text">{{ event.stage }}</span>
+                  <span v-if="event.stage === 'account.affinity.permanent'" class="mx-2 text-z-text">
+                    永久绑定 {{ event.data.targetAccountId }}
+                    <template v-if="event.data.accountId !== event.data.targetAccountId">
+                      → {{ event.data.accountId }} · {{ spilloverReasons[String(event.data.reason)] ?? '临时分流' }}
+                    </template>
+                  </span>
+                  <span v-else class="mx-2 font-mono text-z-text">{{ event.stage }}</span>
                   <span v-if="event.attemptIndex" class="text-z-text-secondary">尝试 {{ event.attemptIndex }}</span>
                   <span v-if="event.exchangeId" class="text-z-text-secondary"> · 交换 {{ event.exchangeId }}</span>
                   <span v-if="event.count > 1" class="text-z-text-secondary"> · {{ event.count }} 次（至 +{{ event.lastElapsedMs }} ms）</span>

@@ -2087,7 +2087,7 @@ HTTP 返回 `429`，`error.code` 为 `key_daily_budget_exceeded` 或 `key_weekly
 不以历史请求 ID 或当时使用的账号限定范围；保存沿用预览、版本校验与操作记录恢复机制。
 从 Key 或请求详情进入的筛选范围会保留，页面可返回全部绑定
 
-此页只覆盖已观测且未过期的 OpenAI 绑定，不包含全部历史请求；xAI 的确定性选号不产生可管理的持久绑定。
+活动列表只覆盖已观测且未过期的 OpenAI 绑定。永久绑定单独查询，不要求存在活动记录。xAI 的确定性选号不产生可管理的持久绑定。
 [扩展头选号提示](#账号亲和与换号)产生的绑定计入会话数。New API 已识别 Token 在没有会话标识和提示时也可建立 Token 管理记录，记录本身不计入会话数，未知轮次不推测会话
 
 | 方法 | 路径 | 作用 |
@@ -2095,11 +2095,30 @@ HTTP 返回 `429`，`error.code` 为 `key_daily_budget_exceeded` 或 `key_weekly
 | `GET` | `/api/admin/affinity/sessions` | 查询绑定类型与版本 |
 | `GET` | `/api/admin/affinity/sources` | 查询稳定身份来源 |
 | `POST` | `/api/admin/affinity/sources/save` | 保存 `{ id, name, enabled }`，`id` 为 UUID，改名保留原 ID |
+| `GET` | `/api/admin/affinity/permanent` | 查询全部 New API Token 的永久绑定，返回 `items` |
+| `POST` | `/api/admin/affinity/permanent` | 创建、修改或解除单个 Token 的永久绑定 |
 | `GET` | `/api/admin/affinity/newapi-rule` | 查询全局默认及指定 Token 的持久覆盖 |
 | `POST` | `/api/admin/affinity/newapi-rule` | 保存默认规则、保存 Token 覆盖或删除覆盖 |
 | `POST` | `/api/admin/affinity/preview` | 冻结明确选择的绑定与版本，创建 15 分钟预览 |
 | `POST` | `/api/admin/affinity/apply` | 提交 `{ operationId }`，逐项执行或恢复原操作结果 |
 | `GET` | `/api/admin/affinity/operations` | 最近 50 条预览及逐项结果 |
+
+永久绑定按 `identity` 中的 `sourceId`、`userId`、`tokenId` 精确匹配，同一用户的其他 Key 不受影响。列表项含 `identity`、`accountId`、`clientKeyId`、`accountName`、`accountEnabled`、`updatedAt` 和 `updatedAtDisplay`。删除目标账号后仍保留配置，名称为 `null`。启用状态不表示实时可用性
+
+写入示例
+
+```json
+{
+  "identity": {"sourceId":"b7bb7de9-7b06-4caa-8070-352af86a8a4a","userId":"1001","tokenId":"2056"},
+  "clientKeyId":"key_example",
+  "accountId":"acct_a",
+  "expectedAccountId":null
+}
+```
+
+- 新增时 `expectedAccountId` 为 `null`，修改或解除时填写当前固定账号 ID。目标已变更时刷新列表再操作
+- 保存目标须提供关联来源的当前 `clientKeyId`，校验普通 OpenAI 账号及授权范围。轮换 CPR Key 不改变绑定身份，每次请求仍按实际 Key 校验权限
+- 解除时 `accountId` 为 `null`，清除临时 Key 指定和本轮计数，恢复已保存的切换规则。永久绑定期间不可另行指定 Key 或会话账号，也不能修改该 Token 的切换规则
 
 规则查询不带参数时返回全局默认；查询 Token 时同时提供 `sourceId`、`userId`、`tokenId`，响应包含 `default` 和可为空的 `overrideConfig`，不要求存在活动绑定。规则包含 `enabled`、`requestLimit`、可为空的 `initialAccount` 和 `targetAccount`，默认关闭、阈值为 50、源账号为空；阈值须为正整数，启用须指定目标账号。`initialAccount` 省略或为 `null` 时不限制首次账号
 
@@ -2340,7 +2359,9 @@ Guardian 以 `subagent_kind` 或 `client_metadata.x-openai-subagent` 值 `guardi
 
 扩展头按业务头透传，仅用于选号，不生成 `session-id`、`prompt_cache_key`、轮次关联或原生续接身份。`relaxed` 模式忽略这些选号提示
 
-New API 已识别 Token 在 `preferred` 与 `strict` 下按会话亲和。缺少会话身份且没有有效选号提示时按调度策略选号，不沿用其他会话的账号。
+[永久绑定](#账号亲和管理)在三种模式下都优先于其他亲和规则，跨会话生效，不随观测记录到期，也不累计切换次数。固定账号并发满时按账号排队配置等待，未开启排队、队列已满或等待超时且请求仍有预算时允许分流。账号停用、额度耗尽、冷却、模型不支持或超出授权范围时，在合规候选中临时选号。恢复后下一次允许换号的请求优先使用固定账号，原生续接和严格后代仍遵守归属约束
+
+未永久绑定的 New API 已识别 Token 在 `preferred` 与 `strict` 下按会话亲和。缺少会话身份且没有有效选号提示时按调度策略选号，不沿用其他会话的账号。
 管理员指定账号优先于自动切换，自动切换优先于单会话调整和普通会话亲和。指定账号仅在安全新链上优先使用，不支持模型、繁忙或不可用时允许在授权范围内分流，不撤销指定
 
 启用 [New API Token 切换规则](#账号亲和管理)后，以本轮首次绑定的账号判断是否符合源账号条件，源账号为空时任意首次账号均符合。符合时按 Token 跨会话累计成功准入的逻辑请求，同一请求的重试不重复计数；达到阈值后的下一个请求开始指定目标账号，后续请求持续使用该目标。

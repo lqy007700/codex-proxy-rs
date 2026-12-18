@@ -4,11 +4,11 @@ import type { NewApiAffinityConfig, NewApiAffinityView, NewApiTokenIdentity } fr
 import { ZButton, ZDialog, ZFormItem, ZInput, ZSelect, ZSwitch } from '@codex-proxy/ui'
 import { computed, reactive, ref, shallowRef, watch } from 'vue'
 import { getAccounts } from '@/api'
-import { getNewApiAffinityRule, saveNewApiAffinityRule } from '@/api/modules/affinity'
+import { getNewApiAffinityRule, getPermanentAffinity, saveNewApiAffinityRule } from '@/api/modules/affinity'
 import { useAsyncAction } from '@/composables/useAsyncAction'
 import { useRequestState } from '@/composables/useRequestState'
 import { accountIdentityLabel } from '@/utils/accountIdentity'
-import { affinityTargetDisabled } from '@/utils/affinity'
+import { affinityTargetDisabled, tokenKey } from '@/utils/affinity'
 
 const props = defineProps<{
   mode: 'default' | 'token' | 'lookup'
@@ -20,6 +20,7 @@ const open = defineModel<boolean>({ required: true })
 const identity = reactive<NewApiTokenIdentity>({ sourceId: '', userId: '', tokenId: '' })
 const clientKeyId = ref('')
 const result = shallowRef<NewApiAffinityView | null>(null)
+const permanentlyBound = ref(false)
 const inherit = ref(false)
 const draft = reactive({
   enabled: false,
@@ -45,7 +46,7 @@ const targetAccountOptions = computed(() => optionsForAccount(target.value))
 const initialAccountOptions = computed(() => optionsForAccount(initial.value))
 const validLimit = computed(() => /^\d+$/.test(draft.requestLimit)
   && Number(draft.requestLimit) > 0 && Number(draft.requestLimit) <= 0xFFFF_FFFF)
-const canSave = computed(() => !!result.value && !ruleQuery.loading.value && !mutation.loading.value
+const canSave = computed(() => !!result.value && !permanentlyBound.value && !ruleQuery.loading.value && !mutation.loading.value
   && (!isToken.value || identityComplete.value)
   && (inherit.value || (validLimit.value && (!draft.enabled || !!draft.targetAccount)
     && (!isToken.value || (!draft.targetAccount && !draft.initialAccount) || !!clientKeyId.value.trim()))))
@@ -80,9 +81,15 @@ async function loadRule() {
           tokenId: identity.tokenId.trim(),
         }
       : null
-    const response = await getNewApiAffinityRule(selected, { signal: ruleQuery.signal, silent: true })
+    const [response, permanent] = await Promise.all([
+      getNewApiAffinityRule(selected, { signal: ruleQuery.signal, silent: true }),
+      selected
+        ? getPermanentAffinity({ signal: ruleQuery.signal, silent: true })
+        : Promise.resolve({ items: [] }),
+    ])
     if (!ruleQuery.isCurrent(requestId))
       return
+    permanentlyBound.value = !!selected && permanent.items.some(item => tokenKey(item.identity) === tokenKey(selected))
     result.value = response
     inherit.value = isToken.value && !response.overrideConfig
     setDraft(response.overrideConfig ?? response.default)
@@ -139,6 +146,7 @@ watch(() => [identity.sourceId, identity.userId, identity.tokenId], () => {
   ruleQuery.invalidate()
   ruleQuery.error.value = ''
   result.value = null
+  permanentlyBound.value = false
 }, { flush: 'sync' })
 watch(open, (value) => {
   if (!value) {
@@ -191,6 +199,9 @@ watch(open, (value) => {
       正在加载规则
     </p>
     <template v-if="result">
+      <p v-if="permanentlyBound" role="status" class="text-z-sm text-z-warning">
+        此 Token 已永久绑定，请先解除绑定再修改切换规则
+      </p>
       <ZFormItem v-if="isToken" label="继承全局规则">
         <ZSwitch v-model="inherit" aria-label="继承全局规则" :disabled="mutation.loading.value" />
       </ZFormItem>

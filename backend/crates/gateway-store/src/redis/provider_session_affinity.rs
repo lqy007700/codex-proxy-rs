@@ -861,6 +861,40 @@ fn admin_unavailable(error: impl std::fmt::Display) -> gateway_admin::model::Adm
 impl gateway_admin::ports::affinity::AffinityBindingStore
     for RedisProviderSessionAffinityRepository
 {
+    async fn reset_token_round(
+        &self,
+        token: &gateway_admin::model::affinity::AffinitySession,
+    ) -> Result<(), gateway_admin::model::AdminError> {
+        use gateway_admin::model::AdminError;
+        let provider = ProviderKind::new(&token.provider).map_err(admin_unavailable)?;
+        let key = ProviderSessionAffinityKey::newapi_token_primary(token.caller())
+            .filter(|key| key.expose_to_store() == token.reference)
+            .ok_or_else(|| AdminError::invalid("无效的 Token 记录"))?;
+        let binding = self.key(&provider, &key).map_err(admin_unavailable)?;
+        // 删除轮次后旧请求标记不能匹配新轮次，按原 TTL 回收，不扫描会话或请求
+        let cleared: bool = redis::Script::new(r#"
+local current = redis.call('GET', KEYS[1])
+if not current then return 1 end
+if cjson.decode(current).revision ~= ARGV[1] then return 0 end
+for _, suffix in ipairs({'', ':metadata', ':token-name', ':request-count', ':initial-account', ':rule-phase', ':rule-round'}) do
+  redis.call('DEL', KEYS[1] .. suffix)
+end
+redis.call('ZREM', KEYS[2], ARGV[2])
+redis.call('ZREM', KEYS[3], ARGV[2])
+return 1
+"#)
+            .key(binding)
+            .key(self.index_key())
+            .key(format!("{}:expiry", self.index_key()))
+            .arg(&token.revision)
+            .arg(format!("{}:{}", token.provider, token.reference))
+            .invoke_async(&mut self.connection.clone()).await.map_err(admin_unavailable)?;
+        if !cleared {
+            return Err(AdminError::conflict("Token 绑定已变化，请刷新后重试"));
+        }
+        Ok(())
+    }
+
     async fn list(
         &self,
         query: &gateway_admin::model::affinity::AffinityQuery,

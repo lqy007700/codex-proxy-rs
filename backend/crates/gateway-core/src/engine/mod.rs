@@ -327,9 +327,12 @@ pub struct ModelRouteScope<'a> {
 }
 
 #[derive(Debug, Clone)]
-struct NewApiTokenAffinity {
-    rule: crate::policy::NewApiTokenAffinityRule,
-    admission: Arc<OnceLock<NewApiTokenAdmission>>,
+enum NewApiTokenAffinity {
+    Permanent(ProviderAccountId),
+    Switching {
+        rule: crate::policy::NewApiTokenAffinityRule,
+        admission: Arc<OnceLock<NewApiTokenAdmission>>,
+    },
 }
 
 #[derive(Debug)]
@@ -341,15 +344,21 @@ struct NewApiTokenAdmission {
 
 impl NewApiTokenAffinity {
     fn new(rule: crate::policy::NewApiTokenAffinityRule) -> Self {
-        Self {
+        Self::Switching {
             rule,
             admission: Arc::new(OnceLock::new()),
         }
     }
 
+    fn admission(&self) -> Option<&NewApiTokenAdmission> {
+        match self {
+            Self::Switching { admission, .. } => admission.get(),
+            Self::Permanent(_) => None,
+        }
+    }
+
     fn target_active(&self) -> bool {
-        self.admission
-            .get()
+        self.admission()
             .is_some_and(|admission| admission.target_active.load(Ordering::Acquire))
     }
 }
@@ -397,6 +406,12 @@ impl RequestAttemptContext {
         rule: Option<crate::policy::NewApiTokenAffinityRule>,
     ) -> Self {
         self.newapi_token_affinity = rule.map(NewApiTokenAffinity::new);
+        self
+    }
+
+    #[must_use]
+    pub fn with_newapi_permanent_account(mut self, account: Option<ProviderAccountId>) -> Self {
+        self.newapi_token_affinity = account.map(NewApiTokenAffinity::Permanent);
         self
     }
 
@@ -703,10 +718,18 @@ pub struct AttemptContext {
 impl AttemptContext {
     #[must_use]
     pub fn newapi_token_affinity_rule(&self) -> Option<&crate::policy::NewApiTokenAffinityRule> {
-        self.request
-            .newapi_token_affinity
-            .as_ref()
-            .map(|state| &state.rule)
+        match &self.request.newapi_token_affinity {
+            Some(NewApiTokenAffinity::Switching { rule, .. }) => Some(rule),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn newapi_permanent_account(&self) -> Option<&ProviderAccountId> {
+        match &self.request.newapi_token_affinity {
+            Some(NewApiTokenAffinity::Permanent(account)) => Some(account),
+            _ => None,
+        }
     }
 
     /// 返回当前逻辑请求首次成功准入时的切换结果
@@ -715,7 +738,8 @@ impl AttemptContext {
         self.request
             .newapi_token_affinity
             .as_ref()
-            .and_then(|state| state.admission.get().map(|admission| admission.switched))
+            .and_then(NewApiTokenAffinity::admission)
+            .map(|admission| admission.switched)
     }
 
     /// 关联请求首次准入的绑定轮次，防止重试影响后续轮次
@@ -724,18 +748,16 @@ impl AttemptContext {
         self.request
             .newapi_token_affinity
             .as_ref()
-            .and_then(|state| {
-                state
-                    .admission
-                    .get()
-                    .map(|admission| admission.round.as_str())
-            })
+            .and_then(NewApiTokenAffinity::admission)
+            .map(|admission| admission.round.as_str())
     }
 
     /// 跨 attempt 保留首次成功准入的轮次与切换结果
     pub fn record_newapi_token_affinity_round(&self, switched: bool, round: String) {
-        if let Some(state) = &self.request.newapi_token_affinity {
-            let _ = state.admission.set(NewApiTokenAdmission {
+        if let Some(NewApiTokenAffinity::Switching { admission, .. }) =
+            &self.request.newapi_token_affinity
+        {
+            let _ = admission.set(NewApiTokenAdmission {
                 switched,
                 round,
                 target_active: AtomicBool::new(switched),
@@ -749,7 +771,7 @@ impl AttemptContext {
             .request
             .newapi_token_affinity
             .as_ref()
-            .and_then(|state| state.admission.get())
+            .and_then(NewApiTokenAffinity::admission)
         {
             admission.target_active.store(false, Ordering::Release);
         }

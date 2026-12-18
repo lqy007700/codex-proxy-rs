@@ -12,6 +12,12 @@ async fn every_affinity_route_requires_admin_and_reports_unavailable_optional_se
     let fixture = AdminTestFixture::new().await;
     fixture.auth.insert_session("valid-session");
     for (method, path, body) in [
+        ("GET", "permanent", ""),
+        (
+            "POST",
+            "permanent",
+            r#"{"identity":{"sourceId":"source","userId":"1","tokenId":"2"},"clientKeyId":null,"accountId":null,"expectedAccountId":null}"#,
+        ),
         ("GET", "sessions", ""),
         ("GET", "sources", ""),
         ("GET", "operations", ""),
@@ -68,6 +74,9 @@ use std::sync::Arc;
 struct NamedBindings;
 #[async_trait]
 impl AffinityBindingStore for NamedBindings {
+    async fn reset_token_round(&self, _: &AffinitySession) -> Result<(), AdminError> {
+        Ok(())
+    }
     async fn list(&self, _: &AffinityQuery) -> Result<AffinityPage, AdminError> {
         let now = chrono::Utc::now();
         Ok(AffinityPage {
@@ -124,6 +133,35 @@ impl AffinityBindingStore for NamedBindings {
 }
 #[async_trait]
 impl AffinityJournalStore for NamedBindings {
+    async fn permanent_bindings(&self) -> Result<Vec<PermanentAffinityItem>, AdminError> {
+        Ok(vec![PermanentAffinityItem {
+            identity: gateway_core::policy::NewApiTokenIdentity {
+                source_id: "b7bb7de9-7b06-4caa-8070-352af86a8a4a".into(),
+                user_id: "1".into(),
+                token_id: "2".into(),
+            },
+            account_id: "acct_a".into(),
+            client_key_id: "key_fixture".into(),
+            updated_at: chrono::Utc::now(),
+            account_name: Some("fixture".into()),
+            account_enabled: true,
+        }])
+    }
+    async fn permanent_account(
+        &self,
+        _: &gateway_core::policy::NewApiTokenIdentity,
+    ) -> Result<Option<String>, AdminError> {
+        Ok(None)
+    }
+    async fn save_permanent_binding(
+        &self,
+        _: &MutationContext,
+        update: &PermanentAffinityUpdate,
+    ) -> Result<Revision, AdminError> {
+        assert_eq!(update.account_id.as_deref(), Some("acct_a"));
+        assert_eq!(update.identity.token_id, "2");
+        Ok(Revision::new(1).unwrap())
+    }
     async fn newapi_affinity(
         &self,
         identity: Option<&gateway_core::policy::NewApiTokenIdentity>,
@@ -182,6 +220,54 @@ impl AffinityJournalStore for NamedBindings {
         _: &AffinityItemResult,
     ) -> Result<AffinityItemResult, AdminError> {
         panic!("unused audit mutation")
+    }
+}
+
+#[tokio::test]
+async fn permanent_binding_api_checks_key_and_returns_display_time_without_a_session() {
+    let store = Arc::new(NamedBindings);
+    let fixture = AdminTestFixture::with_affinity(AffinityStorePorts {
+        bindings: store.clone(),
+        journal: store,
+    })
+    .await;
+    fixture.auth.insert_session("valid-session");
+    let router = crate::openai::api_router_with_admin(fixture.services);
+    let request = || {
+        Request::builder()
+            .uri("/api/admin/affinity/permanent")
+            .header(header::COOKIE, "cpr_session=valid-session")
+    };
+    let response = router
+        .clone()
+        .oneshot(request().body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 10240)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let item = &body["data"]["items"][0];
+    assert!(item["updatedAtDisplay"].is_string());
+    assert_eq!(item["accountName"], "fixture");
+    for (key, status) in [
+        (None, StatusCode::BAD_REQUEST),
+        (Some("key_fixture"), StatusCode::OK),
+    ] {
+        let body = serde_json::json!({ "identity": item["identity"], "accountId": "acct_a", "clientKeyId": key, "expectedAccountId": null });
+        let response = router
+            .clone()
+            .oneshot(
+                request()
+                    .method("POST")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
     }
 }
 

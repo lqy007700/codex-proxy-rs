@@ -6,6 +6,7 @@ use async_trait::async_trait;
 #[async_trait]
 pub trait AffinityBindingStore: Send + Sync {
     async fn list(&self, query: &AffinityQuery) -> Result<AffinityPage, AdminError>;
+    async fn reset_token_round(&self, token: &AffinitySession) -> Result<(), AdminError>;
     async fn session(
         &self,
         provider: &str,
@@ -26,6 +27,16 @@ pub trait AffinityBindingStore: Send + Sync {
 
 #[async_trait]
 pub trait AffinityJournalStore: Send + Sync {
+    async fn permanent_bindings(&self) -> Result<Vec<PermanentAffinityItem>, AdminError>;
+    async fn permanent_account(
+        &self,
+        identity: &gateway_core::policy::NewApiTokenIdentity,
+    ) -> Result<Option<String>, AdminError>;
+    async fn save_permanent_binding(
+        &self,
+        context: &MutationContext,
+        update: &PermanentAffinityUpdate,
+    ) -> Result<Revision, AdminError>;
     async fn newapi_affinity(
         &self,
         identity: Option<&gateway_core::policy::NewApiTokenIdentity>,

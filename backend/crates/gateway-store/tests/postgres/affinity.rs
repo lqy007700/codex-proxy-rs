@@ -154,6 +154,99 @@ async fn token_configuration_survives_without_redis_and_obeys_scope_revision_and
     database.close().await;
 }
 
+#[tokio::test]
+async fn permanent_binding_checks_scope_compare_and_swap_and_preserves_deleted_account() {
+    use gateway_core::policy::NewApiTokenIdentity;
+    let Some(database) = super::TestDatabase::create("permanent_affinity").await else {
+        return;
+    };
+    let journal = PgAffinityJournal::new(database.pool.clone());
+    let identity = NewApiTokenIdentity {
+        source_id: uuid::Uuid::new_v4().to_string(),
+        user_id: "11".into(),
+        token_id: "22".into(),
+    };
+    journal
+        .save_source(
+            &context(),
+            IdentitySource {
+                id: identity.source_id.clone(),
+                name: "source".into(),
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap();
+    sqlx::query("insert into client_api_keys(id,name,key,created_at,updated_at,identity_policy_json) values('key_fixture','fixture','synthetic-permanent-key',now(),now(),$1)")
+        .bind(serde_json::json!({"mode":"newApi","sourceId":identity.source_id,"allowUnidentified":false})).execute(&database.pool).await.unwrap();
+    sqlx::query("insert into provider_accounts(id,provider_kind,name,authentication_kind,provider_credentials_json,has_refresh_token,credential_observed_at,created_at,updated_at) values('acct_a','openai','account','oauth','{}',false,now(),now(),now())").execute(&database.pool).await.unwrap();
+    let mut update = PermanentAffinityUpdate {
+        identity: identity.clone(),
+        client_key_id: Some("wrong".into()),
+        account_id: Some("acct_a".into()),
+        expected_account_id: None,
+    };
+    assert!(
+        journal
+            .save_permanent_binding(&context(), &update)
+            .await
+            .is_err()
+    );
+    update.client_key_id = Some("key_fixture".into());
+    journal
+        .save_permanent_binding(&context(), &update)
+        .await
+        .unwrap();
+    assert!(
+        journal
+            .save_permanent_binding(&context(), &update)
+            .await
+            .is_err()
+    );
+    assert!(
+        journal
+            .save_newapi_affinity(
+                &context(),
+                &NewApiAffinityUpdate {
+                    identity: Some(identity.clone()),
+                    client_key_id: None,
+                    config: None
+                }
+            )
+            .await
+            .is_err()
+    );
+    sqlx::query("delete from provider_accounts where id='acct_a'")
+        .execute(&database.pool)
+        .await
+        .unwrap();
+    use gateway_store::postgres::{PgRuntimeSnapshotRepository, RuntimeSnapshotRepository};
+    let snapshots = PgRuntimeSnapshotRepository::new(database.pool.clone());
+    let previous = snapshots.load_runtime_snapshot().await.unwrap();
+    assert_eq!(previous.newapi_permanent[&identity].as_str(), "acct_a");
+    let items = journal.permanent_bindings().await.unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].account_name, None);
+    assert!(!items[0].account_enabled);
+    update.account_id = None;
+    update.expected_account_id = Some("acct_a".into());
+    journal
+        .save_permanent_binding(&context(), &update)
+        .await
+        .unwrap();
+    assert!(
+        journal
+            .permanent_account(&identity)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let next = snapshots.load_runtime_snapshot().await.unwrap();
+    assert!(next.config_revision.get() > previous.config_revision.get());
+    assert!(!next.newapi_permanent.contains_key(&identity));
+    database.close().await;
+}
+
 fn context() -> MutationContext {
     MutationContext {
         actor: MutationActor::System,

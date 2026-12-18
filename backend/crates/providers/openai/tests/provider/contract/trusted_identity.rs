@@ -29,11 +29,20 @@ fn token_context_with_policy(
     scope: Arc<FrozenAccountScope>,
     policy: gateway_core::account::AccountSelectionPolicy,
 ) -> AttemptContext {
+    token_context_with_target(scope, policy, None)
+}
+
+fn token_context_with_target(
+    scope: Arc<FrozenAccountScope>,
+    policy: gateway_core::account::AccountSelectionPolicy,
+    target: Option<ProviderAccountId>,
+) -> AttemptContext {
     AttemptContext::new(
         RequestAttemptContext::new(
             ModelRequestId::new("req_token_affinity").unwrap(),
             ClientApiKeyId::new("key_shared").unwrap(),
         )
+        .with_newapi_permanent_account(target)
         .with_caller_identity(caller("source_a", "1", "11"))
         .with_request_location(Some(global_request_location())),
         NonZeroU32::MIN,
@@ -1461,5 +1470,304 @@ async fn reassign_without_an_alternative_keeps_serving_and_preserves_pending_cha
             .1
             .revision(),
         pending.revision()
+    );
+}
+
+fn permanent_context(
+    scope: Arc<FrozenAccountScope>,
+    policy: gateway_core::account::AccountSelectionPolicy,
+) -> AttemptContext {
+    token_context_with_target(
+        scope,
+        policy,
+        Some(ProviderAccountId::new("acct_subagent_a").unwrap()),
+    )
+}
+
+#[tokio::test]
+async fn permanent_account_wins_across_sessions_modes_and_expired_bindings() {
+    use gateway_core::account::{AccountAffinity, AccountSelectionPolicy, RotationStrategy};
+
+    for mode in [
+        AccountAffinity::Relaxed,
+        AccountAffinity::Preferred,
+        AccountAffinity::Strict,
+    ] {
+        let store = Arc::new(MemoryAccountStore::default());
+        create_account(&store, "acct_subagent_b").await;
+        let affinity = Arc::new(MemorySessionAffinity::default());
+        let provider = provider_with_affinity(&store, affinity.clone());
+        let policy =
+            AccountSelectionPolicy::new(RotationStrategy::RoundRobin, NonZeroU32::new(2).unwrap())
+                .with_openai_account_affinity(mode);
+        // 先让已有会话与管理目标指向另一账号
+        drop(
+            provider
+                .clone()
+                .execute(
+                    planned_request("openai", turn_request("existing", "first")),
+                    token_context_with_policy(contract_account_scope(), policy),
+                )
+                .await
+                .unwrap(),
+        );
+        if mode != AccountAffinity::Relaxed {
+            affinity.set_token_target(Some("acct_subagent_b"));
+            let (key, _) = affinity.binding_for_scope(ProviderAffinityScope::Session);
+            affinity.set_directive(
+                &key,
+                SessionBindingDirective::Target {
+                    account_id: "acct_subagent_b".into(),
+                },
+            );
+        }
+        create_account(&store, "acct_subagent_a").await;
+        for operation in [
+            turn_request("existing", "second"),
+            turn_request("another", "third"),
+            generate_operation(),
+        ] {
+            let stream = provider
+                .clone()
+                .execute(
+                    planned_request("openai", operation),
+                    permanent_context(contract_account_scope(), policy),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                stream.metadata().provider_account_id().as_str(),
+                "acct_subagent_a",
+                "{mode:?}"
+            );
+        }
+        affinity.expire_all_bindings();
+        let stream = provider
+            .execute(
+                planned_request("openai", turn_request("fresh", "turn")),
+                permanent_context(contract_account_scope(), policy),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            stream.metadata().provider_account_id().as_str(),
+            "acct_subagent_a",
+            "{mode:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn permanent_account_returns_after_disabled_or_scope_and_model_spillover() {
+    use gateway_core::account::{AccountModelAccess, AccountModelAccessMode};
+    use gateway_core::routing::{AccountGroupId, RoutingGroupSnapshot};
+
+    let store = Arc::new(MemoryAccountStore::default());
+    for id in ["acct_subagent_a", "acct_subagent_b"] {
+        create_account(&store, id).await;
+    }
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let provider = provider_with_affinity(&store, affinity);
+    let primary = ProviderAccountId::new("acct_subagent_a").unwrap();
+    let group_a = AccountGroupId::new("grp_00000000000000000000000000000001").unwrap();
+    let group_b = AccountGroupId::new("grp_00000000000000000000000000000002").unwrap();
+    let scope = |include_a: bool, deny_a_model: bool| {
+        Arc::new(FrozenAccountScope::new(
+            Arc::new(RuntimeAccountDirectory::new(
+                ["acct_subagent_a", "acct_subagent_b"]
+                    .into_iter()
+                    .map(|id| {
+                        let group = if id == "acct_subagent_a" {
+                            group_a.clone()
+                        } else {
+                            group_b.clone()
+                        };
+                        let account = RuntimeAccount::new(
+                            ProviderKind::new("openai").unwrap(),
+                            [group].into(),
+                        );
+                        (
+                            ProviderAccountId::new(id).unwrap(),
+                            if id == "acct_subagent_a" && deny_a_model {
+                                account.with_model_access(
+                                    AccountModelAccess::new(
+                                        AccountModelAccessMode::Allowlist,
+                                        vec!["gpt-other".into()],
+                                    )
+                                    .unwrap(),
+                                )
+                            } else {
+                                account
+                            },
+                        )
+                    })
+                    .collect(),
+            )),
+            if include_a {
+                ClientRoutingScope::all_accounts()
+            } else {
+                ClientRoutingScope::restricted(
+                    vec![RoutingGroupSnapshot::new(group_b.clone(), "B".into())],
+                    [group_b.clone()].into(),
+                    [ProviderKind::new("openai").unwrap()].into(),
+                )
+                .unwrap()
+            },
+        ))
+    };
+    let choose = |scope| {
+        let future = provider.clone().execute(
+            planned_request("openai", generate_operation()),
+            permanent_context(scope, account_policy()),
+        );
+        async move {
+            future
+                .await
+                .unwrap()
+                .metadata()
+                .provider_account_id()
+                .as_str()
+                .to_owned()
+        }
+    };
+    assert_eq!(choose(scope(true, false)).await, "acct_subagent_a");
+    store.set_enabled(&primary, false).await.unwrap();
+    assert_eq!(choose(scope(true, false)).await, "acct_subagent_b");
+    store.set_enabled(&primary, true).await.unwrap();
+    assert_eq!(choose(scope(true, false)).await, "acct_subagent_a");
+    store.set_quota_paused("acct_subagent_a", true);
+    assert_eq!(choose(scope(true, false)).await, "acct_subagent_b");
+    store.set_quota_paused("acct_subagent_a", false);
+    assert_eq!(choose(scope(true, false)).await, "acct_subagent_a");
+    assert_eq!(choose(scope(false, false)).await, "acct_subagent_b");
+    assert_eq!(choose(scope(true, true)).await, "acct_subagent_b");
+    assert_eq!(choose(scope(true, false)).await, "acct_subagent_a");
+}
+
+#[tokio::test]
+async fn permanent_account_waits_for_capacity_then_spills_over_only_after_timeout() {
+    use futures::FutureExt;
+    use gateway_core::concurrency::ConcurrencyQueuePolicy;
+
+    let store = Arc::new(MemoryAccountStore::default());
+    for id in ["acct_subagent_a", "acct_subagent_b"] {
+        create_account(&store, id).await;
+    }
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    let server = MockServer::start().await;
+    let provider = provider_with_affinity_and_base_url_and_leases(
+        &store,
+        affinity,
+        server.uri(),
+        leases.clone(),
+    );
+    let primary = ProviderAccountId::new("acct_subagent_a").unwrap();
+    let policy = |max_waiting, timeout| {
+        account_policy().with_queue(ConcurrencyQueuePolicy {
+            max_waiting,
+            timeout,
+        })
+    };
+    let request = |queue| {
+        provider.clone().execute(
+            planned_request("openai", generate_operation()),
+            permanent_context(contract_account_scope(), queue),
+        )
+    };
+    leases.busy_accounts.lock().unwrap().insert(primary.clone());
+    let mut waiting = Box::pin(request(policy(1, Duration::from_secs(2))));
+    assert!(waiting.as_mut().now_or_never().is_none());
+    assert!(
+        leases
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.account_id() == &primary)
+    );
+    leases.busy_accounts.lock().unwrap().clear();
+    assert_eq!(
+        waiting.await.unwrap().metadata().provider_account_id(),
+        &primary
+    );
+    leases.busy_accounts.lock().unwrap().insert(primary.clone());
+    let mut waiting = Box::pin(request(policy(1, Duration::from_millis(100))));
+    assert!(
+        timeout(Duration::from_millis(30), &mut waiting)
+            .await
+            .is_err()
+    );
+    let stream = timeout(Duration::from_secs(2), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stream.metadata().provider_account_id().as_str(),
+        "acct_subagent_b"
+    );
+    drop(stream);
+    let stream = request(policy(0, Duration::from_secs(2))).await.unwrap();
+    assert_eq!(
+        stream.metadata().provider_account_id().as_str(),
+        "acct_subagent_b"
+    );
+    drop(stream);
+    leases.busy_accounts.lock().unwrap().clear();
+    assert_eq!(
+        request(policy(0, Duration::from_secs(2)))
+            .await
+            .unwrap()
+            .metadata()
+            .provider_account_id(),
+        &primary
+    );
+}
+
+#[tokio::test]
+async fn permanent_account_never_moves_native_continuation_owner() {
+    let store = Arc::new(MemoryAccountStore::default());
+    for id in ["acct_subagent_a", "acct_subagent_b"] {
+        create_account(&store, id).await;
+    }
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let provider = provider_with_affinity(&store, affinity);
+    let identity = caller("source_a", "1", "11");
+    let owner = ProviderAccountStateOwner::new(
+        ProviderKind::new("openai").unwrap(),
+        ProviderAccountId::new("acct_subagent_b").unwrap(),
+    );
+    let pin = NativeContinuationPin::new(
+        PreviousResponseId::new("resp_native"),
+        PreviousResponseId::new("resp_native"),
+        ClientApiKeyId::new("key_shared").unwrap(),
+        ProviderKind::new("openai").unwrap(),
+        ProviderAccountId::new("acct_subagent_b").unwrap(),
+    )
+    .with_caller_identity(identity.clone());
+    let context = AttemptContext::new(
+        RequestAttemptContext::new(
+            ModelRequestId::new("req_permanent_native").unwrap(),
+            ClientApiKeyId::new("key_shared").unwrap(),
+        )
+        .with_newapi_permanent_account(Some(ProviderAccountId::new("acct_subagent_a").unwrap()))
+        .with_caller_identity(identity)
+        .with_request_location(Some(global_request_location())),
+        NonZeroU32::MIN,
+        SystemTime::now() + Duration::from_secs(5),
+        account_policy(),
+        AccountAttemptContext::new(BTreeSet::new(), None, Some(owner))
+            .with_account_scope(contract_account_scope()),
+        Some(ContinuationBinding::Pinned(pin)),
+        CancellationToken::new(),
+    )
+    .with_continuation_attempt(ContinuationAttempt::Native);
+    let stream = provider
+        .execute(planned_request("openai", generate_operation()), context)
+        .await
+        .unwrap();
+    assert_eq!(
+        stream.metadata().provider_account_id().as_str(),
+        "acct_subagent_b"
     );
 }

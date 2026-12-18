@@ -28,6 +28,7 @@ async fn business_backup_restores_core_state_and_usage_without_request_history()
         insert into caller_identity_sources(id,name,enabled) values('b7bb7de9-7b06-4caa-8070-352af86a8a4a','backup source',true);
         update newapi_token_affinity_default set enabled=true,request_limit=50,initial_account='acct_initial',target_account='acct_backup';
         insert into newapi_token_affinity_overrides(source_id,user_id,token_id,enabled,request_limit,initial_account,target_account) values('b7bb7de9-7b06-4caa-8070-352af86a8a4a','1','2',false,7,'acct_override',null);
+        insert into newapi_token_account_bindings(source_id,user_id,token_id,account_id,client_key_id,created_at,updated_at) values('b7bb7de9-7b06-4caa-8070-352af86a8a4a','1','2','deleted_account','deleted_key','2026-01-01T00:00:00Z','2026-02-01T00:00:00Z');
         insert into plugin_artifacts(sha256,plugin_id,version,metadata_json,source_json,archive,accepted_at) values(repeat('a',64),'backup.test','1.0.0','{}','{}',decode('010203','hex'),now());
         update runtime_settings set usage_retention_days=3;
         update model_requests set cost_source='provider_reported',cost_amount=0.5,cost_currency='USD';
@@ -234,6 +235,26 @@ async fn business_backup_restores_core_state_and_usage_without_request_history()
         assert_eq!(
             override_rule,
             (false, 7, Some("acct_override".into()), None)
+        );
+        let binding: (String, String, chrono::DateTime<Utc>, chrono::DateTime<Utc>) = sqlx::query_as(
+            "select account_id, client_key_id, created_at, updated_at from newapi_token_account_bindings where source_id='b7bb7de9-7b06-4caa-8070-352af86a8a4a' and user_id='1' and token_id='2'",
+        )
+        .fetch_one(&database.pool)
+        .await
+        .unwrap();
+        assert_eq!(binding.0, "deleted_account");
+        assert_eq!(binding.1, "deleted_key");
+        assert_eq!(
+            binding.2,
+            "2026-01-01T00:00:00Z"
+                .parse::<chrono::DateTime<Utc>>()
+                .unwrap()
+        );
+        assert_eq!(
+            binding.3,
+            "2026-02-01T00:00:00Z"
+                .parse::<chrono::DateTime<Utc>>()
+                .unwrap()
         );
         let allow_credits: bool = sqlx::query_scalar(
             "select allow_credits from provider_accounts where id='backup_credits'",

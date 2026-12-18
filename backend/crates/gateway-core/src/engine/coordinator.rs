@@ -55,7 +55,7 @@ enum AccountSelection {
 
 pub(super) struct CoordinationExtensions {
     caller_identity: Option<crate::policy::CallerIdentity>,
-    newapi_token_affinity_rule: Option<crate::policy::NewApiTokenAffinityRule>,
+    newapi_token_affinity: Option<NewApiTokenAffinity>,
     caller_token_name: Option<String>,
     response_control: Option<super::response_control::ResponseControl>,
     continuation: Option<ContinuationBinding>,
@@ -72,19 +72,23 @@ pub(super) struct CoordinationExtensions {
 }
 
 impl CoordinationExtensions {
-    pub(super) fn with_newapi_token_affinity_rule(
-        mut self,
-        rule: Option<crate::policy::NewApiTokenAffinityRule>,
-    ) -> Self {
-        self.newapi_token_affinity_rule = rule;
-        self
-    }
     pub(super) fn with_caller_token_name(mut self, name: Option<String>) -> Self {
         self.caller_token_name = name;
         self
     }
 
-    pub(super) fn with_caller_identity(mut self, caller: crate::policy::CallerIdentity) -> Self {
+    pub(super) fn with_caller_identity(
+        mut self,
+        caller: crate::policy::CallerIdentity,
+        snapshot: &crate::routing::RuntimeSnapshot,
+    ) -> Self {
+        // 永久绑定与计数切换互斥，重试使用同一份请求快照
+        self.newapi_token_affinity = match snapshot.newapi_permanent_account(&caller) {
+            Some(account) => Some(NewApiTokenAffinity::Permanent(account.clone())),
+            None => snapshot
+                .newapi_token_affinity_rule(&caller)
+                .map(NewApiTokenAffinity::new),
+        };
         self.caller_identity = Some(caller);
         self
     }
@@ -112,7 +116,7 @@ impl CoordinationExtensions {
         Self {
             continuation,
             caller_identity: None,
-            newapi_token_affinity_rule: None,
+            newapi_token_affinity: None,
             caller_token_name: None,
             response_control: None,
             observation,
@@ -276,7 +280,7 @@ where
     ) -> Result<ResponseExecutionSession<S>, EngineError> {
         let CoordinationExtensions {
             caller_identity,
-            newapi_token_affinity_rule,
+            newapi_token_affinity,
             caller_token_name,
             response_control,
             continuation,
@@ -352,7 +356,7 @@ where
             caller_identity: caller_identity
                 .unwrap_or_else(|| crate::policy::CallerIdentity::direct(&client_api_key_ref)),
             caller_token_name,
-            newapi_token_affinity: newapi_token_affinity_rule.map(NewApiTokenAffinity::new),
+            newapi_token_affinity,
             client_api_key_ref,
             concurrency_wait_budget: ConcurrencyWaitBudget::default(),
             connection_budget: super::connection::ConnectionBudget::default(),

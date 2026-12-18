@@ -27,6 +27,7 @@ pub struct RuntimeSnapshotData {
     pub account_groups: Vec<SnapshotAccountGroupData>,
     pub provider_accounts: Vec<SnapshotProviderAccountData>,
     pub group_memberships: Vec<SnapshotGroupMembershipData>,
+    pub newapi_permanent: BTreeMap<gateway_core::policy::NewApiTokenIdentity, ProviderAccountId>,
     pub newapi_default: gateway_core::policy::NewApiTokenAffinityConfig,
     pub newapi_overrides: BTreeMap<
         gateway_core::policy::NewApiTokenIdentity,
@@ -101,6 +102,7 @@ impl RuntimeSnapshotRepository for PgRuntimeSnapshotRepository {
         let group_memberships = load_group_memberships(&mut transaction).await?;
         let (newapi_default, newapi_overrides) =
             load_newapi_affinity_snapshot(&mut transaction).await?;
+        let newapi_permanent = load_newapi_permanent_accounts(&mut transaction).await?;
         transaction
             .commit()
             .await
@@ -118,6 +120,7 @@ impl RuntimeSnapshotRepository for PgRuntimeSnapshotRepository {
             group_memberships,
             newapi_default,
             newapi_overrides,
+            newapi_permanent,
         })
     }
 
@@ -135,6 +138,34 @@ impl RuntimeSnapshotRepository for PgRuntimeSnapshotRepository {
         })?;
         revision_from_i64(revision)
     }
+}
+
+async fn load_newapi_permanent_accounts(
+    transaction: &mut Transaction<'_, Postgres>,
+) -> StoreResult<BTreeMap<gateway_core::policy::NewApiTokenIdentity, ProviderAccountId>> {
+    // 停用或删除账号不撤销绑定，实时资格由请求当前的授权范围和选号器判断
+    let rows = sqlx::query_as::<_, (String, String, String, String)>(
+        "select source_id, user_id, token_id, account_id from newapi_token_account_bindings",
+    )
+    .fetch_all(&mut **transaction)
+    .await
+    .map_err(|e| postgres_unavailable("load New API permanent bindings", e))?;
+    let mut accounts = BTreeMap::new();
+    for (source_id, user_id, token_id, account_id) in rows {
+        let identity = gateway_core::policy::NewApiTokenIdentity {
+            source_id,
+            user_id,
+            token_id,
+        };
+        if !identity.is_valid() {
+            return Err(invalid("invalid New API identity"));
+        }
+        accounts.insert(
+            identity,
+            ProviderAccountId::new(account_id).map_err(|_| invalid("invalid permanent account"))?,
+        );
+    }
+    Ok(accounts)
 }
 
 async fn load_newapi_affinity_snapshot(
@@ -265,7 +296,8 @@ impl SnapshotStorePort for PgRuntimeSnapshotRepository {
                 provider_accounts,
                 group_memberships,
             )
-            .with_newapi_token_affinity(data.newapi_default, data.newapi_overrides))
+            .with_newapi_token_affinity(data.newapi_default, data.newapi_overrides)
+            .with_newapi_permanent_accounts(data.newapi_permanent))
         })
     }
 

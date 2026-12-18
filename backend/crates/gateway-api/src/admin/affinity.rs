@@ -8,7 +8,8 @@ use axum::{
     routing::{get, post},
 };
 use gateway_admin::model::affinity::{
-    AffinityPreviewRequest, AffinityQuery, IdentitySource, NewApiAffinityUpdate, NewApiAffinityView,
+    AffinityPreviewRequest, AffinityQuery, IdentitySource, NewApiAffinityUpdate,
+    NewApiAffinityView, PermanentAffinityUpdate,
 };
 use serde::{Deserialize, Serialize};
 
@@ -38,6 +39,7 @@ fn present<T: Serialize, S: SessionState>(
                     "lastAdmissionAt",
                     "expiresAt",
                     "createdAt",
+                    "updatedAt",
                 ] {
                     if let Some(display) = object
                         .get(key)
@@ -62,6 +64,10 @@ fn map(error: gateway_admin::model::AdminError) -> AdminError {
 
 pub fn router<S: SessionState + Clone + Send + Sync + 'static>() -> Router<S> {
     Router::new()
+        .route(
+            "/api/admin/affinity/permanent",
+            get(permanent::<S>).post(save_permanent::<S>),
+        )
         .route("/api/admin/affinity/sessions", get(list::<S>))
         .route("/api/admin/affinity/sources", get(sources::<S>))
         .route("/api/admin/affinity/sources/save", post(save_source::<S>))
@@ -72,6 +78,28 @@ pub fn router<S: SessionState + Clone + Send + Sync + 'static>() -> Router<S> {
             "/api/admin/affinity/newapi-rule",
             get(newapi_rule::<S>).post(save_newapi_rule::<S>),
         )
+}
+
+async fn permanent<S: SessionState + Send + Sync>(
+    _auth: AdminAuth,
+    State(state): State<S>,
+) -> Result<Json<AdminEnvelope<serde_json::Value>>, AdminError> {
+    present(
+        &state,
+        service(&state)?.permanent_bindings().await.map_err(map)?,
+    )
+}
+
+async fn save_permanent<S: SessionState + Send + Sync>(
+    auth: AdminAuth,
+    State(state): State<S>,
+    AdminJson(update): AdminJson<PermanentAffinityUpdate>,
+) -> Result<Json<AdminEnvelope<Saved>>, AdminError> {
+    service(&state)?
+        .save_permanent_binding(&auth.context().mutation_context(), update)
+        .await
+        .map_err(map)?;
+    Ok(response(Saved { saved: true }))
 }
 
 #[derive(Deserialize)]

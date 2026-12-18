@@ -17,6 +17,32 @@ pub struct NewApiAffinityView {
     pub default: gateway_core::policy::NewApiTokenAffinityConfig,
     pub override_config: Option<gateway_core::policy::NewApiTokenAffinityConfig>,
 }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PermanentAffinityUpdate {
+    pub identity: gateway_core::policy::NewApiTokenIdentity,
+    pub client_key_id: Option<String>,
+    pub account_id: Option<String>,
+    pub expected_account_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermanentAffinityItem {
+    pub identity: gateway_core::policy::NewApiTokenIdentity,
+    pub account_id: String,
+    pub client_key_id: String,
+    pub updated_at: DateTime<Utc>,
+    pub account_name: Option<String>,
+    pub account_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermanentAffinityList {
+    pub items: Vec<PermanentAffinityItem>,
+}
+
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 

@@ -7,6 +7,22 @@ export type AffinityScope = 'session' | 'token'
 export type BindingDirective = { action: 'clear' } | { action: 'reassign' } | { action: 'target', accountId: string }
 export interface IdentitySource { id: string, name: string, enabled: boolean }
 export interface NewApiTokenIdentity { sourceId: string, userId: string, tokenId: string }
+export interface PermanentAffinity { identity: NewApiTokenIdentity, accountId: string, clientKeyId: string | null, updatedAt: string, updatedAtDisplay: string, accountName: string | null, accountEnabled: boolean }
+export function getPermanentAffinity(options: RequestOptions = {}) {
+  return request<{ items: PermanentAffinity[] }>({
+    url: '/api/admin/affinity/permanent',
+    method: 'GET',
+    ...options,
+  })
+}
+export function savePermanentAffinity(data: { identity: NewApiTokenIdentity, clientKeyId: string | null, accountId: string | null, expectedAccountId: string | null }) {
+  return request<{ saved: boolean }>({
+    url: '/api/admin/affinity/permanent',
+    method: 'POST',
+    data,
+    retry: false,
+  })
+}
 export interface NewApiAffinityConfig { enabled: boolean, requestLimit: number, targetAccount: string | null, initialAccount?: string | null }
 export interface NewApiAffinityView { default: NewApiAffinityConfig, overrideConfig: NewApiAffinityConfig | null }
 export interface AffinitySession {

@@ -48,7 +48,15 @@ fn retries_share_admission_but_independent_executions_do_not() {
                 target_account: Some("acct_start".to_owned()),
             },
             BTreeMap::new(),
-        );
+        )
+        .with_newapi_permanent_accounts(BTreeMap::from([(
+            gateway_core::policy::NewApiTokenIdentity {
+                source_id: source_id.to_owned(),
+                user_id: "1".into(),
+                token_id: "3".into(),
+            },
+            gateway_core::account::ProviderAccountId::new("acct_fixed").unwrap(),
+        )]));
         let retry = || Script::Stream {
             account_id: "acct_start",
             items: vec![Err(ProviderError::new(
@@ -76,6 +84,8 @@ fn retries_share_admission_but_independent_executions_do_not() {
             stop(),
             retry(),
             stop(),
+            retry(),
+            stop(),
         ]));
         let service = DefaultExecutionService::new(
             RuntimeSnapshotHandle::new(snapshot),
@@ -87,12 +97,12 @@ fn retries_share_admission_but_independent_executions_do_not() {
             Arc::new(crate::RecordingDiagnostics::default()),
         );
 
-        for _ in 0..2 {
+        for token in ["2", "2", "3"] {
             let authentication = ClientAuthenticationRequest::bearer("sk_start_test")
                 .unwrap()
                 .with_forwarded_caller(ForwardedCallerHeaders {
                     users: vec!["1".to_owned()],
-                    tokens: vec!["2".to_owned()],
+                    tokens: vec![token.to_owned()],
                     ..Default::default()
                 });
             let client = service.authenticate_request(authentication).await.unwrap();
@@ -103,16 +113,27 @@ fn retries_share_admission_but_independent_executions_do_not() {
         }
 
         let contexts = provider.contexts.lock().unwrap();
-        assert_eq!(contexts.len(), 4);
+        assert_eq!(contexts.len(), 6);
+        // 同一用户的另一个 Token 跨重试保持永久配置，不建立计数准入状态
+        for fixed in &contexts[4..] {
+            assert_eq!(
+                fixed.newapi_permanent_account().unwrap().as_str(),
+                "acct_fixed"
+            );
+            assert!(fixed.newapi_token_affinity_rule().is_none());
+            fixed.record_newapi_token_affinity_round(true, "ignored".into());
+            assert_eq!(fixed.newapi_token_affinity_admission(), None);
+        }
         assert!(
             contexts
                 .iter()
                 .all(|context| context.deadline().at().is_none())
         );
         assert!(
-            contexts
+            contexts[..4]
                 .iter()
-                .all(|context| context.newapi_token_affinity_rule().is_some())
+                .all(|context| context.newapi_token_affinity_rule().is_some()
+                    && context.newapi_permanent_account().is_none())
         );
         assert!(
             contexts

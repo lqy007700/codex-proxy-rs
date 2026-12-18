@@ -355,6 +355,11 @@ impl<'a, K: Clone + Eq + Hash> CapacityWait<'a, K> {
             .map_or(Duration::ZERO, |start| start.elapsed())
     }
 
+    /// 转入即时分流前释放原账号队位，保留已消耗的请求等待预算
+    pub fn leave_queue(&mut self) {
+        self.ticket = None;
+    }
+
     pub async fn wait(&mut self, keys: &[K]) -> Result<(), QueueRejection> {
         self.wait_with_priority(keys, |_, waiting| -(waiting as f64))
             .await
