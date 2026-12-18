@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { Account, AccountModelTestDetail, AccountModelTestKind } from '@/api'
-import { ZButton, ZDialog, ZFormItem, ZIconButton, ZInput, ZSelect, ZTextarea } from '@codex-proxy/ui'
+import { ZButton, ZConfirmDialog, ZDialog, ZFormItem, ZIconButton, ZInput, ZSelect, ZTextarea } from '@codex-proxy/ui'
 import { RefreshCw } from '@lucide/vue'
 import { useIntervalFn } from '@vueuse/core'
 import { computed, ref, shallowRef, watch } from 'vue'
@@ -8,6 +8,7 @@ import { computed, ref, shallowRef, watch } from 'vue'
 import { getAccountModels, getAccountModelTestDetail, refreshAccountModels, startAccountModelTest } from '@/api'
 import { useRequestState } from '@/composables/useRequestState'
 import { errorMessage } from '@/utils/operation'
+import { isPromptTooLong, useModelTestTemplates } from '../composables/useModelTestTemplates'
 import AccountIdentityCell from './AccountIdentityCell.vue'
 import AccountModelTestResult from './AccountModelTestResult.vue'
 
@@ -15,7 +16,7 @@ const props = defineProps<{ account: Account, seed?: AccountModelTestDetail }>()
 const emit = defineEmits<{ history: [account: Account], started: [] }>()
 const open = defineModel<boolean>({ required: true })
 
-const templates = [
+const builtInTemplates = [
   {
     value: 'ultraman-sled',
     label: '山姆奥特曼坐雪橇',
@@ -74,17 +75,70 @@ const running = computed(() => Boolean(testId.value) && (!result.value || result
 const canGenerateImage = computed(() => props.account.provider === 'openai'
   && !(props.account.authenticationKind === 'oauth' && props.account.planType?.trim().toLowerCase() === 'free'))
 const visibleKinds = computed(() => kinds.filter(item => item.value !== 'image' || canGenerateImage.value))
-const promptTooLong = computed(() => new TextEncoder().encode(prompt.value).length > 32768)
-const canSubmit = computed(() => !submitting.value && !running.value && (kind.value === 'image' || !models.loading.value)
-  && Boolean(selectedModelId.value && prompt.value.trim())
-  && !promptTooLong.value && (kind.value !== 'image' || canGenerateImage.value))
+const promptTooLong = computed(() => isPromptTooLong(prompt.value))
+const promptReady = computed(() => !submitting.value && !!prompt.value.trim() && !promptTooLong.value
+  && (kind.value !== 'image' || canGenerateImage.value))
+const canSubmit = computed(() => promptReady.value && !!selectedModelId.value && !running.value
+  && (kind.value === 'image' || !models.loading.value))
+
+const { customTemplates, storageError, storageReadable, persist } = useModelTestTemplates()
+const canSavePrompt = computed(() => storageReadable && promptReady.value)
+const templates = computed(() => [
+  ...customTemplates.value.map(item => ({
+    ...item,
+    value: `custom:${item.label}`,
+    disabled: item.kind === 'image' && !canGenerateImage.value,
+    description: `自定义 · ${kinds.find(option => option.value === item.kind)?.label}`,
+  })),
+  ...builtInTemplates.map(item => ({ ...item, kind: 'animation' as const, disabled: false })),
+])
+const selectedCustom = computed(() => customTemplates.value.find(item => `custom:${item.label}` === templateId.value))
+const saveOpen = ref(false)
+const deleteOpen = ref(false)
+const updating = ref(false)
+const templateName = ref('')
+const duplicateName = computed(() => templates.value.some(item => item.label === templateName.value.trim()
+  && (!updating.value || item.value !== templateId.value)))
+
+function openSave(update: boolean) {
+  updating.value = update
+  templateName.value = update
+    ? selectedCustom.value?.label ?? ''
+    : ''
+  saveOpen.value = true
+}
+
+function saveTemplate() {
+  const label = templateName.value.trim()
+  if (!canSavePrompt.value || !label || duplicateName.value)
+    return
+  const template = { label, kind: kind.value, prompt: prompt.value }
+  const items = updating.value
+    ? customTemplates.value.map(item => item === selectedCustom.value
+        ? template
+        : item)
+    : [template, ...customTemplates.value]
+  if (persist(items)) {
+    templateId.value = `custom:${label}`
+    saveOpen.value = false
+  }
+}
+
+function deleteTemplate() {
+  if (persist(customTemplates.value.filter(item => item !== selectedCustom.value))) {
+    templateId.value = undefined
+    deleteOpen.value = false
+  }
+}
 
 function applyTemplate(value?: string) {
+  const item = templates.value.find(item => item.value === value)
+  if (item?.disabled)
+    return
   templateId.value = value
-  const item = templates.find(item => item.value === value)
   if (!item)
     return
-  kind.value = 'animation'
+  kind.value = item.kind
   prompt.value = item.prompt
 }
 
@@ -189,7 +243,7 @@ void loadModels()
       </div>
       <div class="grid gap-3 sm:grid-cols-2">
         <ZFormItem label="题目模板">
-          <ZSelect :model-value="templateId" :options="templates" aria-label="题目模板" placeholder="选择内置题" clearable :disabled="submitting" @update:model-value="applyTemplate" />
+          <ZSelect :model-value="templateId" :options="templates" aria-label="题目模板" placeholder="选择题目" clearable :disabled="submitting" @update:model-value="applyTemplate" />
         </ZFormItem>
         <ZFormItem label="请求类型">
           <ZSelect :model-value="kind" :options="visibleKinds" aria-label="请求类型" :disabled="submitting" @update:model-value="value => kind = value || 'text'" />
@@ -212,9 +266,23 @@ void loadModels()
         <p v-if="promptTooLong" class="m-0 text-z-sm text-z-error-text">
           提示词不能超过 32 KiB
         </p>
-        <ZButton v-if="templateId && !submitting" size="small" class="justify-self-start" @click="applyTemplate(templateId)">
-          恢复原题
-        </ZButton>
+        <div class="flex flex-wrap items-center gap-2">
+          <ZButton size="small" :disabled="!canSavePrompt" @click="openSave(false)">
+            保存为新题
+          </ZButton>
+          <ZButton v-if="selectedCustom" size="small" :disabled="!canSavePrompt" @click="openSave(true)">
+            更新题目
+          </ZButton>
+          <ZButton v-if="templateId" size="small" :disabled="submitting" @click="applyTemplate(templateId)">
+            恢复原题
+          </ZButton>
+          <ZButton v-if="selectedCustom" size="small" type="danger" variant="text" :disabled="submitting" @click="deleteOpen = true">
+            删除题目
+          </ZButton>
+        </div>
+        <p v-if="storageError && !saveOpen && !deleteOpen" class="m-0 text-z-sm text-z-error-text" role="alert">
+          {{ storageError }}
+        </p>
       </ZFormItem>
       <p v-if="submitError || detailRequest.error.value" class="m-0 text-z-sm text-z-error-text" role="alert">
         {{ submitError || detailRequest.error.value }}
@@ -239,4 +307,28 @@ void loadModels()
       </ZButton>
     </template>
   </ZDialog>
+  <ZDialog v-model="saveOpen" :title="updating ? '更新题目' : '保存为新题'" description="仅在当前浏览器保存题目名称、请求类型和提示词" width="28rem">
+    <form @submit.prevent="saveTemplate">
+      <ZFormItem label="题目名称">
+        <ZInput v-model="templateName" aria-label="题目名称" placeholder="输入题目名称" maxlength="80" />
+        <p v-if="duplicateName || storageError" class="m-0 text-z-sm text-z-error-text" role="alert">
+          {{ duplicateName ? '题目名称已存在' : storageError }}
+        </p>
+      </ZFormItem>
+    </form>
+    <template #footer>
+      <ZButton @click="saveOpen = false">
+        取消
+      </ZButton>
+      <ZButton type="primary" :disabled="!templateName.trim() || duplicateName" @click="saveTemplate">
+        保存
+      </ZButton>
+    </template>
+  </ZDialog>
+  <ZConfirmDialog v-model="deleteOpen" title="删除题目" confirm-text="删除" destructive @confirm="deleteTemplate">
+    确定删除「{{ selectedCustom?.label }}」吗？
+    <p v-if="storageError" class="m-0 text-z-sm text-z-error-text" role="alert">
+      {{ storageError }}
+    </p>
+  </ZConfirmDialog>
 </template>
