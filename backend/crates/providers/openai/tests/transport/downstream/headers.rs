@@ -49,7 +49,10 @@ const DOWNSTREAM_CLIENT_HEADERS: &[(&str, &str)] = &[
     ("x-xai-future-field", "future"),
 ];
 
-fn request_with_opaque_headers(use_websocket: bool) -> CodexResponsesRequest {
+fn request_with_opaque_headers(
+    use_websocket: bool,
+    session_id: Option<&str>,
+) -> CodexResponsesRequest {
     let mut context = Map::from_iter([
         (
             "opaque_request_headers".to_owned(),
@@ -81,6 +84,11 @@ fn request_with_opaque_headers(use_websocket: bool) -> CodexResponsesRequest {
                 ["x-still-valid", STANDARD.encode(b"after-invalid")],
                 ["traceparent", STANDARD.encode(b"synthetic-trace")],
                 ["x-openai-fedramp", STANDARD.encode(b"true")],
+                ["x-session-id", STANDARD.encode(b"external-session")],
+                [
+                    "x-conversation-id",
+                    STANDARD.encode(b"external-conversation")
+                ],
                 [
                     "X-OpenAI-Account-Routing-Override",
                     STANDARD.encode(b"client-route")
@@ -119,8 +127,10 @@ fn request_with_opaque_headers(use_websocket: bool) -> CodexResponsesRequest {
             ]),
         ),
         ("turn_state".to_owned(), json!("typed-turn-state")),
-        ("session_id".to_owned(), json!("synthetic-alias")),
     ]);
+    if let Some(session_id) = session_id {
+        context.insert("session_id".to_owned(), json!(session_id));
+    }
     context
         .get_mut("opaque_request_headers")
         .and_then(Value::as_array_mut)
@@ -202,7 +212,7 @@ async fn backend_http_should_preserve_business_headers_without_downstream_transp
         request
     });
     // 不经 API 解码，直接构造协议上下文，验证 Provider 自身的过滤边界
-    let request = request_with_opaque_headers(false);
+    let request = request_with_opaque_headers(false, Some("synthetic-alias"));
     let mut configured_profile = test_wire_profile().snapshot();
     configured_profile.account_routing_override = Some("configured-route".into());
     let profile =
@@ -290,6 +300,14 @@ async fn backend_http_should_preserve_business_headers_without_downstream_transp
         raw_header_values(&raw, "x-openai-fedramp"),
         vec![b"true".to_vec()]
     );
+    assert_eq!(
+        raw_header_values(&raw, "x-session-id"),
+        [b"external-session".to_vec()]
+    );
+    assert_eq!(
+        raw_header_values(&raw, "x-conversation-id"),
+        [b"external-conversation".to_vec()]
+    );
     let session = raw_header_values(&raw, "session-id");
     assert!(uuid::Uuid::parse_str(std::str::from_utf8(&session[0]).unwrap()).is_ok());
     // 指纹头由运行时画像生成，不透传客户端值
@@ -335,6 +353,12 @@ async fn backend_http_should_preserve_business_headers_without_downstream_transp
 
 #[tokio::test]
 async fn backend_websocket_should_preserve_business_headers_without_downstream_transport_headers() {
+    for session_id in [Some("synthetic-alias"), None] {
+        check_websocket_business_headers(session_id).await;
+    }
+}
+
+async fn check_websocket_business_headers(session_id: Option<&str>) {
     let received = Arc::new(Mutex::new(WsHeaderMap::new()));
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -356,11 +380,14 @@ async fn backend_websocket_should_preserve_business_headers_without_downstream_t
             *received_for_server.lock().expect("opaque headers lock") = request.headers().clone();
         })
         .await;
-        let _ = websocket
+        let frame = websocket
             .next()
             .await
             .expect("opaque response.create")
             .expect("valid opaque response.create");
+        let body: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        assert!(body.get("prompt_cache_key").is_none());
+        assert!(body.get("session_id").is_none());
         websocket
             .send(Message::Text(
                 completed_websocket_response("resp_opaque_headers", 1, 1).into(),
@@ -368,7 +395,7 @@ async fn backend_websocket_should_preserve_business_headers_without_downstream_t
             .await
             .expect("send opaque terminal event");
     });
-    let request = request_with_opaque_headers(true);
+    let request = request_with_opaque_headers(true, session_id);
     let mut profile = test_wire_profile().snapshot();
     profile.account_routing_override = Some("configured-route".into());
     let client = CodexBackendClient::new(
@@ -481,8 +508,17 @@ async fn backend_websocket_should_preserve_business_headers_without_downstream_t
         vec![b"configured-route".to_vec()]
     );
     assert_eq!(values("x-openai-fedramp"), vec![b"true".to_vec()]);
+    assert_eq!(values("x-session-id"), [b"external-session".to_vec()]);
+    assert_eq!(
+        values("x-conversation-id"),
+        [b"external-conversation".to_vec()]
+    );
     let session = values("session-id");
-    assert!(uuid::Uuid::parse_str(std::str::from_utf8(&session[0]).unwrap()).is_ok());
+    if session_id.is_some() {
+        assert!(uuid::Uuid::parse_str(std::str::from_utf8(&session[0]).unwrap()).is_ok());
+    } else {
+        assert!(session.is_empty());
+    }
     // WebSocket 逐帧通过 client_metadata 携带轮次状态，握手不绑定 x-codex-turn-state
     assert!(values("x-codex-turn-state").is_empty());
 }

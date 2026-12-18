@@ -84,7 +84,7 @@ impl CodexBackendClient {
         if compress {
             headers.insert(CONTENT_ENCODING, HeaderValue::from_static("zstd"));
         }
-        profile.apply_context_versions(&mut upstream_body);
+        profile.apply_response_identity(&mut upstream_body);
         super::correlation::scope_request(
             &mut upstream_body,
             &mut headers,
@@ -291,7 +291,7 @@ impl CodexBackendClient {
             );
         }
         let mut body = serde_json::Value::Object(std::mem::take(websocket_request.body_mut()));
-        profile.apply_context_versions(&mut body);
+        profile.apply_response_identity(&mut body);
         super::correlation::scope_request(
             &mut body,
             &mut headers,

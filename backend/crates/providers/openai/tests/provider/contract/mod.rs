@@ -1254,7 +1254,7 @@ async fn capture_downstream_request_with_portable_history(
     } else {
         create_account(&store, "acct_provider_contract").await;
     }
-    let operation = Operation::Generate(GenerateRequest::from_protocol_payload(
+    let mut generate = GenerateRequest::from_protocol_payload(
         ProtocolPayload::json_object("openai", original.as_object().unwrap().clone())
             .unwrap()
             .with_context(Map::from_iter([
@@ -1264,11 +1264,25 @@ async fn capture_downstream_request_with_portable_history(
                     json!(if lite { "true" } else { "false" }),
                 ),
             ])),
-    ));
+    );
+    // 显式预热必须取得池化连接，测试 Provider 未安装本地会话身份服务
+    if websocket && original["generate"] == false {
+        generate = generate.with_provider_session_state(
+            ProviderSessionState::new(
+                "openai",
+                Map::from_iter([
+                    ("account_id".into(), json!("acct_provider_contract")),
+                    ("conversation_id".into(), json!("capture-warmup")),
+                    ("continuation_scope".into(), json!("persisted")),
+                ]),
+            )
+            .unwrap(),
+        );
+    }
     let provider = provider_with_base_url(&store, base_url);
     let mut stream = provider
         .execute(
-            planned_request("openai", operation),
+            planned_request("openai", Operation::Generate(generate)),
             context_with_state_owner_location_and_scope(
                 "req_replay_compatibility",
                 "acct_provider_contract",

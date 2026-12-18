@@ -45,6 +45,7 @@ fn payload(websocket: bool, window_number: u64) -> ProtocolPayload {
     ProtocolPayload::json_object("openai", json!({
         "model":"gpt-5.4", "input":input,
         "prompt_cache_key":SESSION_ID, "client_metadata":{
+            "originator":"codex_exec",
             "session_id":SESSION_ID, "thread_id":THREAD_ID, "turn_id":"source-turn",
             "x-client-turn-id":"source-turn",
             "x-codex-window-id":format!("{THREAD_ID}:{window_number}"), "x-codex-parent-thread-id":SESSION_ID,
@@ -69,6 +70,36 @@ fn payload(websocket: bool, window_number: u64) -> ProtocolPayload {
             ["baggage",STANDARD.encode("sentry-release=synthetic")]
         ])),
     ]))
+}
+
+#[tokio::test]
+async fn responses_sync_only_existing_string_originators_including_websocket_warmup() {
+    let originator = wire_profile().snapshot().originator;
+    for api_key in [false, true] {
+        for (websocket, warmup) in [(false, false), (true, false), (true, true)] {
+            let mut body = json!({"model":"gpt-5.4", "input":[], "client_metadata":{
+                "originator":"codex_exec", "extension":{"originator":"nested"}
+            }});
+            if warmup {
+                body["generate"] = json!(false);
+            }
+            let sent = capture_downstream_request(body, api_key, websocket, false).await;
+            assert_eq!(sent["client_metadata"]["originator"], originator);
+            assert_eq!(sent["client_metadata"]["extension"]["originator"], "nested");
+        }
+    }
+    for metadata in [
+        json!({}),
+        json!({"originator":null}),
+        json!({"originator":42}),
+    ] {
+        let body = json!({"model":"gpt-5.4", "input":[], "client_metadata":metadata});
+        let sent = capture_downstream_request(body, false, true, false).await;
+        assert_eq!(
+            sent["client_metadata"].get("originator"),
+            metadata.get("originator")
+        );
+    }
 }
 
 #[test]
@@ -100,7 +131,7 @@ async fn account_correlation_preserves_turns_across_transports_and_account_switc
     create_account(&stores[0], "acct_scope_same").await;
     create_account(&stores[1], "acct_scope_new").await;
     let mut captures = Vec::new();
-    for account in [0, 0, 1, 0] {
+    for (account, passthrough) in [(0, false), (0, true), (1, false), (0, false)] {
         for (window_number, websocket) in [(0, false), (0, true), (1, false), (1, true)] {
             let (base_url, capture): (
                 String,
@@ -147,7 +178,24 @@ async fn account_correlation_preserves_turns_across_transports_and_account_switc
                     }),
                 )
             };
-            let mut stream = provider_with_base_url(&stores[account], base_url)
+            let provider = provider_with_base_url(&stores[account], base_url);
+            let profile = passthrough.then(|| {
+                provider
+                    .resolve_request_profile(&OpaqueProviderData::new(
+                        json!({"mode":"passthrough"}).as_object().unwrap().clone(),
+                    ))
+                    .unwrap()
+            });
+            let attempt = context_for_request(
+                RequestAttemptContext::new(
+                    ModelRequestId::new("req_correlation").unwrap(),
+                    ClientApiKeyId::new("key_openai_contract").unwrap(),
+                )
+                .with_request_profile(profile)
+                .with_request_location(Some(global_request_location())),
+                CancellationToken::new(),
+            );
+            let mut stream = provider
                 .execute(
                     planned_request(
                         "openai",
@@ -156,7 +204,7 @@ async fn account_correlation_preserves_turns_across_transports_and_account_switc
                             window_number,
                         ))),
                     ),
-                    context("req_correlation", CancellationToken::new()),
+                    attempt,
                 )
                 .await
                 .unwrap();
@@ -179,6 +227,11 @@ async fn account_correlation_preserves_turns_across_transports_and_account_switc
                 ["sentry-environment=synthetic", "sentry-release=synthetic"]
             );
             let flat = &body["client_metadata"];
+            if passthrough {
+                assert_eq!(flat["originator"], "codex_exec");
+            } else {
+                assert_eq!(flat["originator"], headers["originator"].to_str().unwrap());
+            }
             assert_eq!(
                 flat["ws_request_header_traceparent"],
                 headers["traceparent"].to_str().unwrap()

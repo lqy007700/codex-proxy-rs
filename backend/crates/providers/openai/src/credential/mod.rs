@@ -24,7 +24,7 @@ mod types;
 pub(crate) use affinity::{
     CodexSessionAffinity, derive_codex_cyber_policy_session_key,
     derive_codex_endpoint_session_affinity, derive_codex_session_affinity,
-    derive_codex_transport_key, derive_endpoint_affinity_with_headers,
+    derive_codex_transport_key, derive_endpoint_affinity_with_headers, derive_header_preference,
     derive_live_session_affinity, derive_messages_session_affinity, derive_turn_alias,
     root_session_affinity,
 };

@@ -824,7 +824,7 @@ impl Provider for CodexProvider {
         {
             return Err(continuation_replay_required_error("scope_unavailable"));
         }
-        // 跨协议转换在选号后执行，选号前只按各自协议读取明确的会话身份
+        // Messages 跨协议转换在选号后执行，Chat 在 API 入口已转为 Responses
         let upstream = (generate.protocol_payload().protocol() == OPENAI_PROTOCOL)
             .then(|| encode_generate_payload(generate, upstream_model.as_str()))
             .transpose()
@@ -856,6 +856,23 @@ impl Provider for CodexProvider {
                 prepared.check_model_continuation(&context, account, upstream_model.as_str())?;
             }
         }
+        // 扩展头只参与原生新请求选号，不进入轮次别名、续接和 WS 历史归属
+        let header_preference = preselection
+            .as_ref()
+            .filter(|prepared| {
+                prepared.session_affinity.is_none()
+                    && prepared.previous_session.is_none()
+                    && !guardian
+                    && context.continuation_attempt() == ContinuationAttempt::None
+                    && context.account_selection_policy().openai_account_affinity()
+                        != AccountAffinity::Relaxed
+            })
+            .and_then(|prepared| {
+                crate::credential::derive_header_preference(
+                    &prepared.upstream,
+                    &context.session_namespace(),
+                )
+            });
         let (selection_session_affinity, selection_cyber_policy_key, requires_websocket) =
             preselection.map_or(adapter_affinity.unwrap_or((None, None, false)), |prepared| {
                 let requires_websocket =
@@ -890,6 +907,9 @@ impl Provider for CodexProvider {
                 UpstreamSendState::NotSent,
             ));
         }
+        let account_affinity = selection_session_affinity
+            .as_ref()
+            .or(header_preference.as_ref());
         let selection_started_at = Instant::now();
         let selection = async {
             self.selector
@@ -898,12 +918,10 @@ impl Provider for CodexProvider {
                         upstream_model: upstream_model.as_str(),
                         request_url: &self.responses_url,
                         attempt: &context,
-                        session_affinity_key: selection_session_affinity
-                            .as_ref()
-                            .map(|affinity| affinity.key()),
+                        session_affinity_key: account_affinity.map(CodexSessionAffinity::key),
                     },
                     selection_cyber_policy_key.as_ref(),
-                    selection_session_affinity.as_ref(),
+                    account_affinity,
                     requires_websocket,
                     guardian,
                     direct_model,

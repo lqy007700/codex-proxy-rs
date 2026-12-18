@@ -75,6 +75,74 @@ async fn chat_history_requires_the_same_logical_session_even_with_a_shared_cache
     assert_eq!(frames[2]["input"].as_array().unwrap().len(), 5);
 }
 
+#[tokio::test]
+async fn header_preference_spillover_preserves_unowned_turn_state_without_binding_a_turn() {
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_subagent_a").await;
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(CAPTURE_COMPLETED_SSE, "text/event-stream"),
+        )
+        .expect(3)
+        .mount(&server)
+        .await;
+    let provider = provider_with_affinity_and_base_url_and_leases(
+        &store,
+        affinity.clone(),
+        server.uri(),
+        leases.clone(),
+    );
+    let operation = Operation::Generate(request(
+        json!({"model":"gpt-5.4", "input":"hello"}),
+        Map::from_iter([
+            (
+                "opaque_request_headers".into(),
+                json!([["x-session-id", STANDARD.encode("external")]]),
+            ),
+            ("use_websocket".into(), json!(false)),
+            ("turn_id".into(), json!("unowned-turn")),
+            ("turn_state".into(), json!("client-turn-state")),
+        ]),
+    ));
+    // 扩展头只表示选号偏好，临时分流不能推断客户端轮次属于原账号
+    for (index, expected) in ["acct_subagent_a", "acct_subagent_b", "acct_subagent_a"]
+        .into_iter()
+        .enumerate()
+    {
+        if index == 1 {
+            create_account(&store, "acct_subagent_b").await;
+            leases
+                .busy_accounts
+                .lock()
+                .unwrap()
+                .insert(ProviderAccountId::new("acct_subagent_a").unwrap());
+        } else {
+            leases.busy_accounts.lock().unwrap().clear();
+        }
+        let attempt = session_binding::preferred_context(
+            &format!("req_hint_{index}"),
+            contract_account_scope(),
+        );
+        let mut stream = provider
+            .clone()
+            .execute(planned_request("openai", operation.clone()), attempt)
+            .await
+            .unwrap();
+        assert_eq!(stream.metadata().provider_account_id().as_str(), expected);
+        while let Some(event) = stream.next().await {
+            event.unwrap();
+        }
+    }
+    assert_eq!(affinity.binding_count(), 1);
+    assert!(affinity.alias_ttls().is_empty());
+    for sent in server.received_requests().await.unwrap() {
+        assert_eq!(sent.headers["x-codex-turn-state"], "client-turn-state");
+    }
+}
+
 fn compaction_body() -> Value {
     json!({
         "model": "gpt-5.4", "stream": true, "store": false,

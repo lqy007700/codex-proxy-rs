@@ -197,7 +197,7 @@ HTTPS 来源以及缺失、`null` 或非法来源保留 `Secure`。`HttpOnly`、
 | `50202` | 无法确认令牌轮换结果，包括 xAI 返回无效的新凭据 | 先核对账号状态，不要自动重发可能已轮换的一次性令牌 |
 | `50301` | 刷新服务或依赖暂不可用 | 检查出站连接与依赖服务后重试 |
 
-OpenAI 上游 `401` 按 `50201` 返回，不代表管理员会话失效，也不要求管理端重新登录。
+手动刷新 OpenAI 凭据时，上游 `401` 明确指出[刷新令牌失效](#openai-身份额度与状态)会返回 `40001`，其余 `401` 返回 `50201`。两者都无需重新登录管理端。
 Codex PAT 验证服务不可用和身份响应无效分别返回 `50301`、`50201` 及对应的安全提示
 
 ### 页面时间合同
@@ -1687,6 +1687,8 @@ OpenAI 授权码交换与令牌刷新请求的连接超时为 30 秒，单次上
 
 ### OpenAI 身份、额度与状态
 
+刷新接口返回 `refresh_token_expired`、`refresh_token_reused` 或 `refresh_token_invalidated` 时，需重新授权该账号。手动刷新和仅用刷新令牌同步导入返回 `40001`，保留已有凭据。后台续期将当前凭据标为过期并停止重试。其他 `401` 仍按退避策略重试，恢复期限为访问令牌到期后两小时
+
 - OAuth 文件导入接受 camelCase 与 snake_case 的三个 token 字段，内部统一保存为
   `accessToken`、`refreshToken`、`idToken`，不接受含义模糊的 `token`。
   仅有 refresh token 时先换取 access token
@@ -2084,7 +2086,7 @@ HTTP 返回 `429`，`error.code` 为 `key_daily_budget_exceeded` 或 `key_weekly
 从 Key 或请求详情进入的筛选范围会保留，页面可返回全部绑定
 
 此页只覆盖已观测且未过期的 OpenAI 绑定，不包含全部历史请求；xAI 的确定性选号不产生可管理的持久绑定。
-New API 已识别 Token 无会话标识时也可建立管理记录，不计入会话数，未知轮次不推测会话
+[扩展头选号提示](#账号亲和与换号)产生的绑定计入会话数。New API 已识别 Token 在没有会话标识和提示时也可建立 Token 管理记录，记录本身不计入会话数，未知轮次不推测会话
 
 | 方法 | 路径 | 作用 |
 | --- | --- | --- |
@@ -2332,7 +2334,11 @@ Guardian 以 `subagent_kind` 或 `client_metadata.x-openai-subagent` 值 `guardi
 - `preferred`（优先）：会话内所有可关联请求优先主账号，繁忙、限流冷却或不支持当前模型时临时分流并保留绑定；账号不可用或确认持续额度耗尽时，安全新链可迁移到可用普通账号
 - `strict`（严格）：同一会话共用账号，后代请求等待当前账号并跟随根请求换号
 
-New API 已识别 Token 在 `preferred` 与 `strict` 下按会话亲和。没有可靠会话标识时按调度策略选号，不沿用其他会话的账号。
+`preferred` 和 `strict` 下，OpenAI 原生 Responses 与 Chat Completions 普通生成请求优先使用 Codex 会话身份。缺少会话身份时，依次读取 `X-Session-ID` 和 `X-Conversation-ID`，跳过空值和纯空白值。同一调用方在两个接口使用相同头名和值时共用选号绑定，头名不同则分别绑定
+
+扩展头按业务头透传，仅用于选号，不生成 `session-id`、`prompt_cache_key`、轮次关联或原生续接身份。`relaxed` 模式忽略这些选号提示
+
+New API 已识别 Token 在 `preferred` 与 `strict` 下按会话亲和。缺少会话身份且没有有效选号提示时按调度策略选号，不沿用其他会话的账号。
 管理员指定账号优先于自动切换，自动切换优先于单会话调整和普通会话亲和。指定账号仅在安全新链上优先使用，不支持模型、繁忙或不可用时允许在授权范围内分流，不撤销指定
 
 启用 [New API Token 切换规则](#账号亲和管理)后，以本轮首次绑定的账号判断是否符合源账号条件，源账号为空时任意首次账号均符合。符合时按 Token 跨会话累计成功准入的逻辑请求，同一请求的重试不重复计数；达到阈值后的下一个请求开始指定目标账号，后续请求持续使用该目标。
@@ -2522,7 +2528,7 @@ UA 须为 1 至 4096 字节的单行可见 ASCII 文本，首尾不能含空白�
 ```
 
 TUI 默认标识为 `codex-tui`，Exec 为 `codex_exec`，入口后缀使用同一次解析的 Core 版本。
-`originator` 覆盖只更改产品名前缀和配套头，后缀仍表示所选入口。省略 `osType` 使用平台名称；
+覆盖 `originator` 会更改 UA 产品名前缀和配套头，后缀仍表示所选入口。省略 `osType` 使用平台名称；
 自定义运行环境在自动更新时保持不变。未指定 `cliEntry` 时使用 `codex_cli_rs` 默认值且不添加入口后缀
 
 `terminal` 填写官方客户端的真实终端标记，如 `iTerm.app/3.5.0`、`vscode/1.99.0`、`Apple_Terminal`、
@@ -2551,10 +2557,12 @@ Windows/Linux 通过 ETag 检查更新，未变化时复用已核验版本；CLI
 WebSocket 使用 rustls；配置自定义 CA 时 HTTP 也使用 rustls。TLS 指纹需按实际部署平台与传输路径核验。
 未完成本次启动检查时 `checkedAt` 为 `null`。非法或当前不可用的选择返回 `400`，保存失败不提交其他修改
 
-Responses 的自动 Desktop Git 上下文与请求头使用同一画像快照：已有 `appServerVersion` 同步为 Core 版本，
+指定客户端身份时，Responses 将 HTTP 正文和 WebSocket 帧中已有的字符串 `client_metadata.originator` 同步为本次请求的 `originator`，包括预热和精确续接。透传时保留原值，字段缺失或值不是字符串时不改写
+
+指定身份时，Responses 的自动 Desktop Git 上下文与请求头使用同一画像快照。已有 `appServerVersion` 同步为 Core 版本，
 `appVersion` 同步为 Desktop 版本；CLI 或自定义 UA 未提供 Desktop 版本时使用 `null`。
 只处理完整、可解析的自动上下文，保留 Git 状态、会话字段和普通对话，不补充缺少的版本字段。
-该同步不依赖隐私策略开关；显式隐私规则在其后执行，仍可覆盖最终字段
+上述同步不依赖隐私策略开关，显式隐私规则在其后执行，仍可覆盖最终字段
 
 配置在请求开始时冻结，Provider 首次解析的版本用于该请求的全部重试与换号。
 已建立 WebSocket 的精确续写沿用所属连接；新请求使用保存后的选择

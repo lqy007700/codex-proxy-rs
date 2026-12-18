@@ -1281,7 +1281,10 @@ async fn old_native_continuation_cannot_restore_the_pre_migration_account() {
     assert!(server.received_requests().await.unwrap().is_empty());
 }
 
-fn preferred_context(request_id: &str, scope: Arc<FrozenAccountScope>) -> AttemptContext {
+pub(super) fn preferred_context(
+    request_id: &str,
+    scope: Arc<FrozenAccountScope>,
+) -> AttemptContext {
     preferred_context_with_ttl(request_id, scope, Duration::from_secs(24 * 3600))
 }
 
@@ -1316,6 +1319,134 @@ fn context_with_affinity_policy(
         None,
         CancellationToken::new(),
     )
+}
+
+#[tokio::test]
+async fn header_preferences_respect_native_sessions_mode_and_caller_scope() {
+    use gateway_core::account::AccountAffinity::{Preferred, Relaxed, Strict};
+    use gateway_core::policy::CallerIdentity;
+    use gateway_core::provider_ports::ProviderAffinityScope;
+
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_affinity").await;
+    let select = async |mode,
+                        key: &str,
+                        token: Option<&str>,
+                        native: &str,
+                        session: &str,
+                        conversation: &str,
+                        chat: bool| {
+        let affinity = Arc::new(MemorySessionAffinity::default());
+        let provider = provider_with_affinity(&store, affinity.clone());
+        let payload = ProtocolPayload::json_object(
+            "openai",
+            json!({
+                "model":"gpt-5.4", "input":"hello", "prompt_cache_key":"same-cache"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        )
+        .unwrap()
+        .with_context(Map::from_iter([
+            ("session_id".into(), json!(native)),
+            ("chat_completions".into(), json!(chat)),
+            (
+                "opaque_request_headers".into(),
+                json!([
+                    ["X-Session-ID", STANDARD.encode("  ")],
+                    ["x-session-id", STANDARD.encode(session)],
+                    ["X-Conversation-ID", STANDARD.encode(conversation)]
+                ]),
+            ),
+        ]));
+        let mut request = RequestAttemptContext::new(
+            ModelRequestId::new("req_header_pref").unwrap(),
+            ClientApiKeyId::new(key).unwrap(),
+        );
+        if let Some(token) = token {
+            request = request.with_caller_identity(CallerIdentity::NewApi {
+                source_id: "source".into(),
+                user_id: "101".into(),
+                token_id: token.into(),
+            });
+        }
+        let attempt = AttemptContext::new(
+            request,
+            NonZeroU32::MIN,
+            SystemTime::now() + Duration::from_secs(5),
+            account_policy().with_openai_account_affinity(mode),
+            AccountAttemptContext::new(BTreeSet::new(), None, None)
+                .with_account_scope(contract_account_scope()),
+            None,
+            CancellationToken::new(),
+        );
+        let operation = Operation::Generate(GenerateRequest::from_protocol_payload(payload));
+        drop(
+            provider
+                .execute(planned_request("openai", operation), attempt)
+                .await
+                .unwrap(),
+        );
+        affinity
+            .observations_snapshot()
+            .iter()
+            .any(|o| o.binding_scope == ProviderAffinityScope::Session)
+            .then(|| {
+                let ((_, key), _) = affinity.binding_for_scope(ProviderAffinityScope::Session);
+                key
+            })
+    };
+    let session = select(Strict, "key_a", None, "", "one", "two", false)
+        .await
+        .unwrap();
+    assert_eq!(
+        select(Preferred, "key_a", None, "", "one", "three", true).await,
+        Some(session.clone())
+    );
+    assert_ne!(
+        select(Strict, "key_a", None, "", " ", "one", false)
+            .await
+            .unwrap(),
+        session
+    );
+    assert_ne!(
+        select(Strict, "key_b", None, "", "one", "two", false)
+            .await
+            .unwrap(),
+        session
+    );
+    let native = select(Strict, "key_a", None, "one", "one", "two", false)
+        .await
+        .unwrap();
+    assert_ne!(native, session);
+    assert_eq!(
+        select(Strict, "key_a", None, "one", "other", "", true).await,
+        Some(native)
+    );
+    assert!(
+        select(Relaxed, "key_a", None, "", "one", "two", false)
+            .await
+            .is_none()
+    );
+    assert!(
+        select(Strict, "key_a", None, "", "", " ", false)
+            .await
+            .is_none()
+    );
+    let proxied = select(Strict, "key_a", Some("1"), "", "", "one", false)
+        .await
+        .unwrap();
+    assert_eq!(
+        select(Strict, "key_b", Some("1"), "", "", "one", true).await,
+        Some(proxied.clone())
+    );
+    assert_ne!(
+        select(Strict, "key_a", Some("2"), "", "", "one", false)
+            .await
+            .unwrap(),
+        proxied
+    );
 }
 
 #[tokio::test]

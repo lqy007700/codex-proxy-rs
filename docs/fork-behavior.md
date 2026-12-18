@@ -85,6 +85,7 @@ Core 统一负责退避、阶段推进和安全重放，Provider 负责错误分
 ### New API Token 切换规则
 
 同一 Token 的会话独立调度，切换规则跨会话计数，按本轮首次绑定账号判断资格。停用目标账号调度时，普通新请求恢复常规选号，保留本轮资格与计数。
+缺少原生会话时，Chat 和 Responses 可按扩展头提示选号，沿用调用方隔离与指定账号优先级。无提示时保持普通轮换，提示本身不授权复用 WebSocket 历史，见[传输与亲和测试](../backend/crates/providers/openai/tests/provider/contract/transport.rs)
 管理端调整整个 Key 时暂停本轮计数和自动切换，调整单个会话不影响其他会话或计数。
 完整合同见[账号亲和与换号](api.md#账号亲和与换号)，回归入口为 [Token 选号测试](../backend/crates/providers/openai/tests/credential/contract/token_count.rs)和 [Redis 绑定测试](../backend/crates/gateway-store/tests/redis/provider_session_affinity.rs)
 

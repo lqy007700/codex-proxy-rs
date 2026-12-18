@@ -259,15 +259,21 @@ impl AffinitySelection {
         }
     }
 
-    fn telemetry(&self, selected_account: &ProviderAccountId) -> AffinityTelemetry {
+    fn telemetry(
+        &self,
+        selected_account: &ProviderAccountId,
+        preference_only: bool,
+    ) -> AffinityTelemetry {
         AffinityTelemetry {
             affinity_hit: self.bound_account.as_ref() == Some(selected_account)
                 && self.escape_reason.is_none(),
             escape_reason: self.escape_reason,
-            account_switch: self
-                .bound_account
-                .as_ref()
-                .is_some_and(|bound| bound != selected_account),
+            // 选号提示不证明客户端轮次归属，临时分流不能据此清理轮次状态
+            account_switch: !preference_only
+                && self
+                    .bound_account
+                    .as_ref()
+                    .is_some_and(|bound| bound != selected_account),
         }
     }
 }
@@ -2202,8 +2208,11 @@ impl CodexCredentialSelector {
                             )
                             .await?;
                         }
-                        let affinity_telemetry = affinity.telemetry(account.id());
                         let affinity_observation = request.session_affinity_observation;
+                        let preference_only = manual_preference.is_none()
+                            && affinity_observation
+                                .is_some_and(CodexSessionAffinity::is_header_preference);
+                        let affinity_telemetry = affinity.telemetry(account.id(), preference_only);
                         tracing::info!(
                             request_id = %request.attempt.request_id(),
                             attempt_index = request.attempt.attempt_index().get(),

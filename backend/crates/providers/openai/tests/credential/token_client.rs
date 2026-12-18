@@ -480,7 +480,7 @@ async fn refresh_token_reuse_should_be_classified_as_invalid_grant() {
 }
 
 #[tokio::test]
-async fn generic_invalid_grant_should_remain_transient_like_official_codex() {
+async fn generic_invalid_grant_should_remain_transient() {
     let body = r#"{"error":"invalid_grant","error_description":"not the official refresh error message field"}"#;
     let failure = refresh_failure(400, body).await;
     let diagnostic = format!("{failure:?} {failure}");
@@ -489,7 +489,7 @@ async fn generic_invalid_grant_should_remain_transient_like_official_codex() {
         message, upstream, ..
     } = failure
     else {
-        panic!("unknown official refresh code must remain transient");
+        panic!("generic invalid_grant must remain transient");
     };
     assert_eq!(message, None);
     let upstream = upstream.expect("complete upstream failure");
@@ -499,7 +499,7 @@ async fn generic_invalid_grant_should_remain_transient_like_official_codex() {
 }
 
 #[tokio::test]
-async fn unauthorized_should_preserve_upstream_details_and_remain_retryable() {
+async fn unauthorized_with_unknown_code_should_preserve_details_and_remain_retryable() {
     let body = r#"{
         "error": {
             "message": "Invalid refresh token.",
@@ -514,7 +514,7 @@ async fn unauthorized_should_preserve_upstream_details_and_remain_retryable() {
         message, upstream, ..
     } = failure
     else {
-        panic!("production policy gives every 401 a bounded recovery window");
+        panic!("a 401 without a terminal refresh code must remain retryable");
     };
     assert_eq!(message.as_deref(), Some("Invalid refresh token."));
     let upstream = upstream.expect("complete upstream failure");
@@ -522,22 +522,6 @@ async fn unauthorized_should_preserve_upstream_details_and_remain_retryable() {
     assert_eq!(upstream.code(), Some("invalid_refresh_token"));
     assert_eq!(upstream.error_type(), Some("invalid_request_error"));
     assert_eq!(upstream.body(), body);
-}
-
-#[tokio::test]
-async fn unauthorized_should_back_off_even_with_a_recognized_refresh_code() {
-    let failure = refresh_failure(
-        401,
-        r#"{"error":{"code":"refresh_token_expired","message":"Refresh token expired."}}"#,
-    )
-    .await;
-
-    assert_transport_failure(
-        &failure,
-        401,
-        Some("Refresh token expired."),
-        r#"{"error":{"code":"refresh_token_expired","message":"Refresh token expired."}}"#,
-    );
 }
 
 #[tokio::test]
@@ -584,17 +568,32 @@ async fn token_revoked_text_without_invalid_grant_should_remain_temporary() {
 }
 
 #[tokio::test]
-async fn recognized_refresh_code_should_be_permanent_on_non_unauthorized_status() {
-    for status in [500, 502, 503, 429] {
-        let failure = refresh_failure(
-            status,
-            r#"{"error":{"code":"refresh_token_expired","message":"Refresh token expired."}}"#,
-        )
-        .await;
-        assert!(
-            matches!(failure, RefreshFailure::InvalidGrant { .. }),
-            "official refresh code must take precedence for status {status}"
-        );
+async fn unstructured_unauthorized_should_remain_a_transport_failure() {
+    let failure = refresh_failure(401, "Unauthorized").await;
+
+    assert_transport_failure(&failure, 401, None, "Unauthorized");
+}
+
+#[tokio::test]
+async fn recognized_refresh_codes_should_take_precedence_over_http_status() {
+    let expired =
+        r#"{"error":{"code":"refresh_token_expired","message":"Refresh token expired."}}"#;
+    for (status, body) in [
+        (401, expired),
+        (401, r#"{"error":"refresh_token_reused"}"#),
+        (401, r#"{"code":"refresh_token_invalidated"}"#),
+        (429, expired),
+        (500, expired),
+        (502, expired),
+        (503, expired),
+    ] {
+        let failure = refresh_failure(status, body).await;
+        let RefreshFailure::InvalidGrant { upstream, .. } = failure else {
+            panic!("explicit refresh-token rejection must be terminal for HTTP {status}");
+        };
+        let upstream = upstream.expect("complete upstream failure");
+        assert_eq!(upstream.status(), status);
+        assert_eq!(upstream.body(), body);
     }
 }
 

@@ -10,6 +10,7 @@ use crate::transport::protocol::responses::CodexResponsesRequest;
 use crate::transport::request::derive_conversation_anchor;
 
 const AFFINITY_KEY_HASH_LENGTH: usize = 12;
+const PREFERENCE_HEADERS: [&str; 2] = ["x-session-id", "x-conversation-id"];
 
 /// 一次请求派生出的账号亲和键及其结构化日志上下文
 pub(crate) struct CodexSessionAffinity {
@@ -89,7 +90,16 @@ impl CodexSessionAffinity {
 
     #[must_use]
     pub(crate) fn anchor(&self) -> &str {
-        &self.anchor
+        // 外部业务头可能包含不透明标识，日志只输出绑定摘要
+        if self.is_header_preference() {
+            self.key_hash()
+        } else {
+            &self.anchor
+        }
+    }
+
+    pub(crate) fn is_header_preference(&self) -> bool {
+        PREFERENCE_HEADERS.contains(&self.anchor_source)
     }
 
     #[must_use]
@@ -117,6 +127,24 @@ pub(crate) fn derive_codex_session_affinity(
         client_api_key_id,
     )
     .map(|affinity| affinity.with_follow_only(request.client_account_follow_only))
+}
+
+/// Chat 已在 API 入口转为 Responses，两个入口按同一调用方和头名隔离选号提示
+pub(crate) fn derive_header_preference(
+    request: &CodexResponsesRequest,
+    namespace: &str,
+) -> Option<CodexSessionAffinity> {
+    if request.client_account_follow_only || request.previous_response_id().is_some() {
+        return None;
+    }
+    PREFERENCE_HEADERS.into_iter().find_map(|name| {
+        let id = request
+            .passthrough_headers
+            .get_all(name)
+            .iter()
+            .find_map(|value| non_empty(value.to_str().ok()))?;
+        session_affinity(name, id.to_owned(), None, namespace)
+    })
 }
 
 pub(crate) fn root_session_affinity(
