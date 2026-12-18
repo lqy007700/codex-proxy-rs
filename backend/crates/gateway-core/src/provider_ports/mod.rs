@@ -10,11 +10,12 @@ pub use lease::{
 };
 mod affinity;
 pub use affinity::{
-    ProviderAccountAdmission, ProviderAffinityScope, ProviderRoundRobinAdmission,
-    ProviderSessionAffinityKey, ProviderSessionAffinityPort, ProviderSessionAlias,
-    ProviderSessionBinding, ProviderSessionClaim, ProviderSessionExclusionPort,
-    ProviderSessionExclusions, ProviderSessionObservation, ProviderTokenRequestAdmission,
-    ProviderTokenRequestState, SessionBindingDirective,
+    ProviderAccountAdmission, ProviderAffinityScope, ProviderResourceStore,
+    ProviderRoundRobinAdmission, ProviderSessionAffinityKey, ProviderSessionAffinityPort,
+    ProviderSessionAlias, ProviderSessionBinding, ProviderSessionClaim,
+    ProviderSessionExclusionPort, ProviderSessionExclusions, ProviderSessionObservation,
+    ProviderTokenRequestAdmission, ProviderTokenRequestState, ResourceUpdate,
+    SessionBindingDirective,
 };
 mod session_affinity;
 pub use session_affinity::ProviderSessionAffinityState;

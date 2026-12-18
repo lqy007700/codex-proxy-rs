@@ -9,8 +9,10 @@ mod client_json;
 mod client_live;
 mod client_messages;
 mod client_stream;
+mod client_video;
 pub(crate) mod connection;
 mod correlation;
+pub(crate) use correlation::{replace_body_fragment, scope_file_thread, scope_mcp_metadata};
 pub mod diagnostics;
 mod downstream;
 pub mod endpoints;
@@ -19,6 +21,7 @@ mod outbound;
 pub mod profile;
 pub mod profile_avatar;
 pub mod profile_statistics;
+mod projection;
 pub mod protocol;
 pub mod request;
 pub mod reset_credits;
@@ -27,7 +30,8 @@ pub(crate) mod routing_affinity;
 pub(crate) mod session;
 pub mod subscription;
 pub(crate) use downstream::{
-    normalize_selected_codex_downstream_body, normalize_selected_responses_input_ids,
+    has_plaintext_reasoning_shape, normalize_selected_codex_downstream_body,
+    normalize_selected_responses_input_ids,
 };
 pub(crate) use endpoints::parse_upstream_base_url;
 pub mod tls;
@@ -42,11 +46,10 @@ pub use self::{
         CodexModelCatalogSnapshot, parse_codex_model_catalog,
     },
     client::{
-        CodexAccountSelectionTelemetry, CodexBackendClient, CodexBackendJsonResponse,
-        CodexBackendSseStream, CodexBackendStreamingResponse, CodexBackendTransport,
-        CodexClientError, CodexClientResult, CodexRateLimitUpdates, CodexRequestContext,
-        CodexResponseMetadataUpdates, CodexTransportDecision, CodexTransportMetrics,
-        build_reqwest_client,
+        CodexAccountSelectionTelemetry, CodexBackendClient, CodexBackendSseStream,
+        CodexBackendStreamingResponse, CodexBackendTransport, CodexClientError, CodexClientResult,
+        CodexRateLimitUpdates, CodexRequestContext, CodexResponseMetadataUpdates,
+        CodexTransportDecision, CodexTransportMetrics, build_reqwest_client,
     },
     client_live::CodexLiveCallResponse,
     diagnostics::{CodexUpstreamDiagnostics, CodexUpstreamSendPhase},

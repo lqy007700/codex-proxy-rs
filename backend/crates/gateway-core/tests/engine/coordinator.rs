@@ -523,6 +523,9 @@ struct FinalState {
     upstream_response_ms: Option<u64>,
     upstream_api_overhead_ms: Option<f64>,
     upstream_engine_ms: Option<f64>,
+    upstream_model_ttft_ms: Option<f64>,
+    upstream_model_generation_ms: Option<f64>,
+    upstream_pre_visible_inference_ms: Option<f64>,
     provider_metadata_json: Option<String>,
     cost_source: CostSource,
     cost_ticks: Option<u128>,
@@ -703,6 +706,11 @@ impl ExecutionStore for FakeStore {
                 upstream_response_ms: finalization.timings.upstream_response_ms,
                 upstream_api_overhead_ms: finalization.timings.upstream_api_overhead_ms,
                 upstream_engine_ms: finalization.timings.upstream_engine_ms,
+                upstream_model_ttft_ms: finalization.timings.upstream_model_ttft_ms,
+                upstream_model_generation_ms: finalization.timings.upstream_model_generation_ms,
+                upstream_pre_visible_inference_ms: finalization
+                    .timings
+                    .upstream_pre_visible_inference_ms,
                 provider_metadata_json: finalization.provider_metadata_json,
                 cost_source: finalization.cost.source(),
                 cost_ticks: finalization
@@ -2201,6 +2209,9 @@ fn discarded_attempt_observation_does_not_leak_into_retry_result() {
         upstream_response_ms: Some(7_000),
         upstream_api_overhead_ms: Some(120.25),
         upstream_engine_ms: Some(6400.0),
+        upstream_model_ttft_ms: Some(0.0),
+        upstream_model_generation_ms: Some(1.75),
+        upstream_pre_visible_inference_ms: Some(1.25),
         ..ProviderResponseTimings::default()
     });
     let second_observation = ProviderResponseObservation::new(
@@ -2294,6 +2305,9 @@ fn discarded_attempt_observation_does_not_leak_into_retry_result() {
     assert_eq!(finalization.upstream_response_ms, None);
     assert_eq!(finalization.upstream_api_overhead_ms, None);
     assert_eq!(finalization.upstream_engine_ms, None);
+    assert_eq!(finalization.upstream_model_ttft_ms, None);
+    assert_eq!(finalization.upstream_model_generation_ms, None);
+    assert_eq!(finalization.upstream_pre_visible_inference_ms, None);
     let contexts = provider.contexts.lock().unwrap();
     assert_eq!(contexts.len(), 2);
     assert_eq!(
@@ -9287,5 +9301,48 @@ fn no_more_retry_advances_frozen_business_budgets_without_waiting() {
                 usize::from(fallback)
             );
         }
+    }
+}
+
+#[test]
+fn eligibility_changes_do_not_consume_or_reset_the_failure_rotation_budget() {
+    let operation = generate_operation();
+    let route_plan = plan_with_policy(
+        &operation,
+        AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::MIN)
+            .with_max_account_rotations(1),
+    );
+    let rejected = |kind| ProviderError::new(kind, UpstreamSendState::Sent).with_replay_safe();
+    let failures = [
+        rejected(ProviderErrorKind::QuotaExhausted),
+        rejected(ProviderErrorKind::RateLimited),
+        rejected(ProviderErrorKind::Unsupported).with_account_model_unsupported(),
+        rejected(ProviderErrorKind::QuotaExhausted),
+        rejected(ProviderErrorKind::RateLimited),
+    ];
+    let scripts = ROTATION_TEST_ACCOUNTS
+        .into_iter()
+        .zip(failures)
+        .map(|(account_id, error)| Script::Stream {
+            account_id,
+            items: vec![Err(error)],
+        })
+        .collect();
+    let (coordinator, _, provider) = coordinator(scripts);
+    let mut session = block_on(coordinator.start(
+        model_request(&operation, SystemTime::now() + Duration::from_secs(30)),
+        operation,
+        route_plan,
+        None,
+        None,
+        CancellationToken::new(),
+    ))
+    .unwrap();
+    assert!(matches!(block_on(session.collect_uncommitted()),
+        Err(EngineError::Provider(error)) if error.kind() == ProviderErrorKind::RateLimited));
+    let contexts = provider.contexts.lock().unwrap();
+    assert_eq!(contexts.len(), 5);
+    for (index, context) in contexts.iter().enumerate() {
+        assert_eq!(context.excluded_accounts().len(), index);
     }
 }

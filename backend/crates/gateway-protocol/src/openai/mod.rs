@@ -42,3 +42,20 @@ pub use headers::{
     RETRY_AFTER_HEADERS, is_transport_managed_request_header, parse_retry_after_seconds,
     response_header_is_forwardable,
 };
+
+/// 视频 MCP 工具名由本地工具发现与上游调用校验共用
+pub const VIDEO_METADATA_TOOL: &str = "video_understanding.get_metadata";
+/// 已确认文件的音轨与画面读取工具
+pub const VIDEO_VIEW_TOOL: &str = "video_understanding.video_view";
+/// 视频 MCP 使用的协议版本
+pub const VIDEO_MCP_VERSION: &str = "2025-06-18";
+
+/// 只读取原生图像生成的流式开关，其他字段和校验仍交给上游
+#[must_use]
+pub fn image_generation_stream(body: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Options {
+        stream: bool,
+    }
+    serde_json::from_slice::<Options>(body).is_ok_and(|options| options.stream)
+}

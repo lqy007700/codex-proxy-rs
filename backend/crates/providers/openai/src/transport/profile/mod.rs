@@ -51,6 +51,8 @@ pub use gateway_core::account::RequestLocation as CodexRequestLocation;
 /// 官方制品核验只更新独立的基线与预设资料，不改写已冻结的请求身份
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodexWireProfile {
+    #[serde(default)]
+    pub passthrough: bool,
     pub client_kind: ClientKind,
     /// `originator` 请求头及 User-Agent 产品名
     pub originator: String,
@@ -90,6 +92,7 @@ impl Default for CodexWireProfile {
         let release = baseline::MACOS_RELEASE;
         let environment = baseline::MACOS_ENVIRONMENT;
         Self {
+            passthrough: false,
             client_kind: ClientKind::Desktop,
             originator: baseline::DESKTOP_ORIGINATOR.to_owned(),
             codex_version: release.core.version.to_owned(),

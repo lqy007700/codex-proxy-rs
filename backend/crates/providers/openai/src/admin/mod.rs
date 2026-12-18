@@ -417,6 +417,9 @@ impl ProviderAdmin for OpenAiAdminProvider {
         use crate::transport::profile::selection::{ClientKind, ClientPlatform, VersionMode};
         let selection = RequestProfileSelection::parse(configuration).ok()?;
         let profile = selection.resolve(&self.profile).ok()?;
+        if profile.passthrough {
+            return Some(DashboardWireProfile::passthrough("openai"));
+        }
         let custom = selection.version_mode() == VersionMode::Fixed;
         let release = selection.preset().and_then(|selection| {
             let (checked_at, error) = self.profile.client_release_status(

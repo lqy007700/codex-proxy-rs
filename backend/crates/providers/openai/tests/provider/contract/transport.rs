@@ -1,6 +1,79 @@
-//! 验证压缩请求的上游传输选择与显式策略、WS 连接约束
+//! 验证压缩请求的上游传输选择、显式策略与 WS 连接内的历史隔离
 
 use super::*;
+
+#[tokio::test]
+async fn chat_history_requires_the_same_logical_session_even_with_a_shared_cache_header() {
+    let store = Arc::new(MemoryAccountStore::default());
+    let account = "acct_provider_contract";
+    create_account(&store, account).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let provider =
+        provider_with_base_url(&store, format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut ws = accept_codex_test_websocket(socket).await;
+        let mut frames = Vec::new();
+        for turn in 0..3 {
+            let frame = ws.next().await.unwrap().unwrap();
+            frames.push(serde_json::from_str::<Value>(frame.to_text().unwrap()).unwrap());
+            let event = json!({"type":"response.completed","response":{
+                "id":format!("resp_{turn}"),"status":"completed","model":"gpt-5.4",
+                "output":[{"type":"message","role":"assistant","id":format!("msg_{turn}"),
+                    "content":[{"type":"output_text","text":"ok","annotations":[]}]}]
+            }});
+            ws.send(Message::Text(event.to_string().into()))
+                .await
+                .unwrap();
+        }
+        frames
+    });
+    let mut messages = Vec::new();
+    for (turn, session) in ["root-a", "root-a", "root-b"].into_iter().enumerate() {
+        messages.push(json!({"role":"user","content":format!("question {turn}")}));
+        let chat = gateway_protocol::openai::chat::decode_chat_request(
+            &serde_json::to_vec(&json!({"model":"gpt-5.4","messages":messages})).unwrap(),
+        )
+        .unwrap();
+        let mut body = Value::Object(chat.responses);
+        body["client_metadata"] = json!({"session_id":session});
+        let generate = request(
+            body,
+            Map::from_iter([
+                ("session_id".into(), json!("shared-cache")),
+                ("chat_completions".into(), json!(true)),
+                ("use_websocket".into(), json!(true)),
+            ]),
+        )
+        .with_provider_session_state(
+            ProviderSessionState::new(
+                "openai",
+                Map::from_iter([
+                    ("account_id".into(), json!(account)),
+                    ("conversation_id".into(), json!("shared-connection")),
+                    ("continuation_scope".into(), json!("persisted")),
+                ]),
+            )
+            .unwrap(),
+        );
+        let mut stream = Arc::clone(&provider)
+            .execute(
+                planned_request("openai", Operation::Generate(generate)),
+                context(&format!("req_chat_{turn}"), CancellationToken::new()),
+            )
+            .await
+            .unwrap();
+        while let Some(event) = stream.next().await {
+            event.unwrap();
+        }
+        messages.push(json!({"role":"assistant","content":"ok"}));
+    }
+    let frames = server.await.unwrap();
+    assert_eq!(frames[1]["previous_response_id"], "resp_0");
+    assert_eq!(frames[1]["input"].as_array().unwrap().len(), 1);
+    assert!(frames[2].get("previous_response_id").is_none());
+    assert_eq!(frames[2]["input"].as_array().unwrap().len(), 5);
+}
 
 fn compaction_body() -> Value {
     json!({

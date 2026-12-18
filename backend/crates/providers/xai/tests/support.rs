@@ -833,6 +833,10 @@ impl MemoryCooldownPort {
 }
 
 impl ProviderSessionAffinityPort for TestSessionAffinity {
+    fn resources(&self) -> &dyn gateway_core::provider_ports::ProviderResourceStore {
+        unreachable!("this provider does not use pinned resources")
+    }
+
     fn load<'a>(
         &'a self,
         _: &'a ProviderKind,

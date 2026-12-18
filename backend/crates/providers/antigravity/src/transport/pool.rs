@@ -38,7 +38,11 @@ impl ClientPool {
             account: account.id().clone(),
             revision: account.revision(),
             proxy: account.outbound_proxy().cloned(),
-            user_agent: profile.user_agent(),
+            user_agent: if profile.passthrough {
+                String::new()
+            } else {
+                profile.user_agent()
+            },
         };
         let mut clients = self
             .clients

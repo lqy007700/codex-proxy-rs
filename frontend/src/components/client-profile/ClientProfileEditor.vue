@@ -147,7 +147,7 @@ onMounted(() => load())
       @update:model-value="model = $event"
     />
     <ClientProfilePreviewPanel
-      v-if="!loadError && !preserved && (inherited || !custom)"
+      v-if="!loadError && !preserved && preset?.versionMode !== 'passthrough' && (inherited || !custom)"
       :preview="preview"
       :previewing="previewing"
       :needs-version-input="!!needsInput"

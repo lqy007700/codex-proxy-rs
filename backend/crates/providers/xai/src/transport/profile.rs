@@ -14,6 +14,8 @@ use url::Url;
 /// Grok CLI 运行时身份；默认值作为官方发布检查的内置基线
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct XaiWireProfile {
+    #[serde(default)]
+    pub passthrough: bool,
     pub client_identifier: String,
     pub client_version: String,
     pub client_mode: String,
@@ -25,6 +27,7 @@ pub struct XaiWireProfile {
 impl Default for XaiWireProfile {
     fn default() -> Self {
         Self {
+            passthrough: false,
             client_identifier: "grok-shell".to_owned(),
             client_version: "1.0.13".to_owned(),
             client_mode: "headless".to_owned(),

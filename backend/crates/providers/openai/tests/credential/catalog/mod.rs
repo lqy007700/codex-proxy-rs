@@ -134,6 +134,7 @@ impl Respond for SequencedCatalogResponder {
 
 fn wire_profile() -> CodexWireProfileState {
     CodexWireProfileState::new(CodexWireProfile {
+        passthrough: false,
         installation_id: None,
         client_kind: provider_openai::transport::profile::selection::ClientKind::Desktop,
         originator: "codex_cli_rs".to_owned(),

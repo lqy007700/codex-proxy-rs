@@ -479,3 +479,5 @@ impl NativeContinuationPort for UnusedContinuation {
 }
 
 mod trusted_identity;
+
+mod video;

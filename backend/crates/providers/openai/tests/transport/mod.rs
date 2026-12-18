@@ -130,6 +130,7 @@ where
 
 fn test_wire_profile() -> CodexWireProfileState {
     CodexWireProfileState::new(CodexWireProfile {
+        passthrough: false,
         client_kind: provider_openai::transport::profile::selection::ClientKind::Desktop,
         originator: "codex_cli_rs".to_owned(),
         codex_version: "1.2.3".to_owned(),
@@ -221,7 +222,7 @@ impl CodexBackendClientTestExt for CodexBackendClient {
     ) -> CodexClientResult<CollectedBackendResponse> {
         let started_at = Instant::now();
         let response = self
-            .create_response_stream_with_pool_account(request, context, None)
+            .create_response_stream_with_pool_account(&mut request.clone(), context, None)
             .await?;
         collect_backend_response(response, started_at).await
     }
@@ -231,7 +232,7 @@ impl CodexBackendClientTestExt for CodexBackendClient {
         request: &CodexResponsesRequest,
         context: CodexRequestContext<'_>,
     ) -> CodexClientResult<CodexBackendStreamingResponse> {
-        self.create_response_stream_with_pool_account(request, context, None)
+        self.create_response_stream_with_pool_account(&mut request.clone(), context, None)
             .await
     }
 
@@ -243,7 +244,11 @@ impl CodexBackendClientTestExt for CodexBackendClient {
         started_at: Instant,
     ) -> CodexClientResult<CollectedBackendResponse> {
         let response = self
-            .create_response_stream_with_pool_account(request, context, pool_account_id)
+            .create_response_stream_with_pool_account(
+                &mut request.clone(),
+                context,
+                pool_account_id,
+            )
             .await?;
         collect_backend_response(response, started_at).await
     }

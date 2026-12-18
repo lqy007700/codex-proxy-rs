@@ -28,9 +28,7 @@ use crate::openai::{
         ExpectedBody, RequestInput, error_response, into_http_response, invoke_request,
         request_parts,
     },
-    responses::{
-        ProtocolError, ProtocolErrorBody, decode_request_with_headers, decompress_request_body,
-    },
+    responses::{ProtocolError, ProtocolErrorBody, decode_chat_responses, decompress_request_body},
     router::CHAT_COMPLETIONS_PATH,
 };
 use crate::{
@@ -139,19 +137,10 @@ pub(in crate::openai) async fn chat_completions(
                         return Err(MiddlewareError::Rejected);
                     }
                     let model = model.ok_or(MiddlewareError::InvalidState)?;
-                    let responses_body = serde_json::to_vec(&chat.responses)
-                        .map_err(|_| MiddlewareError::InvalidState)?;
-                    let decoded = decode_request_with_headers(
-                        &responses_body,
-                        &headers,
-                        prepared
-                            .client()
-                            .snapshot()
-                            .responses_max_decompressed_body_bytes(),
-                    )
-                    .map_err(|_| MiddlewareError::Rejected)?
-                    .with_client_context(client_ip, user_agent)
-                    .with_middleware_capabilities(&request)?;
+                    let decoded = decode_chat_responses(chat.responses, &headers)
+                        .map_err(|_| MiddlewareError::Rejected)?
+                        .with_client_context(client_ip, user_agent)
+                        .with_middleware_capabilities(&request)?;
                     let guard = if stream {
                         Some(
                             service

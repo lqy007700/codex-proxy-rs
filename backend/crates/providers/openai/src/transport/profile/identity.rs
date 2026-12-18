@@ -197,6 +197,13 @@ impl RequestProfileSelection {
         };
         let selection = if inherited.is_some() {
             ParsedSelection::Preset(ClientProfileSelection::default())
+        } else if fields.len() == 1
+            && fields.get("mode").and_then(Value::as_str) == Some("passthrough")
+        {
+            ParsedSelection::Preset(ClientProfileSelection {
+                version_mode: VersionMode::Passthrough,
+                ..Default::default()
+            })
         } else if fields.contains_key("mode") {
             match serde_json::from_value(Value::Object(fields))
                 .map_err(|_| ClientProfileError::Invalid)?
@@ -326,6 +333,7 @@ impl ExactIdentity {
         let environment = self.environment.as_ref();
         let deployment = state.snapshot();
         CodexWireProfile {
+            passthrough: false,
             client_kind: if self.originator == "Codex Desktop" {
                 ClientKind::Desktop
             } else {

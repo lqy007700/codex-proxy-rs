@@ -8,7 +8,7 @@ export interface PresetClientProfileSelection {
   mode?: undefined
   client: 'desktop' | 'cli'
   platform: 'macos' | 'linux' | 'windows'
-  versionMode: 'latest' | 'fixed'
+  versionMode: 'latest' | 'fixed' | 'passthrough'
   versionLag?: number | null
   cliEntry?: 'tui' | 'exec' | null
   osType?: string | null
@@ -91,7 +91,7 @@ export function previewClientProfile(data: ClientProfilePreviewParam) {
 }
 
 export interface XaiClientProfileSelection {
-  versionMode: 'latest' | 'fixed'
+  versionMode: 'latest' | 'fixed' | 'passthrough'
   clientVersion: string | null
   clientIdentifier: string
   clientMode: string
@@ -140,7 +140,7 @@ export function previewXaiClientProfile(data: XaiClientProfilePreviewParam) {
 export interface AntigravityClientProfileSelection {
   client: 'desktop' | 'cli'
   platform: 'macos' | 'linux' | 'windows'
-  versionMode: 'latest' | 'fixed'
+  versionMode: 'latest' | 'fixed' | 'passthrough'
   clientVersion: string | null
   arch: string | null
   systemPrompt?: string | null

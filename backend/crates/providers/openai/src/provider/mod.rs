@@ -100,23 +100,28 @@ use crate::transport::websocket::{
 use crate::transport::{
     CODEX_ALPHA_SEARCH_PATH, CODEX_IMAGE_EDITS_PATH, CODEX_IMAGE_GENERATIONS_PATH,
     CODEX_REALTIME_CALLS_PATH, CODEX_RESPONSES_PATH, CodexAccountSelectionTelemetry,
-    CodexBackendClient, CodexBackendJsonResponse, CodexBackendStreamingResponse,
-    CodexBackendTransport, CodexClientError, CodexRateLimitUpdates, CodexRequestContext,
-    CodexResponseMetadata, CodexResponseMetadataUpdates, CodexTransportMetrics,
-    CodexUpstreamDiagnostics, CodexWebSocketPool, endpoint_url,
-    normalize_selected_codex_downstream_body, normalize_selected_responses_input_ids,
+    CodexBackendClient, CodexBackendStreamingResponse, CodexBackendTransport, CodexClientError,
+    CodexRateLimitUpdates, CodexRequestContext, CodexResponseMetadata,
+    CodexResponseMetadataUpdates, CodexTransportMetrics, CodexUpstreamDiagnostics,
+    CodexWebSocketPool, endpoint_url, normalize_selected_codex_downstream_body,
+    normalize_selected_responses_input_ids,
 };
 
 mod execution;
 mod failure;
 mod guardian;
+mod images;
 mod live;
 mod messages;
 mod observation;
 mod portable_history;
+mod resources;
 mod upstream_adapter;
+mod video;
 mod workers;
-pub(crate) use live::{CodexLiveGateway, CodexLiveRegistry};
+use crate::transport::protocol::responses::HistoryProtocol;
+pub(crate) use live::CodexLiveGateway;
+use resources::ResourceBindings;
 pub(crate) use workers::ClientReleaseServices;
 
 use execution::*;
@@ -164,7 +169,7 @@ pub struct CodexProvider {
     guardian_routing: guardian::GuardianRouting,
     stream_max_retries: u32,
     history_exclusions: Arc<dyn gateway_core::provider_ports::ProviderHistoryExclusionPort>,
-    live_registry: Arc<CodexLiveRegistry>,
+    resources: ResourceBindings,
     live_gateway: Option<Arc<CodexLiveGateway>>,
 }
 
@@ -411,6 +416,7 @@ impl CodexProvider {
             history_exclusions: Arc::new(
                 gateway_core::provider_ports::NoopProviderHistoryExclusions,
             ),
+            resources: ResourceBindings::new(&selector),
             selector,
             catalog,
             quota,
@@ -426,7 +432,6 @@ impl CodexProvider {
             session_reset_state: CodexSessionResetState::default(),
             guardian_routing: guardian::GuardianRouting::default(),
             stream_max_retries,
-            live_registry: Arc::new(CodexLiveRegistry::default()),
             live_gateway: None,
         })
     }
@@ -467,11 +472,11 @@ impl CodexProvider {
         self
     }
 
-    /// 绑定 Live 语音支持：call 注册表 + 账号级 sideband 网关。
+    /// 绑定 Live 语音的共享归属与账号级 sideband 网关
     /// 需要凭据仓库句柄；未绑定时不暴露 sideband 与 hangup 能力。
     pub(crate) fn with_live_support(mut self, repository: CodexCredentialRepository) -> Self {
         let gateway = Arc::new(CodexLiveGateway::new(
-            Arc::clone(&self.live_registry),
+            self.resources.clone(),
             repository,
             self.client.clone(),
         ));
@@ -778,6 +783,12 @@ impl Provider for CodexProvider {
             return self.execute_count_tokens(count, candidate, context).await;
         }
         if let Operation::ProviderHttp(request) = request.operation() {
+            if matches!(
+                request.endpoint(),
+                "video-files" | "video-uploaded" | "video-mcp"
+            ) {
+                return self.execute_video(request, context).await;
+            }
             return self
                 .execute_live_call(request.clone(), candidate.upstream_model(), context)
                 .await;
@@ -1103,6 +1114,15 @@ impl CodexProvider {
         let mut upstream = encode_generate_payload(&generate, upstream_model.as_str())
             .map_err(map_request_error)?;
         gateway_protocol::anthropic::strip_foreign_reasoning_for_responses(upstream.body_mut());
+        if generate
+            .protocol_payload()
+            .context()
+            .get("chat_completions")
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            upstream.history_protocol = HistoryProtocol::Chat;
+        }
         upstream.client_account_follow_only = crate::request_identity::follows_session_with_headers(
             generate.protocol_payload().body(),
             generate.protocol_payload().context(),
@@ -1121,6 +1141,11 @@ impl CodexProvider {
             upstream_model.as_str(),
         )?;
         let mut upstream_request = processed.upstream;
+        // session-id 可能只是缓存路由键，历史归属必须沿用选号时解析的逻辑会话与调用方
+        upstream_request.client_api_key_id = processed
+            .session_affinity
+            .as_ref()
+            .map(|affinity| affinity.key().expose_to_store().to_owned());
         let session_transport_key =
             derive_codex_transport_key(&upstream_request, &context.session_namespace());
         let previous_session = processed.previous_session;

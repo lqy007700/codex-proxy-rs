@@ -363,6 +363,9 @@ impl ProviderAdmin for XaiAdminProvider {
         use crate::transport::client_profile::{GrokClientProfileSelection, VersionMode};
         let selection = GrokClientProfileSelection::parse(configuration).ok()?;
         let profile = selection.resolve(&self.wire_profile).ok()?;
+        if profile.passthrough {
+            return Some(DashboardWireProfile::passthrough("xai"));
+        }
         let mut view = self.dashboard_wire_profile()?;
         view.user_agent = profile.user_agent();
         view.version = profile.client_version;

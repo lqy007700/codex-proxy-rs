@@ -89,6 +89,7 @@ impl Architecture {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum VersionMode {
+    Passthrough,
     Latest,
     Fixed,
 }
@@ -127,7 +128,7 @@ impl Selection {
             }
         }
         match (&selection.version_mode, &selection.client_version) {
-            (VersionMode::Latest, None) => Ok(selection),
+            (VersionMode::Latest | VersionMode::Passthrough, None) => Ok(selection),
             (VersionMode::Fixed, Some(version)) if valid_version(version) => Ok(selection),
             _ => Err(invalid()),
         }
@@ -146,6 +147,7 @@ impl Selection {
         let version = self.client_version.as_deref().unwrap_or(latest);
         let baseline = self.client.baseline();
         ClientProfile {
+            passthrough: self.version_mode == VersionMode::Passthrough,
             client: self.client,
             platform: self.platform,
             arch: self.target().arch,
@@ -171,6 +173,8 @@ pub(crate) struct ReleaseTarget {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ClientProfile {
+    #[serde(default)]
+    pub(crate) passthrough: bool,
     pub(crate) client: ClientKind,
     pub(crate) platform: Platform,
     pub(crate) arch: Architecture,

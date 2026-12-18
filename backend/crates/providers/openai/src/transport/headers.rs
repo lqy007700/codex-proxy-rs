@@ -137,6 +137,11 @@ impl CodexBackendClient {
             }
         };
         let mut headers = build_codex_model_headers(profile, context.authorization, account_id)?;
+        if profile.passthrough {
+            for name in ["version", "originator", "user-agent"] {
+                headers.remove(name);
+            }
+        }
         if self.fedramp_routing {
             headers.insert("x-openai-fedramp", HeaderValue::from_static("true"));
         }
@@ -260,7 +265,12 @@ impl CodexBackendClient {
                 Some(&routing_hint),
             );
         }
-        append_passthrough_headers(&mut headers, &request.passthrough_headers, self.protocol);
+        append_passthrough_headers(
+            &mut headers,
+            &request.passthrough_headers,
+            self.protocol,
+            profile,
+        );
         Ok(headers)
     }
 
@@ -282,7 +292,14 @@ impl CodexBackendClient {
 }
 
 // OAuth 账号声明 FedRAMP 时，由选中凭据独占这个头；普通账号允许客户端多值透传
-pub(super) fn is_managed_model_header(name: &HeaderName, fedramp_routing: bool) -> bool {
+pub(super) fn is_managed_model_header(
+    name: &HeaderName,
+    fedramp_routing: bool,
+    profile: &CodexWireProfile,
+) -> bool {
+    if profile.passthrough && matches!(name.as_str(), "user-agent" | "originator" | "version") {
+        return false;
+    }
     is_managed_identity_header(name.as_str()) || (fedramp_routing && name == "x-openai-fedramp")
 }
 
@@ -290,11 +307,12 @@ pub(super) fn append_passthrough_headers(
     headers: &mut HeaderMap,
     passthrough: &HeaderMap,
     protocol: OpenAiUpstreamProtocol,
+    profile: &CodexWireProfile,
 ) {
     let fedramp_routing = headers.contains_key("x-openai-fedramp");
     for name in passthrough.keys() {
         // 身份与传输字段只由画像/正文生成；其余协议头保留原始多值字节
-        if is_managed_model_header(name, fedramp_routing)
+        if is_managed_model_header(name, fedramp_routing, profile)
             || (protocol == OpenAiUpstreamProtocol::MessagesApi
                 && is_openai_protocol_header(name.as_str()))
             || matches!(

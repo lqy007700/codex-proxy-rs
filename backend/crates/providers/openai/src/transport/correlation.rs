@@ -35,6 +35,8 @@ const ID_HEADERS: &[&str] = &[
     "x-client-request-id",
 ];
 
+use bytes::Bytes;
+use gateway_core::policy::ClientApiKeyId;
 fn scoped_id(installation_id: &str, session_epoch: u64, original: &str) -> String {
     let mut digest = Sha256::new();
     digest.update(b"codex-account-correlation-v1\0");
@@ -71,8 +73,10 @@ fn scoped_field_id(
     original: &str,
 ) -> String {
     // context_window_id 是独立标识，仅官方复合窗口字段引用 thread_id
-    if matches!(field, "window_id" | "x-codex-window-id" | "codexWindowId")
-        && let Some((thread_id, number)) = original.split_once(':')
+    if matches!(
+        field,
+        "window_id" | "x-codex-window-id" | "codexWindowId" | "windowId"
+    ) && let Some((thread_id, number)) = original.split_once(':')
         && uuid::Uuid::parse_str(thread_id).is_ok()
         && number
             .parse::<u64>()
@@ -118,6 +122,41 @@ pub(super) fn scope_search_body(body: bytes::Bytes, installation_id: Option<&str
     scoped.into()
 }
 
+pub(crate) fn scope_file_thread(
+    body: &Bytes,
+    raw: &serde_json::value::RawValue,
+    original: &str,
+    key: &ClientApiKeyId,
+) -> Bytes {
+    replace_body_id(body, raw.get(), original, key.as_str())
+}
+
+fn replace_body_id(body: &[u8], raw: &str, original: &str, scope: &str) -> Bytes {
+    let replacement = format!("\"{}\"", scoped_id(scope, 0, original));
+    replace_body_fragment(body, raw, &replacement)
+}
+
+// raw 必须借用自 body，按位置替换，避免误改内容相同的其他字段
+pub(crate) fn replace_body_fragment(body: &[u8], raw: &str, replacement: &str) -> Bytes {
+    let offset = raw.as_ptr() as usize - body.as_ptr() as usize;
+    let mut scoped = Vec::with_capacity(body.len() - raw.len() + replacement.len());
+    scoped.extend_from_slice(&body[..offset]);
+    scoped.extend_from_slice(replacement.as_bytes());
+    scoped.extend_from_slice(&body[offset + raw.len()..]);
+    scoped.into()
+}
+
+pub(crate) fn scope_mcp_metadata(meta: &mut Map<String, Value>, key: &ClientApiKeyId) {
+    map_fields(
+        meta,
+        key.as_str(),
+        0,
+        &["threadId", "sessionId", "windowId"],
+    );
+    if let Some(turn) = meta.get_mut("x-codex-turn-metadata") {
+        scope_metadata(turn, key.as_str(), 0);
+    }
+}
 fn map_fields(
     object: &mut Map<String, Value>,
     installation_id: &str,

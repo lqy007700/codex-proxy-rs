@@ -95,7 +95,7 @@ const affinityOptions = [
             </template>
             <div class="max-w-72 space-y-2 px-3 py-2 text-z-sm leading-relaxed text-z-text-secondary">
               <p>仅对 OpenAI API Key 账号生效，不影响官方 OAuth 协议合同</p>
-              <p>会话不可用或首轮输出已结束时，使用完整历史重试 1 次，剔除旧加密推理项，保留可读消息与工具记录</p>
+              <p>会话不可用或首轮输出已结束时，使用完整历史同账号重置并重试，剔除旧加密推理项，保留可读消息与工具记录；会话重置后再次收到会话不可用时作废该代次并最多再试 1 次</p>
               <p>收到 409 rebuild_outcome_unknown 时，若尚未交付输出、历史完整且不含服务端或未知工具，可再用新会话尝试 1 次，失败后不再重试或换号</p>
               <p>后续轮次沿用新会话标识，客户端窗口不变</p>
             </div>

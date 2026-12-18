@@ -1586,6 +1586,9 @@ pub(super) fn map_upstream_failure(
     };
     let mut error = provider_error(error_kind, send_state)
         .with_upstream_failure_fields(failure.upstream_fields.clone());
+    if category == CodexFailureCategory::ModelUnsupported {
+        error = error.with_account_model_unsupported();
+    }
     let replay_safe = failure.replay_is_safe() || cyber_policy_failure;
     // WS opening 的 426 是明确的传输切换信号；普通拒绝不能仅凭 NotSent 触发换号
     let upgrade_required = failure.send_phase == CodexUpstreamSendPhase::BeforePayload

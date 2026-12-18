@@ -558,6 +558,7 @@ impl From<PreDeliveryRetry> for ProviderRetryRequest {
 
 #[derive(Clone, Default)]
 struct ProviderErrorUpstreamValues {
+    account_model_unsupported: bool,
     failure_fields: Option<crate::upstream::UpstreamFailureFields>,
     code: Option<OpaqueUpstreamValue>,
     request_id: Option<OpaqueUpstreamValue>,
@@ -738,6 +739,23 @@ impl ProviderError {
     pub const fn with_replay_safe(mut self) -> Self {
         self.replay_safe = true;
         self
+    }
+
+    /// 上游明确指出当前账号无权使用目标模型，该事实本身不允许重放
+    #[must_use]
+    pub fn with_account_model_unsupported(mut self) -> Self {
+        self.upstream_values_mut().account_model_unsupported = true;
+        self
+    }
+
+    /// 额度耗尽或账号不支持模型时重选，不占用故障换号次数
+    pub(crate) fn account_rotation_exempt(&self) -> bool {
+        !self.retry_is_prohibited()
+            && (matches!(self.kind(), ProviderErrorKind::QuotaExhausted)
+                || self
+                    .upstream_values
+                    .as_ref()
+                    .is_some_and(|values| values.account_model_unsupported))
     }
 
     /// 标记必须交付客户端的终止拒绝，即使 payload 未发送也不自动重试

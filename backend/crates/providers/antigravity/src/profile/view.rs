@@ -18,6 +18,9 @@ pub(crate) fn options() -> OpaqueProviderData {
     )
 }
 pub(crate) fn dashboard(selection: &Selection, releases: &ReleaseService) -> DashboardWireProfile {
+    if selection.version_mode == VersionMode::Passthrough {
+        return DashboardWireProfile::passthrough("antigravity");
+    }
     let snapshot = releases.snapshot(selection.target());
     let profile = selection.resolve(snapshot.version(selection.client));
     let fixed = selection.version_mode == VersionMode::Fixed;

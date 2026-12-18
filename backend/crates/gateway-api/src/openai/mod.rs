@@ -45,3 +45,5 @@ pub(crate) fn with_model_request_id(
     headers.insert("x-gateway-request-id", gateway_id);
     response
 }
+
+mod video;

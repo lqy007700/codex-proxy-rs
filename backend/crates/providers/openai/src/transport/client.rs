@@ -1,5 +1,6 @@
 //! Codex 上游客户端的共享状态、连接配置、请求头与传输合同
 
+pub(crate) use super::client_json::JsonEndpoint;
 use std::{
     collections::HashMap,
     fmt,
@@ -20,7 +21,7 @@ use reqwest::{
     Client, Response as ReqwestResponse, StatusCode,
     header::{HeaderMap, RETRY_AFTER},
 };
-use serde_json::{Value, map::Map};
+use serde_json::{Map, Value};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -538,6 +539,30 @@ impl<'a> CodexRequestContext<'a> {
         }
     }
 
+    /// 仅在读取请求头的阶段借用会话字段，组帧时可独占请求正文
+    pub(super) fn with_request(self, request: &'a CodexResponsesRequest) -> Self {
+        Self {
+            turn_state: self.turn_state.or(request.turn_state.as_deref()),
+            turn_metadata: self.turn_metadata.or(request.turn_metadata.as_deref()),
+            version: self.version.or(request.version.as_deref()),
+            codex_window_id: self.codex_window_id.or(request.codex_window_id.as_deref()),
+            parent_thread_id: self
+                .parent_thread_id
+                .or(request.parent_thread_id.as_deref()),
+            session_id: self.session_id.or(request.client_session_id.as_deref()),
+            thread_id: self.thread_id.or(request.client_thread_id.as_deref()),
+            client_request_id: self
+                .client_request_id
+                .or(request.client_request_id.as_deref()),
+            beta_features: self.beta_features.or(request.beta_features.as_deref()),
+            include_timing_metrics: self
+                .include_timing_metrics
+                .or(request.include_timing_metrics.as_deref()),
+            turn_id: self.turn_id.or(request.client_turn_id.as_deref()),
+            ..self
+        }
+    }
+
     #[must_use]
     pub const fn with_trace(mut self, trace: &'a gateway_core::diagnostics::TraceContext) -> Self {
         self.trace = Some(trace);
@@ -670,10 +695,14 @@ pub struct CodexBackendStreamingResponse {
     pub connection_local_continuation: bool,
 }
 
-/// Codex 上游非流式 JSON 响应
-pub struct CodexBackendJsonResponse {
-    /// 未经解析或重编码的完整响应正文
-    pub body: Bytes,
+/// 独立端点以实际响应类型区分完整 JSON 和原始 SSE 流
+pub(crate) enum EndpointBody {
+    Json(Bytes),
+    Sse(CodexBackendSseStream),
+}
+
+pub(crate) struct EndpointResponse {
+    pub body: EndpointBody,
     /// 上游透传的 `set-cookie` 列表
     pub set_cookie_headers: Vec<String>,
     /// 上游透传的限流头
@@ -1135,19 +1164,14 @@ pub(super) async fn http_json_upstream_error(
 // 请求辅助函数
 // ---------------------------------------------------------------------------
 
-pub(super) fn websocket_upstream_request(
-    request: &CodexResponsesRequest,
-    start_ms: &str,
-) -> CodexResponsesRequest {
-    let mut request = request.clone();
+pub(super) fn project_websocket_request(request: &mut CodexResponsesRequest, start_ms: &str) {
     // 上游通过流式事件执行，下游仍按客户端原来的偏好返回响应
     if !request.stream() {
         request
             .body_mut()
             .insert("stream".to_owned(), Value::Bool(true));
     }
-    project_websocket_client_metadata(&mut request, start_ms);
-    request
+    project_websocket_client_metadata(request, start_ms);
 }
 
 fn project_websocket_client_metadata(request: &mut CodexResponsesRequest, start_ms: &str) {

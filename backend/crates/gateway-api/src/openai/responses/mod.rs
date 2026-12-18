@@ -12,6 +12,7 @@ pub use crate::client_error::{ProtocolError, ProtocolErrorBody};
 pub(crate) use crate::request_context::request_client_context;
 pub use error::{RequestDecodeError, ResponseEncodeError};
 pub(crate) use http::responses;
+pub(super) use request::decode_chat_responses;
 pub(crate) use request::decompress_request_body;
 pub(crate) use request::passthrough_request_headers;
 pub use request::{OpenAiRequestHeaders, decode_request_with_headers};

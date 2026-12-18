@@ -105,8 +105,10 @@ pub struct CodexResponsesRequest {
     pub client_ip: Option<String>,
     /// 客户端 User-Agent，仅用于管理端使用记录展示
     pub client_user_agent: Option<String>,
-    /// 已鉴权客户端 API key 的稳定 ID，仅用于事实归因
+    /// 已鉴权调用方与显式会话的组合摘要，约束连接内的历史续接
     pub client_api_key_id: Option<String>,
+    pub(crate) history_protocol: HistoryProtocol,
+
     /// 是否偏好 WebSocket 传输
     pub use_websocket: bool,
     /// 是否强制 HTTP SSE
@@ -310,6 +312,9 @@ pub(crate) fn response_duration_ms(value: &Value) -> Option<u64> {
 pub(crate) struct ResponseTimingMetrics {
     pub upstream_api_overhead_ms: Option<f64>,
     pub upstream_engine_ms: Option<f64>,
+    pub upstream_model_ttft_ms: Option<f64>,
+    pub upstream_model_generation_ms: Option<f64>,
+    pub upstream_pre_visible_inference_ms: Option<f64>,
 }
 
 impl ResponseTimingMetrics {
@@ -338,6 +343,7 @@ impl ResponseTimingMetrics {
             return Self {
                 upstream_api_overhead_ms: overhead,
                 upstream_engine_ms: milliseconds(path, "engine_wall_ms"),
+                ..Self::default()
             };
         }
         // 直接返回的专项指标保留原口径，明确标为整轮累计的值不能归入单次请求
@@ -353,6 +359,7 @@ impl ResponseTimingMetrics {
                 "responses_duration_excl_engine_and_client_tool_time_ms",
             ),
             upstream_engine_ms: milliseconds(metrics, "engine_service_total_ms"),
+            ..Self::default()
         }
     }
 
@@ -724,6 +731,8 @@ impl CodexResponsesRequest {
             client_ip: None,
             client_user_agent: None,
             client_api_key_id: None,
+            history_protocol: HistoryProtocol::Responses,
+
             use_websocket: false,
             force_http_sse: false,
             turn_state: None,
@@ -959,4 +968,11 @@ impl CodexResponsesRequest {
             }
         }
     }
+}
+
+/// 连接内历史按实际负责回填的协议匹配，中间件自行转换的请求沿用原生协议
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum HistoryProtocol {
+    Responses,
+    Chat,
 }

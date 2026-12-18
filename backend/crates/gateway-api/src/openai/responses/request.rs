@@ -27,6 +27,8 @@ const DOWNSTREAM_WEBSOCKET_CONNECTION_ID_CONTEXT_KEY: &str = "downstream_websock
 pub(super) enum RequestDecodeSource {
     /// 单次 HTTP 请求，请求头与正文属于同一请求
     Http,
+    /// 已在 HTTP 入口完成 Chat 消息转换
+    Chat,
     /// 复用连接上的 WebSocket `response.create` 帧
     WebSocketFrame,
 }
@@ -177,6 +179,9 @@ impl OpenAiRequestHeaders {
         insert_protocol_context(&mut context, "turn_state", self.turn_state.as_ref());
         insert_protocol_context(&mut context, "turn_metadata", self.turn_metadata.as_ref());
         insert_protocol_context(&mut context, "subagent", self.subagent.as_ref());
+        if matches!(source, RequestDecodeSource::Chat) {
+            context.insert("chat_completions".into(), Value::Bool(true));
+        }
         if matches!(source, RequestDecodeSource::WebSocketFrame) {
             context.insert(
                 gateway_protocol::openai::codex::WEBSOCKET_FRAME_CONTEXT_KEY.to_owned(),
@@ -357,6 +362,18 @@ pub(super) fn decode_request_inner(
     decode_request_object(object, request_headers, RequestDecodeSource::Http)
 }
 
+/// Chat 已完成解压和协议转换，直接消费转换结果，避免重新序列化整段历史
+pub(in crate::openai) fn decode_chat_responses(
+    object: Map<String, Value>,
+    headers: &HeaderMap,
+) -> Result<DecodedGenerationRequest, RequestDecodeError> {
+    decode_request_object(
+        object,
+        &OpenAiRequestHeaders::from_headers(headers),
+        RequestDecodeSource::Chat,
+    )
+}
+
 /// 解码已解析的顶层 object；按下游传输来源恢复连接级协议上下文
 pub(super) fn decode_request_object(
     mut object: Map<String, Value>,
@@ -510,11 +527,6 @@ fn passthrough_header_name(name: &str, connection_headers: &[String]) -> bool {
             | "chatgpt-project-id"
             | "openai-organization"
             | "openai-project"
-            // 上游指纹必须由运行时画像统一生成，客户端 originator/User-Agent/version
-            // 不能作为不透明头透传覆盖，避免不同下游客户端暴露不一致的设备指纹
-            | "originator"
-            | "user-agent"
-            | "version"
             // 设备 attestation/integrity 头只能由官方客户端或网关自身生成，
             // 客户端注入的 x-oai-attestation / X-OAI-IS 不得透传上游
             | "x-oai-attestation"

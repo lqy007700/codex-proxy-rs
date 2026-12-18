@@ -2,6 +2,7 @@
 
 use super::*;
 
+mod missing_item;
 mod rotation;
 mod session_reset;
 

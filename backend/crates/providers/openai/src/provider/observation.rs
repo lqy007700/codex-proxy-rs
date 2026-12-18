@@ -208,6 +208,9 @@ impl OpenAiResponseObservationState {
         if metrics.upstream_engine_ms.is_some() {
             self.timings.upstream_engine_ms = metrics.upstream_engine_ms;
         }
+        self.timings.upstream_model_ttft_ms = metrics.upstream_model_ttft_ms;
+        self.timings.upstream_model_generation_ms = metrics.upstream_model_generation_ms;
+        self.timings.upstream_pre_visible_inference_ms = metrics.upstream_pre_visible_inference_ms;
         self.timings != previous
     }
 
@@ -720,7 +723,6 @@ pub(super) const fn accepts_backend_transport(
 }
 
 pub(super) fn codex_request_context<'a>(
-    request: &'a CodexResponsesRequest,
     request_id: &'a str,
     account: &'a ProviderAccount,
     installation_id: &'a str,
@@ -734,20 +736,20 @@ pub(super) fn codex_request_context<'a>(
         authorization: authorization.expose_secret(),
         account_id: account.upstream_account_id(),
         request_id,
-        turn_state: request.turn_state.as_deref(),
-        turn_metadata: request.turn_metadata.as_deref(),
-        beta_features: request.beta_features.as_deref(),
-        include_timing_metrics: request.include_timing_metrics.as_deref(),
-        version: request.version.as_deref(),
-        codex_window_id: request.codex_window_id.as_deref(),
-        parent_thread_id: request.parent_thread_id.as_deref(),
+        turn_state: None,
+        turn_metadata: None,
+        beta_features: None,
+        include_timing_metrics: None,
+        version: None,
+        codex_window_id: None,
+        parent_thread_id: None,
         cookie_header: cookie_header.map(ExposeSecret::expose_secret),
         installation_id: Some(installation_id),
         session_epoch: 0,
-        session_id: request.client_session_id.as_deref(),
-        thread_id: request.client_thread_id.as_deref(),
-        client_request_id: request.client_request_id.as_deref(),
-        turn_id: request.client_turn_id.as_deref(),
+        session_id: None,
+        thread_id: None,
+        client_request_id: None,
+        turn_id: None,
         account_selection,
     }
 }

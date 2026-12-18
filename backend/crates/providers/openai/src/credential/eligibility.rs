@@ -12,6 +12,7 @@ pub(crate) enum CodexSelectionModel<'a> {
     Requested(&'a str),
     Image(Option<&'a str>),
     Live(&'a str),
+    Video(Option<&'a str>, Option<&'a ProviderAccountId>),
 }
 
 impl<'a> CodexSelectionModel<'a> {
@@ -29,6 +30,7 @@ impl<'a> CodexSelectionModel<'a> {
             ),
             Self::Image(model) => CodexSelectionModel::Image(model),
             Self::Search(model) => CodexSelectionModel::Search(model),
+            Self::Video(model, owner) => CodexSelectionModel::Video(model, owner),
             Self::Live(model) => CodexSelectionModel::Live(model),
         }
     }
@@ -36,7 +38,7 @@ impl<'a> CodexSelectionModel<'a> {
     pub(crate) const fn model(self) -> Option<&'a str> {
         match self {
             Self::Requested(model) | Self::Live(model) => Some(model),
-            Self::Image(model) | Self::Search(model) => model,
+            Self::Image(model) | Self::Search(model) | Self::Video(model, _) => model,
         }
     }
 
@@ -71,7 +73,7 @@ impl<'a> CodexSelectionModel<'a> {
     pub(crate) fn allows_account(self, account: &ProviderAccount) -> bool {
         if account.authentication_kind() != CODEX_AUTHENTICATION_KIND_OAUTH {
             // Live 绑定 ChatGPT OAuth 身份；API Key 不套用 ChatGPT 套餐资格
-            return !matches!(self, Self::Live(_));
+            return !matches!(self, Self::Live(_) | Self::Video(..));
         }
         // API Key 兼容上游可以提供 Grok；ChatGPT OAuth 不能因共用 Provider 被选中
         // 使用路由映射后的模型，不限制未知别名或尚未被目录收录的 OpenAI 模型
@@ -101,11 +103,14 @@ impl<'a> CodexSelectionModel<'a> {
     ) -> bool {
         match self {
             Self::Requested(model) => attempt.allows_account_model(account, model),
-            Self::Live(model) | Self::Image(Some(model)) | Self::Search(Some(model)) => {
-                scope.allows_model(account, model)
-            }
+            Self::Live(model)
+            | Self::Image(Some(model))
+            | Self::Search(Some(model))
+            | Self::Video(Some(model), _) => scope.allows_model(account, model),
             // 缺失、重复或不可解析的模型不能绕过黑白名单；不猜上游默认值
-            Self::Image(None) | Self::Search(None) => scope.allows_unidentified_model(account),
+            Self::Image(None) | Self::Search(None) | Self::Video(None, _) => {
+                scope.allows_unidentified_model(account)
+            }
         }
     }
 }

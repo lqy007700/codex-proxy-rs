@@ -276,7 +276,7 @@ fn short_key_hash(key: &ProviderSessionAffinityKey) -> String {
         .collect()
 }
 
-fn opaque_affinity_key(domain: &str, value: &str) -> Option<ProviderSessionAffinityKey> {
+pub(crate) fn opaque_affinity_key(domain: &str, value: &str) -> Option<ProviderSessionAffinityKey> {
     let mut hasher = Sha256::new();
     hasher.update(b"codex-session-affinity-v1\0");
     hasher.update(domain.as_bytes());

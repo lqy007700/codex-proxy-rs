@@ -858,7 +858,8 @@ pub(crate) fn decode_passthrough_headers(context: &Map<String, Value>) -> Header
             continue;
         };
         if is_transport_managed_request_header(name.as_str())
-            || is_managed_identity_header(name.as_str())
+            || (is_managed_identity_header(name.as_str())
+                && !matches!(name.as_str(), "originator" | "user-agent" | "version"))
             || is_non_codex_request_header(name.as_str())
         {
             continue;

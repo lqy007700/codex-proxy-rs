@@ -1467,7 +1467,7 @@ where
                         )
                         // 跨 Provider 候选推进必然换号（账号行按 Provider 隔离），
                         // 预算耗尽后不再推进，交回容量类失败的原有终态语义。
-                        && self.has_account_rotation_budget()
+                        && (error.account_rotation_exempt() || self.has_account_rotation_budget())
                         && self.advance_provider_candidate();
                     let retryable = self
                         .apply_retry_policy(super::policy::RetryFacts {
@@ -1697,6 +1697,10 @@ where
                 .last_attempt_account
                 .replace(metadata.provider_account_id().clone())
                 .is_some()
+            && !self
+                .last_retryable_failure
+                .as_ref()
+                .is_some_and(ProviderError::account_rotation_exempt)
         {
             self.account_rotations = self.account_rotations.saturating_add(1);
         }
@@ -2143,9 +2147,17 @@ where
             && ((bounded_transient_retry && ordinary_retry && !suppress_transient_retry)
                 || account_rotation_retry);
         if staged_recovery {
-            let mut retry_same = self.account_recovery.record_failure(
-                account_rotation_retry || retry_after_exceeds_limit || same_account_retry_blocked,
-            );
+            // 已进入轮换阶段时，明确的资格拒绝不占用下一次普通故障恢复
+            let mut retry_same =
+                if error.account_rotation_exempt() && self.account_recovery.is_reselecting() {
+                    false
+                } else {
+                    self.account_recovery.record_failure(
+                        account_rotation_retry
+                            || retry_after_exceeds_limit
+                            || same_account_retry_blocked,
+                    )
+                };
             let budget_exhausted = match error.pre_delivery_retry() {
                 Some(crate::error::PreDeliveryRetry::SameAccountTransientRetry {
                     policy:
@@ -2210,7 +2222,7 @@ where
             && (if staged_recovery {
                 rotation_delay.is_some()
             } else {
-                self.has_account_rotation_budget()
+                error.account_rotation_exempt() || self.has_account_rotation_budget()
             });
         // 保底限制业务恢复，独立补试仍须通过原账号、交付和请求预算检查
         let once_per_request_retry = transient_retry.is_some()

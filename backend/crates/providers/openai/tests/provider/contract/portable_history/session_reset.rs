@@ -345,12 +345,12 @@ async fn api_key_session_reset_disabled_by_default_does_not_retry_409() {
 }
 
 #[tokio::test]
-async fn api_key_session_reset_stops_after_single_retry_without_committing_epoch() {
+async fn api_key_session_reset_stops_after_final_retry_and_advances_burned_epoch() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/responses"))
         .respond_with(session_unavailable_409("当前会话不可用，请新开会话。"))
-        .expect(4)
+        .expect(6)
         .mount(&server)
         .await;
 
@@ -375,7 +375,7 @@ async fn api_key_session_reset_stops_after_single_retry_without_committing_epoch
     body["session_id"] = json!("01a277c6-7de8-7523-84f4-712780e6829f");
     body["thread_id"] = json!("01a277c6-7de8-7523-84f4-712780e6829f");
 
-    // 首次请求：仅同账号重试 1 次（共 2 次），不跨账号轮换，也不提交未成功的代次
+    // 首次请求：同账号先重试 epoch=1，再作废 epoch=1 并执行末次 epoch=2（共 3 次），不跨账号轮换，并作废失败的 epoch=2
     let err1 = provider_error_from_engine(
         run_session_reset(
             provider.clone(),
@@ -388,7 +388,7 @@ async fn api_key_session_reset_stops_after_single_retry_without_committing_epoch
     );
     assert_eq!(err1.upstream_status(), Some(409));
 
-    // 再次请求：因上次未提交，仍应从 epoch=0 起步再尝试一次 epoch=1
+    // 再次请求：跳过已作废的 epoch=0/1/2，直接从全新 epoch=3 起步并再尝试 epoch=4/5 后停止
     let err2 = provider_error_from_engine(
         run_session_reset(provider, history_operation(body, false, false), true, false)
             .await
@@ -397,19 +397,125 @@ async fn api_key_session_reset_stops_after_single_retry_without_committing_epoch
     assert_eq!(err2.upstream_status(), Some(409));
 
     let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 6);
+    let session_ids: Vec<_> = requests
+        .iter()
+        .map(|req| header_value(req, "session-id").unwrap())
+        .collect();
+    let unique: std::collections::BTreeSet<_> = session_ids.iter().collect();
+    assert_eq!(
+        unique.len(),
+        6,
+        "burned epochs must not be reused across attempts or subsequent requests"
+    );
+}
+
+#[tokio::test]
+async fn api_key_session_reset_recovers_on_second_session_unavailable_even_with_hosted_tools() {
+    let server = MockServer::start().await;
+    let calls = AtomicUsize::new(0);
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(
+            move |_: &wiremock::Request| match calls.fetch_add(1, Ordering::SeqCst) {
+                0 | 1 => session_unavailable_409("当前会话不可用，请新开会话。"),
+                _ => ResponseTemplate::new(200)
+                    .set_body_raw(CAPTURE_COMPLETED_SSE, "text/event-stream"),
+            },
+        )
+        .expect(4)
+        .mount(&server)
+        .await;
+
+    let accounts = Arc::new(MemoryAccountStore::default());
+    accounts
+        .seed_api_key(
+            "acct_provider_contract",
+            server.uri(),
+            provider_openai::credential::ResponsesTransport::Http,
+        )
+        .await;
+    let cache = Arc::new(HistoryCache::default());
+    let provider = with_cache(
+        provider_with_base_url(&accounts, server.uri()),
+        cache.clone(),
+    );
+
+    let mut body = mixed_history();
+    body["session_id"] = json!("01a28384-7208-75e0-84b2-2c5ef250569f");
+    body["thread_id"] = json!("01a28384-7208-75e0-84b2-2c5ef250569f");
+    body["prompt_cache_key"] = json!("01a28384-7208-75e0-84b2-2c5ef250569f");
+    body["client_metadata"]["x-codex-window-id"] = json!("01a28384-7208-75e0-84b2-2c5ef250569f:0");
+    // 明确包含非客户端工具，确认二次 session_unavailable 沿用 session_reset 准入而不误套 rebuild_outcome_unknown 限制
+    body["tools"] = json!([{"type": "web_search"}]);
+    let window_id = "01a28384-7208-75e0-84b2-2c5ef250569f:0";
+
+    // 请求 1：epoch=0 与 epoch=1 连续返回 409 会话不可用，烧毁 epoch=1 并在末次 epoch=2 恢复成功
+    run_session_reset(
+        provider.clone(),
+        session_operation(body.clone(), Some(window_id)),
+        true,
+        true,
+    )
+    .await
+    .expect("second 409 session_unavailable should burn epoch=1 and recover on epoch=2");
+
+    // 请求 2：后续轮次直接沿用已提交的 epoch=2，单次成功并继续剔除旧加密推理项
+    let mut turn2 = body.clone();
+    turn2["input"].as_array_mut().unwrap().push(
+        json!({"type": "message", "role": "user", "content": "next turn after epoch 2 recovery"}),
+    );
+    run_session_reset(
+        provider,
+        session_operation(turn2, Some(window_id)),
+        true,
+        true,
+    )
+    .await
+    .expect("next turn should reuse epoch=2 directly");
+
+    let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 4);
-    assert_eq!(
-        header_value(&requests[0], "session-id"),
-        header_value(&requests[2], "session-id")
-    );
-    assert_eq!(
-        header_value(&requests[1], "session-id"),
-        header_value(&requests[3], "session-id")
-    );
-    assert_ne!(
-        header_value(&requests[0], "session-id"),
-        header_value(&requests[1], "session-id")
-    );
+    let sid0 = header_value(&requests[0], "session-id").unwrap();
+    let sid1 = header_value(&requests[1], "session-id").unwrap();
+    let sid2 = header_value(&requests[2], "session-id").unwrap();
+    let sid3 = header_value(&requests[3], "session-id").unwrap();
+    assert_ne!(sid0, sid1);
+    assert_ne!(sid1, sid2);
+    assert_ne!(sid0, sid2);
+    assert_eq!(sid2, sid3);
+
+    let pck0 = captured_request_body(&requests[0])["prompt_cache_key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let pck1 = captured_request_body(&requests[1])["prompt_cache_key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let pck2 = captured_request_body(&requests[2])["prompt_cache_key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let pck3 = captured_request_body(&requests[3])["prompt_cache_key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(pck0, pck1);
+    assert_ne!(pck1, pck2);
+    assert_eq!(pck2, pck3);
+
+    for idx in [1, 2, 3] {
+        let input = captured_request_body(&requests[idx])["input"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(
+            input.iter().all(|item| item["type"] != "reasoning"),
+            "attempt {idx} should keep stripping old encrypted reasoning items"
+        );
+    }
+    assert_eq!(cache.writes.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

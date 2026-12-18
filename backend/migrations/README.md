@@ -95,6 +95,8 @@ sha256sum --check --strict .frozen-sha256
 `0068_account_platform_icons.sql` 保存可选账号图标，既有账号默认沿用所属 Provider 图标
 `0069_api_key_session_reset_recovery.sql` 保存 `api_key_session_reset_recovery` 开关，既有部署默认关闭，旧管理端省略该字段时保留当前值
 
+`0070_response_model_timings.sql` 扩展请求观测校验，允许在 `timings.upstream.extensions` 保存可选的模型耗时。历史记录无需回填，包含扩展字段的记录需在应用该迁移后导入
+
 上游 `v3.60.4` 的 `0053_openai_request_defaults.sql` 与本发行线的 `0053_account_warmup_cron.sql` 编号相同、校验和不同。已有本发行线迁移记录的数据库应继续使用本发行线的镜像
 
 升级前停止写入并制作一致性备份。应用迁移后，旧二进制可能因迁移清单或数据合同拒绝启动，

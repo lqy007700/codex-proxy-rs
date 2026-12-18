@@ -1,6 +1,6 @@
-//! 明确密文拒绝后的同账号请求恢复与精确旧推理排除，不保存聊天正文
+//! 历史推理拒绝后的同账号请求恢复与精确旧推理排除，不保存聊天正文
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use gateway_core::provider_ports::{
     MAX_HISTORY_EXCLUSIONS, ProviderHistoryExclusionPort, ProviderSessionAffinityKey,
@@ -19,7 +19,9 @@ struct HistoryRecovery {
     target: ProviderSessionAffinityKey,
     account_id: String,
     fingerprints: BTreeSet<String>,
+    missing_reasoning_id: Option<[u8; 32]>,
     session_epoch: Option<u64>,
+    require_rebuild_eligibility: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -33,6 +35,7 @@ pub(super) struct HistoryAttempt {
     recovery: HistoryRecovery,
     cache_scope: ProviderSessionAffinityKey,
     candidates: BTreeSet<String>,
+    inline_ids: BTreeMap<[u8; 32], usize>,
     eligibility: ReplayEligibility,
     incremental: bool,
     portable_history_enabled: bool,
@@ -165,6 +168,73 @@ fn candidates(request: &CodexResponsesRequest) -> BTreeSet<String> {
         .flatten()
         .filter_map(fingerprint)
         .collect()
+}
+
+// 仅保存可独立回填的推理项 ID 摘要，重试时从重新编码的输入再次核对位置
+fn inline_reasoning_ids(request: &CodexResponsesRequest) -> BTreeMap<[u8; 32], usize> {
+    let mut ids = BTreeMap::new();
+    let body = request.body();
+    if request.store()
+        || !request.generate()
+        || body.get("background") == Some(&Value::Bool(true))
+        || body.get("prompt").is_some_and(|v| !v.is_null())
+    {
+        return ids;
+    }
+    let mut seen = BTreeSet::new();
+    for (index, item) in body
+        .get("input")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let Some(id) = item
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| id.starts_with("rs_") && id.len() > 3)
+        else {
+            continue;
+        };
+        // 重复 ID 或引用不能唯一定位，保留原拒绝
+        if !seen.insert(id) {
+            return BTreeMap::new();
+        }
+        if item["type"] == "reasoning"
+            && item["encrypted_content"].is_null()
+            && item["summary"].is_array()
+            && item
+                .as_object()
+                .is_some_and(crate::transport::has_plaintext_reasoning_shape)
+        {
+            ids.insert(Sha256::digest(id).into(), index);
+        }
+    }
+    ids
+}
+
+fn missing_reasoning_id(error: &ProviderError) -> Option<[u8; 32]> {
+    let fields = error.upstream_failure_fields()?;
+    if error.kind() != ProviderErrorKind::InvalidRequest
+        || fields.status != Some(404)
+        || fields.error_type.as_deref() != Some("invalid_request_error")
+        || fields.code.is_some()
+        || error.send_state() != UpstreamSendState::Sent
+    {
+        return None;
+    }
+    let (id, reason) = fields
+        .message
+        .as_deref()?
+        .strip_prefix("Item with id '")?
+        .split_once("' not found. ")?;
+    if !reason.starts_with("Items are not persisted when `store` is set to false.") {
+        return None;
+    }
+    // 通用错误字段不含 param，只在命中特定拒绝后复核原错误对象
+    let raw: Value = serde_json::from_str(error.raw_upstream_error()?.as_str()).ok()?;
+    let detail = crate::transport::protocol::responses::upstream_error_object(&raw);
+    (detail["param"] == "input").then(|| Sha256::digest(id).into())
 }
 
 fn filter(request: &mut CodexResponsesRequest, excluded: &BTreeSet<String>) -> usize {
@@ -347,9 +417,19 @@ impl HistoryAttempt {
             return Ok(None);
         }
         let initial_candidates = candidates(request);
-        // 仅开启可移植历史且无密文输入时不访问 Redis，也不复制整份请求
+        // 插件和隐私规则可重写实际出站项，不能据原始 ID 推断目标
+        let inline_ids = if portable_enabled
+            && lease.authentication().oauth().is_some()
+            && !has_outbound_middleware
+            && context.privacy().is_none()
+        {
+            inline_reasoning_ids(request)
+        } else {
+            BTreeMap::new()
+        };
         if !reset_enabled
             && initial_candidates.is_empty()
+            && inline_ids.is_empty()
             && context.request_recovery().is_none()
             && request.previous_response_id().is_none()
             && context.continuation().is_none()
@@ -442,7 +522,12 @@ impl HistoryAttempt {
             .min(Duration::from_secs(24 * 60 * 60));
         let approved = context
             .request_recovery()
-            .and_then(RequestRecoveryData::downcast_ref::<HistoryRecovery>);
+            .and_then(RequestRecoveryData::downcast_ref::<HistoryRecovery>)
+            // 后续独立故障触发正常换号时，新账号仍按自身历史状态准备请求
+            .filter(|data| {
+                data.missing_reasoning_id.is_none()
+                    || data.account_id == lease.account_id().as_str()
+            });
         let final_attempt = context
             .request_recovery()
             .is_some_and(RequestRecoveryData::is_final_attempt);
@@ -457,15 +542,29 @@ impl HistoryAttempt {
                 if !reset_enabled || approved.account_id != lease.account_id().as_str() {
                     return Err(unavailable("history_target_changed"));
                 }
-                eligibility.rebuild.map_err(unavailable)?;
+                if approved.require_rebuild_eligibility {
+                    eligibility.rebuild.map_err(unavailable)?;
+                } else {
+                    eligibility.session_reset.map_err(unavailable)?;
+                }
             } else if reset_enabled && approved.session_epoch.is_some() {
                 eligibility.session_reset.map_err(unavailable)?;
             } else {
                 eligibility.portable.map_err(unavailable)?;
             }
+            // 缺失 ID 只对明确拒绝它的目标生效，不写入跨请求的密文排除缓存
+            if let Some(id) = approved.missing_reasoning_id {
+                let item = inline_ids
+                    .get(&id)
+                    .and_then(|index| request.body_mut().get_mut("input")?.get_mut(*index))
+                    .and_then(Value::as_object_mut)
+                    .ok_or_else(|| unavailable("history_target_changed"))?;
+                item.shift_remove("id");
+            }
             // 转换归当前逻辑请求，合法换号后仍须沿用；成功缓存仍使用本次目标的作用域
             excluded.clone_from(&approved.fingerprints);
-            pending_history_commit = !excluded.is_empty();
+            pending_history_commit =
+                approved.missing_reasoning_id.is_none() && !excluded.is_empty();
             if reset_enabled
                 && let Some(epoch) = approved.session_epoch
                 && epoch > 0
@@ -514,7 +613,7 @@ impl HistoryAttempt {
         } else {
             filter(request, &excluded)
         };
-        if approved.is_some() {
+        if approved.is_some_and(|recovery| recovery.missing_reasoning_id.is_none()) {
             // 后续 attempt 仍从原始输入编码，必须同时重用已批准的排除集和新链边界
             clear_request_turn_state(request);
         }
@@ -536,10 +635,13 @@ impl HistoryAttempt {
                 target,
                 account_id: lease.account_id().as_str().to_owned(),
                 fingerprints: excluded,
+                missing_reasoning_id: None,
                 session_epoch: None,
+                require_rebuild_eligibility: false,
             },
             cache_scope,
             candidates,
+            inline_ids,
             eligibility,
             incremental: request.previous_response_id().is_some()
                 || context.continuation().is_some(),
@@ -568,6 +670,22 @@ impl HistoryAttempt {
         cache: &dyn ProviderHistoryExclusionPort,
     ) -> ProviderError {
         if self.portable_history_enabled {
+            if !replay_closed
+                && self.eligibility.portable.is_ok()
+                && context.request_recovery().is_none()
+                && !error.same_account_retry_blocked()
+                && !self.inline_ids.is_empty()
+                && let Some(id) = missing_reasoning_id(&error)
+                && self.inline_ids.contains_key(&id)
+            {
+                let mut recovery = self.recovery.clone();
+                recovery.missing_reasoning_id = Some(id);
+                context.trace().record_evidence(
+                    "provider.history_recovery",
+                    json!({"eligible":true,"action":"remove_missing_reasoning_id"}),
+                );
+                return error.with_approved_request_recovery(RequestRecoveryData::new(recovery));
+            }
             let explicit_rejection = error.upstream_failure_fields().is_some_and(|fields| {
                 fields.code.as_deref().is_some_and(|code| {
                     code.trim()
@@ -701,8 +819,16 @@ impl HistoryAttempt {
         let final_attempt = context
             .request_recovery()
             .is_some_and(RequestRecoveryData::is_final_attempt);
-        let already_attempted = context.request_recovery().is_some()
-            && (!rebuild || final_attempt || !self.pending_session_commit);
+        // 常规会话重置后再次收到明确会话不可用或重建结果未知时，作废该代次并允许在原账号做最后 1 次新会话尝试
+        let followup_final_reset = context.request_recovery().is_some()
+            && !final_attempt
+            && self.pending_session_commit
+            && matches!(
+                rejection,
+                ApiKeySessionResetRejection::SessionUnavailable
+                    | ApiKeySessionResetRejection::RebuildOutcomeUnknown
+            );
+        let already_attempted = context.request_recovery().is_some() && !followup_final_reset;
         let blocker = [
             (replay_closed, "output_delivered"),
             (
@@ -755,14 +881,16 @@ impl HistoryAttempt {
         let next_epoch = self.active_session_epoch.saturating_add(1);
         let mut recovery = self.recovery.clone();
         recovery.session_epoch = Some(next_epoch);
+        recovery.require_rebuild_eligibility = rebuild;
         // 切换新会话代次时同步剔除旧加密推理项，避免二次撞上跨会话密文拒收
         recovery
             .fingerprints
             .extend(self.candidates.iter().cloned());
         let excluded_items = recovery.fingerprints.len();
+        let enter_final_attempt = rebuild || followup_final_reset;
         let mut data = RequestRecoveryData::new(recovery);
-        if rebuild {
-            // 仅作废已拒绝的会话，不把结果未知当作普通重放或换号的安全证明
+        if enter_final_attempt {
+            // 先作废已拒绝或结果未知的会话代次，避免后续请求反复命中同一损坏代次
             self.burn_session_epoch(context, session_reset, cache).await;
             data = data.into_final_attempt();
         }
@@ -771,7 +899,7 @@ impl HistoryAttempt {
             json!({
                 "eligible":true, "action":"same_account_session_reset", "trigger":rejection.as_str(),
                 "fromEpoch":self.active_session_epoch, "toEpoch":next_epoch,
-                "excludedItems":excluded_items, "finalAttempt":rebuild,
+                "excludedItems":excluded_items, "finalAttempt":enter_final_attempt,
             }),
         );
         error.with_approved_request_recovery(data)
@@ -809,6 +937,7 @@ impl HistoryAttempt {
                 replay_closed |= event.has_client_event() && !event.is_replayable_prelude();
                 if semantic_output || completed {
                     // 即使事件未直接投递客户端，已观察到正文、工具调用或成功终态也不能再次重建
+                    state.inline_ids.clear();
                     state.eligibility.rebuild = Err("execution_observed");
                     let committed_session = state.pending_session_commit;
                     if state.pending_session_commit {

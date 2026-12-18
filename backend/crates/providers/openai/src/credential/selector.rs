@@ -54,7 +54,7 @@ const CLOUDFLARE_CHALLENGE_BACKOFF: [Duration; 4] = [
 ];
 const CLOUDFLARE_PATH_BLOCK_THRESHOLD: u32 = 3;
 // 绑定失败会阻止发送，预算容纳短暂调度抖动；可丢失的策略排除记录保持独立预算
-const SESSION_AFFINITY_TIMEOUT: Duration = Duration::from_millis(500);
+pub(crate) const SESSION_AFFINITY_TIMEOUT: Duration = Duration::from_millis(500);
 const CYBER_POLICY_TIMEOUT: Duration = Duration::from_millis(100);
 const CYBER_POLICY_SESSION_TTL: Duration = Duration::from_secs(60 * 60);
 const MAX_ACCOUNT_SNAPSHOT_RETRIES: u32 = 3;
@@ -280,6 +280,10 @@ struct AffinityTelemetry {
 }
 
 impl CodexCredentialSelector {
+    pub(crate) fn affinity_store(&self) -> (ProviderKind, Arc<dyn ProviderSessionAffinityPort>) {
+        (self.provider_kind.clone(), self.session_affinity.clone())
+    }
+
     #[must_use]
     // 选择器显式持有各能力边界，避免把 Provider 私有服务重新包装成通用容器
     #[expect(clippy::too_many_arguments)]
@@ -627,7 +631,21 @@ impl CodexCredentialSelector {
             | ContinuationAttempt::ReplayAny
             | ContinuationAttempt::RotateForClientReplay(_) => None,
         };
-        let required_account = request.attempt.required_account().cloned();
+        let file_account = match model {
+            CodexSelectionModel::Video(_, owner) => owner,
+            _ => None,
+        };
+        if file_account
+            .zip(
+                continuation_account
+                    .as_ref()
+                    .or(request.attempt.required_account()),
+            )
+            .is_some_and(|(owner, required)| owner != required)
+        {
+            return Err(CredentialSelectionError::NoEligibleCredential);
+        }
+        let required_account = request.attempt.required_account().or(file_account).cloned();
         if required_account
             .as_ref()
             .zip(continuation_account.as_ref())

@@ -110,6 +110,7 @@ impl From<bool> for GenerateMode {
 }
 
 pub(crate) struct CloudCodeClient {
+    passthrough: bool,
     client: Client,
     origin: Url,
     system_prompt_part: Box<RawValue>,
@@ -150,6 +151,9 @@ impl CloudCodeClient {
             })?;
             builder = builder.proxy(proxy);
         }
+        if !profile.passthrough {
+            builder = builder.user_agent(profile.user_agent());
+        }
         builder
             // 官方 AGY 使用 HTTP/1.1；显式选择 TLS 后端，避免工作区 feature 合并切到系统 TLS
             .use_rustls_tls()
@@ -157,7 +161,6 @@ impl CloudCodeClient {
             .http1_title_case_headers()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
-            .user_agent(profile.user_agent())
             .build()
             .map_err(|e| {
                 unsent(Kind::ProviderInfrastructureUnavailable).with_source(e.without_url())
@@ -171,6 +174,7 @@ impl CloudCodeClient {
     ) -> Result<Self, ProviderError> {
         Ok(Self {
             client,
+            passthrough: profile.passthrough,
             origin: origin.clone(),
             system_prompt_part: serde_json::value::to_raw_value(
                 &json!({"text":profile.system_prompt}),
@@ -377,7 +381,13 @@ impl CloudCodeClient {
         media: &str,
     ) -> Result<Response, ProviderError> {
         for header in headers {
-            if super::headers::managed_header(header.name()) {
+            if super::headers::managed_header(header.name())
+                && !(self.passthrough
+                    && matches!(
+                        header.name().to_ascii_lowercase().as_str(),
+                        "user-agent" | "x-goog-api-client"
+                    ))
+            {
                 continue;
             }
             let name = reqwest::header::HeaderName::from_bytes(header.name().as_bytes())

@@ -80,7 +80,9 @@ const versionMode = computed({
         ...model.value,
         versionMode: value === 'fixed'
           ? 'fixed'
-          : 'latest',
+          : value === 'passthrough'
+            ? 'passthrough'
+            : 'latest',
         clientVersion: value === 'fixed'
           ? preview.value?.clientVersion ?? null
           : null,
@@ -189,7 +191,7 @@ onMounted(() => void load())
             :disabled="disabled || loading"
             :options="[
               { label: '跟随最新版本', value: 'latest', disabled: !currentPreset?.automaticAvailable },
-              { label: '自定义版本', value: 'fixed' },
+              { label: '透传客户端身份', value: 'passthrough' }, { label: '自定义版本', value: 'fixed' },
             ]"
           />
         </ZFormItem>
@@ -224,6 +226,6 @@ onMounted(() => void load())
         </div>
       </ZFormItem>
     </template>
-    <ClientProfilePreviewPanel v-if="model !== undefined && !loadError" :preview="preview" :previewing="previewing" :needs-version-input="needsVersionInput" :error="previewError" />
+    <ClientProfilePreviewPanel v-if="model !== undefined && model?.versionMode !== 'passthrough' && !loadError" :preview="preview" :previewing="previewing" :needs-version-input="needsVersionInput" :error="previewError" />
   </div>
 </template>

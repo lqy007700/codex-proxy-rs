@@ -165,6 +165,9 @@ impl ExecutionService for Execution {
             let Operation::Generate(generate) = request.operation else {
                 panic!("Chat must use Generate");
             };
+            let payload = generate.protocol_payload();
+            assert_eq!(payload.context()["chat_completions"], true);
+            assert!(!payload.body().contains_key("chat_completions"));
             *self.trace.observed.lock().unwrap() = Some((
                 request.metadata.endpoint,
                 Value::Object(generate.protocol_payload().body().clone()),

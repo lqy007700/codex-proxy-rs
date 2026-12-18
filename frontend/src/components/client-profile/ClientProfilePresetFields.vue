@@ -63,7 +63,9 @@ const cliEntry = computed({
   },
 })
 const versionMode = computed({
-  get: () => custom.value ? 'custom' : 'latest',
+  get: () => custom.value
+    ? 'custom'
+    : preset.value?.versionMode ?? 'latest',
   set: (value: string) => {
     if (value === 'custom') {
       if (!props.preview && !customDraft.value)
@@ -81,7 +83,12 @@ const versionMode = computed({
       if (selection) {
         model.value = {
           ...selection,
-          versionMode: 'latest',
+          versionMode: value === 'passthrough'
+            ? 'passthrough'
+            : 'latest',
+          versionLag: value === 'passthrough'
+            ? null
+            : selection.versionLag,
           codexVersion: null,
           desktopVersion: null,
           desktopBuild: null,
@@ -184,6 +191,7 @@ const userAgent = computed({
           class="w-full"
           :options="[
             { label: '跟随最新版本', value: 'latest', disabled: !presets.length },
+            { label: '透传客户端身份', value: 'passthrough' },
             { label: '自定义版本', value: 'custom', disabled: !custom && (previewing || !preview) },
           ]"
           :disabled="disabled"
@@ -193,7 +201,10 @@ const userAgent = computed({
     <p v-if="!custom && currentPreset?.reason" class="m-0 text-z-sm text-z-text-secondary">
       {{ currentPreset.reason }}
     </p>
-    <div v-if="!custom" class="grid gap-4 sm:grid-cols-2">
+    <p v-if="versionMode === 'passthrough'" class="m-0 text-z-sm text-z-text-secondary">
+      仅转发收到的 User-Agent、originator 和 version，安装身份仍由网关管理
+    </p>
+    <div v-else-if="!custom" class="grid gap-4 sm:grid-cols-2">
       <ZFormItem label="版本滞后" :error="versionLagError">
         <ZInput
           v-model="versionLag"

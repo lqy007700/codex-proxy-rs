@@ -1,4 +1,4 @@
-//! OpenAI Provider 原生非流式 JSON 端点的公共交付边界
+//! OpenAI Provider 原生 HTTP 端点的公共交付边界
 
 use std::{
     future::Future,
@@ -56,6 +56,7 @@ where
     };
     let request_id = prepared.request_id().clone();
     let endpoint = input.endpoint.clone();
+    let streaming = input.transport == gateway_core::engine::execution::ClientTransport::HttpSse;
     let execution_entered = Arc::new(AtomicBool::new(false));
     let terminal_entered = Arc::clone(&execution_entered);
     let result = invoke_request(
@@ -83,13 +84,32 @@ where
                         return buffered_response("openai", gateway_error_response(&error)).await;
                     }
                 };
-                collect_raw_json_response(started).await
+                if streaming {
+                    super::images::image_stream_response(started).await
+                } else {
+                    collect_raw_json_response(started).await
+                }
             })
         }),
     )
     .await;
     let response = match result {
-        Ok(response) => into_http_response(response, ExpectedBody::SingleJson, "openai").await,
+        Ok(response) => {
+            let expected = if streaming
+                && response.headers().iter().any(|h| {
+                    h.name().eq_ignore_ascii_case("content-type")
+                        && std::str::from_utf8(h.value()).is_ok_and(|v| {
+                            v.split(';')
+                                .next()
+                                .is_some_and(|v| v.trim().eq_ignore_ascii_case("text/event-stream"))
+                        })
+                }) {
+                ExpectedBody::Sse
+            } else {
+                ExpectedBody::SingleJson
+            };
+            into_http_response(response, expected, "openai").await
+        }
         Err(error) => error_response(error),
     };
     if !execution_entered.load(Ordering::Relaxed) {
@@ -120,19 +140,19 @@ async fn collect_raw_json_response(
         .is_ok_and(|events| events.iter().any(ProviderEvent::middleware_transformed));
     let response = match events {
         Ok(events) => match raw_json_body(events) {
-            Some(body) => {
-                let status = session
-                    .response_status_code()
-                    .and_then(|status| StatusCode::from_u16(status).ok())
-                    .filter(StatusCode::is_success)
-                    .unwrap_or(StatusCode::OK);
-                json_body_response(body, status, session.response_headers())
-            }
+            Some(body) => endpoint_http_response(session, Body::from(body), "application/json"),
             None => invalid_upstream_response(),
         },
         Err(error) => engine_error_response(&error),
     };
     let response = super::with_model_request_id(response, &started.request_id);
+    buffered_endpoint_response(response, transformed, execution).await
+}
+pub(super) async fn buffered_endpoint_response(
+    response: Response,
+    transformed: bool,
+    execution: PendingExecution,
+) -> Result<MiddlewareResponse, MiddlewareError> {
     let (parts, body) = response.into_parts();
     let framing = if parts.status.is_success() {
         MiddlewareFraming::JsonDocument
@@ -168,19 +188,22 @@ fn raw_json_body(events: Vec<ProviderEvent>) -> Option<Bytes> {
     body
 }
 
-fn json_body_response(
-    body: Bytes,
-    status: StatusCode,
-    response_headers: &[ProviderResponseHeader],
+pub(super) fn endpoint_http_response(
+    session: &dyn gateway_core::engine::execution::ExecutionSession,
+    body: Body,
+    content_type: &'static str,
 ) -> Response {
-    let mut response = Response::new(Body::from(body));
-    *response.status_mut() = status;
+    let mut response = Response::new(body);
+    *response.status_mut() = session
+        .response_status_code()
+        .and_then(|status| StatusCode::from_u16(status).ok())
+        .filter(StatusCode::is_success)
+        .unwrap_or(StatusCode::OK);
     response
         .headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    apply_response_headers(response, response_headers)
+        .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    apply_response_headers(response, session.response_headers())
 }
-
 fn apply_response_headers(
     mut response: Response,
     response_headers: &[ProviderResponseHeader],

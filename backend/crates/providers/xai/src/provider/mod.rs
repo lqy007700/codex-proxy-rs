@@ -406,6 +406,33 @@ impl GrokBuildProvider {
             };
         let operation_account = merge_frozen_account_owner(&context, operation_account)?;
         validate_selected_grok_account(&selected, &context, operation_account.as_ref())?;
+        let mut middleware_headers = middleware_headers;
+        if self.request_wire_profile(&context)?.snapshot().passthrough {
+            use base64::{Engine as _, engine::general_purpose::STANDARD};
+            let mut identity = Vec::new();
+            if let Some(entries) = generate
+                .protocol_payload()
+                .context()
+                .get("opaque_request_headers")
+                .and_then(serde_json::Value::as_array)
+            {
+                for entry in entries {
+                    if let Some(name) = entry.get(0).and_then(serde_json::Value::as_str)
+                        && stream::client_identity_header(name)
+                        && !middleware_headers
+                            .iter()
+                            .any(|h| h.name().eq_ignore_ascii_case(name))
+                        && let Some(bytes) = entry
+                            .get(1)
+                            .and_then(serde_json::Value::as_str)
+                            .and_then(|v| STANDARD.decode(v).ok())
+                    {
+                        identity.push(MiddlewareHeader::new(name, bytes.into()));
+                    }
+                }
+            }
+            middleware_headers.extend(identity);
+        }
         let prepared = PreparedGrokAttempt {
             generate,
             middleware_headers,

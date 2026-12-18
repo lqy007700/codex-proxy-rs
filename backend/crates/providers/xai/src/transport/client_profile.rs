@@ -9,6 +9,7 @@ use crate::{XaiWireProfile, XaiWireProfileState};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum VersionMode {
+    Passthrough,
     Latest,
     Fixed,
 }
@@ -67,7 +68,7 @@ impl GrokClientProfileSelection {
             }
         }
         match (self.version_mode, self.client_version.as_deref()) {
-            (VersionMode::Latest, None) => Ok(()),
+            (VersionMode::Latest | VersionMode::Passthrough, None) => Ok(()),
             (VersionMode::Fixed, Some(version))
                 if version.len() <= 64 && semver::Version::parse(version).is_ok() =>
             {
@@ -83,6 +84,7 @@ impl GrokClientProfileSelection {
     ) -> Result<XaiWireProfile, ClientProfileError> {
         self.validate()?;
         let mut profile = state.snapshot();
+        profile.passthrough = self.version_mode == VersionMode::Passthrough;
         if let Some(version) = &self.client_version {
             profile.client_version.clone_from(version);
             profile.verified_at = chrono::DateTime::UNIX_EPOCH;

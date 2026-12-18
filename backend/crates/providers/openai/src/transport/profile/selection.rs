@@ -64,6 +64,7 @@ impl ClientPlatform {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VersionMode {
+    Passthrough,
     Latest,
     Fixed,
 }
@@ -166,7 +167,7 @@ impl ClientProfileSelection {
             }
         }
         match self.version_mode {
-            VersionMode::Latest
+            VersionMode::Latest | VersionMode::Passthrough
                 if self.codex_version.is_some()
                     || self.desktop_version.is_some()
                     || self.desktop_build.is_some() =>
@@ -174,7 +175,10 @@ impl ClientProfileSelection {
                 return Err(ClientProfileError::Invalid);
             }
             // 滞后档位只对 latest 有意义；与 fixed 版本字段同样按混用拒绝。
-            VersionMode::Latest => {
+            VersionMode::Passthrough if self.version_lag.is_some() => {
+                return Err(ClientProfileError::Invalid);
+            }
+            VersionMode::Latest | VersionMode::Passthrough => {
                 if self
                     .version_lag
                     .is_some_and(|lag| !(1..=MAX_VERSION_LAG).contains(&lag))
@@ -225,7 +229,7 @@ impl ClientProfileSelection {
     ) -> Result<CodexWireProfile, ClientProfileError> {
         self.validate()?;
         let release = match self.version_mode {
-            VersionMode::Latest => {
+            VersionMode::Latest | VersionMode::Passthrough => {
                 let latest = state
                     .client_release(self.client, self.platform, self.architecture())
                     .ok_or(ClientProfileError::ReleaseUnavailable)?;
@@ -254,6 +258,7 @@ impl ClientProfileSelection {
         };
         let deployment = state.snapshot();
         let mut profile = CodexWireProfile {
+            passthrough: self.version_mode == VersionMode::Passthrough,
             client_kind: self.client,
             originator: self
                 .originator

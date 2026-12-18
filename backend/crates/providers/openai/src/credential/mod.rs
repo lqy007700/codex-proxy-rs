@@ -16,6 +16,8 @@ mod refresh;
 mod repository;
 mod scheduling_projection;
 mod selector;
+pub(crate) use affinity::opaque_affinity_key;
+pub(crate) use selector::SESSION_AFFINITY_TIMEOUT;
 pub mod token_client;
 mod types;
 

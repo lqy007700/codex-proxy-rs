@@ -51,7 +51,9 @@ const versionMode = computed({
         ...model.value,
         versionMode: value === 'fixed'
           ? 'fixed'
-          : 'latest',
+          : value === 'passthrough'
+            ? 'passthrough'
+            : 'latest',
         clientVersion: value === 'fixed'
           ? preview.value?.clientVersion ?? null
           : null,
@@ -146,7 +148,7 @@ onMounted(() => props.allowInherit && void load())
           <ZInput model-value="Grok CLI" readonly :disabled="disabled" />
         </ZFormItem>
         <ZFormItem label="版本策略">
-          <ZSelect v-model="versionMode" class="w-full" :disabled="disabled" :options="[{ label: '跟随最新版本', value: 'latest' }, { label: '自定义版本', value: 'fixed' }]" />
+          <ZSelect v-model="versionMode" class="w-full" :disabled="disabled" :options="[{ label: '跟随最新版本', value: 'latest' }, { label: '透传客户端身份', value: 'passthrough' }, { label: '自定义版本', value: 'fixed' }]" />
         </ZFormItem>
       </div>
       <div v-if="model.versionMode === 'fixed'" class="grid gap-4 sm:grid-cols-2">
@@ -158,6 +160,6 @@ onMounted(() => props.allowInherit && void load())
         </ZFormItem>
       </div>
     </template>
-    <ClientProfilePreviewPanel v-if="model !== undefined && !loadError" :preview="preview" :previewing="previewing" :needs-version-input="needsVersionInput" :error="previewError" />
+    <ClientProfilePreviewPanel v-if="model !== undefined && model?.versionMode !== 'passthrough' && !loadError" :preview="preview" :previewing="previewing" :needs-version-input="needsVersionInput" :error="previewError" />
   </div>
 </template>

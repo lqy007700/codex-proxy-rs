@@ -68,6 +68,12 @@ fn observe_output_timings(
     true
 }
 
+pub(super) fn client_identity_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "user-agent" | "x-grok-client-version" | "x-grok-client-mode" | "x-grok-client-identifier"
+    )
+}
 fn append_middleware_grok_headers(
     target: &mut Vec<crate::transport::GrokHeader>,
     headers: &[MiddlewareHeader],
@@ -159,6 +165,7 @@ pub(super) fn cold_compaction_http_sse_stream(
             None,
             &upstream_model,
         );
+        if wire_profile.snapshot().passthrough{headers.retain(|h|!client_identity_header(h.name()));}
         append_middleware_grok_headers(&mut headers, &middleware_headers)?;
         let mut invalid_encrypted_content_retried = false;
         let accepted = loop {
@@ -474,6 +481,7 @@ pub(super) fn cold_http_sse_stream(
             None,
             &upstream_model,
         );
+        if wire_profile.snapshot().passthrough{headers.retain(|h|!client_identity_header(h.name()));}
         append_middleware_grok_headers(&mut headers, &middleware_headers)?;
         let cancellation = context.cancellation().clone();
         let mut invalid_encrypted_content_retried = false;

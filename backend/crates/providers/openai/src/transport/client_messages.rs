@@ -28,11 +28,13 @@ impl CodexBackendClient {
         passthrough_headers: &HeaderMap,
         context: CodexRequestContext<'_>,
     ) -> CodexClientResult<MessagesHttpResponse> {
-        let mut headers = self.model_request_headers(&self.profile.snapshot(), context)?;
+        let profile = self.profile.snapshot();
+        let mut headers = self.model_request_headers(&profile, context)?;
         super::headers::append_passthrough_headers(
             &mut headers,
             passthrough_headers,
             self.protocol,
+            &profile,
         );
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         headers.insert(

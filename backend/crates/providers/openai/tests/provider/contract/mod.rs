@@ -10,6 +10,7 @@ mod cookies;
 mod correlation;
 mod error_details;
 mod image_model_access;
+mod images;
 mod messages;
 mod messages_transport;
 mod model_account_eligibility;
@@ -1363,6 +1364,7 @@ fn selected_account_log_fields<'events>(
 
 fn wire_profile() -> CodexWireProfileState {
     CodexWireProfileState::new(CodexWireProfile {
+        passthrough: false,
         client_kind: provider_openai::transport::profile::selection::ClientKind::Desktop,
         originator: "codex_cli_rs".to_owned(),
         codex_version: "0.144.0".to_owned(),
@@ -1726,7 +1728,10 @@ fn planned_request_with_presentation(
     ProviderRequest::new(operation, plan.candidates()[0].clone())
 }
 
-fn planned_provider_endpoint_request(provider_name: &str, operation: Operation) -> ProviderRequest {
+pub(super) fn planned_provider_endpoint_request(
+    provider_name: &str,
+    operation: Operation,
+) -> ProviderRequest {
     let provider = ProviderKind::new(provider_name).expect("provider");
     let account_scope = Arc::new(FrozenAccountScope::new(
         Arc::new(RuntimeAccountDirectory::new(BTreeMap::from([(
@@ -1969,7 +1974,7 @@ fn context_with_pricing(
     fast_mode: FastMode,
     pricing: gateway_core::metering::PricingOverrides,
 ) -> AttemptContext {
-    AttemptContext::new(
+    context_for_request(
         RequestAttemptContext::new(
             ModelRequestId::new(request_id).expect("request id"),
             ClientApiKeyId::new("key_openai_contract").expect("client key id"),
@@ -1977,6 +1982,16 @@ fn context_with_pricing(
         .with_fast_mode(fast_mode)
         .with_pricing(Arc::new(pricing))
         .with_request_location(Some(global_request_location())),
+        cancellation,
+    )
+}
+
+pub(super) fn context_for_request(
+    request: RequestAttemptContext,
+    cancellation: CancellationToken,
+) -> AttemptContext {
+    AttemptContext::new(
+        request,
         NonZeroU32::new(1).expect("attempt"),
         SystemTime::now() + Duration::from_secs(30),
         account_policy(),

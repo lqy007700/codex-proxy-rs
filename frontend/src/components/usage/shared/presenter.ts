@@ -243,6 +243,18 @@ export function usageLatencyDetails(record: UsageLatencyRecord) {
       label: '引擎耗时',
       value: durationValue(latencyDetails?.upstreamEngineMs),
     },
+    {
+      label: '模型首个 Token 耗时',
+      value: durationValue(latencyDetails?.upstreamModelTtftMs),
+    },
+    {
+      label: '模型生成耗时',
+      value: durationValue(latencyDetails?.upstreamModelGenerationMs),
+    },
+    {
+      label: '可见输出前推理耗时',
+      value: durationValue(latencyDetails?.upstreamPreVisibleInferenceMs),
+    },
   ]
   for (const item of performanceItems) {
     if (item.value !== null) {
