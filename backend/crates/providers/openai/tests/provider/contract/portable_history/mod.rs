@@ -366,7 +366,22 @@ async fn run_history_committed(
     provider: Arc<CodexProvider>,
     operation: Operation,
 ) -> Result<Vec<ProviderEvent>, EngineError> {
-    let mut session = start_history(provider, operation, 1, true, "key_openai_contract").await?;
+    run_history_committed_with_settings(
+        provider,
+        operation,
+        SettingsValues::new(1, "smart", Default::default(), None, None),
+    )
+    .await
+}
+
+async fn run_history_committed_with_settings(
+    provider: Arc<CodexProvider>,
+    operation: Operation,
+    settings: SettingsValues,
+) -> Result<Vec<ProviderEvent>, EngineError> {
+    let mut session =
+        start_history_with_settings(provider, operation, settings, true, "key_openai_contract")
+            .await?;
     let mut events = Vec::new();
     while let Some(batch) = session.next_event().await? {
         if batch.commit_requirement()
@@ -389,10 +404,31 @@ async fn start_history(
     gateway_core::engine::ResponseExecutionSession<super::selection_retry::NoopExecutionStore>,
     EngineError,
 > {
-    let kind = ProviderKind::new("openai").unwrap();
-    let snapshot = RuntimeSnapshot::new(
-        ConfigRevision::new(1).unwrap(),
+    start_history_with_settings(
+        provider,
+        operation,
         SettingsValues::new(concurrency, "smart", Default::default(), None, None),
+        enabled,
+        client_key,
+    )
+    .await
+}
+
+async fn start_history_with_settings(
+    provider: Arc<CodexProvider>,
+    operation: Operation,
+    settings: SettingsValues,
+    enabled: bool,
+    client_key: &str,
+) -> Result<
+    gateway_core::engine::ResponseExecutionSession<super::selection_retry::NoopExecutionStore>,
+    EngineError,
+> {
+    let kind = ProviderKind::new("openai").unwrap();
+    let registry = ProviderRegistry::new([provider as Arc<dyn Provider>]).unwrap();
+    let snapshot = RuntimeSnapshot::new_with_privacy_compiler(
+        ConfigRevision::new(1).unwrap(),
+        settings,
         vec![kind.clone()],
         vec![ProviderModel::new(
             kind,
@@ -401,6 +437,7 @@ async fn start_history(
                 .with_upstream_feature_validation(),
         )],
         Vec::new(),
+        Some(Arc::new(registry.clone())),
     )
     .unwrap();
     let plan = snapshot
@@ -416,7 +453,6 @@ async fn start_history(
             &RoutingContext::default(),
         )
         .unwrap();
-    let registry = ProviderRegistry::new([provider as Arc<dyn Provider>]).unwrap();
     let coordinator = AttemptCoordinator::new(GatewayEngine::new(
         Arc::new(super::selection_retry::NoopExecutionStore),
         registry,

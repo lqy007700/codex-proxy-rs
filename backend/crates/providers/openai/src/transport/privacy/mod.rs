@@ -23,6 +23,7 @@ struct Policy {
     enabled: bool,
     failure: PrivacyFailureMode,
     rules: Vec<CompiledRule>,
+    only_turn_metadata: bool,
 }
 
 struct CompiledRule {
@@ -120,7 +121,13 @@ pub fn compile(
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let only_turn_metadata = rules
+        .iter()
+        .filter(|rule| rule.enabled)
+        .flat_map(|rule| &rule.steps)
+        .all(|step| step.rule.scope == PrivacyScope::TurnMetadata);
     Ok(Arc::new(Policy {
+        only_turn_metadata,
         enabled: policy.enabled,
         failure: policy.on_error,
         rules,
@@ -128,6 +135,10 @@ pub fn compile(
 }
 
 impl CompiledPrivacyPolicy for Policy {
+    fn only_modifies_turn_metadata(&self) -> bool {
+        self.only_turn_metadata
+    }
+
     fn apply(
         &self,
         body: &mut Value,

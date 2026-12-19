@@ -417,13 +417,27 @@ impl HistoryAttempt {
             return Ok(None);
         }
         let initial_candidates = candidates(request);
-        // 插件和隐私规则可重写实际出站项，不能据原始 ID 推断目标
-        let inline_ids = if portable_enabled
-            && lease.authentication().oauth().is_some()
-            && !has_outbound_middleware
-            && context.privacy().is_none()
-        {
-            inline_reasoning_ids(request)
+        // 轮次元数据与 input 分开写回，其他改写不能据原始 ID 推断实际出站目标
+        let inline_ids = if portable_enabled && lease.authentication().oauth().is_some() {
+            let blocker = if has_outbound_middleware {
+                Some("outbound_middleware")
+            } else if context
+                .privacy()
+                .is_some_and(|policy| !policy.only_modifies_turn_metadata())
+            {
+                Some("privacy_may_rewrite_request")
+            } else {
+                None
+            };
+            if let Some(reason) = blocker {
+                context.trace().record_evidence(
+                    "provider.history_inline_id_skipped",
+                    json!({"reason":reason}),
+                );
+                BTreeMap::new()
+            } else {
+                inline_reasoning_ids(request)
+            }
         } else {
             BTreeMap::new()
         };
@@ -670,14 +684,27 @@ impl HistoryAttempt {
         cache: &dyn ProviderHistoryExclusionPort,
     ) -> ProviderError {
         if self.portable_history_enabled {
-            if !replay_closed
-                && self.eligibility.portable.is_ok()
-                && context.request_recovery().is_none()
-                && !error.same_account_retry_blocked()
-                && !self.inline_ids.is_empty()
-                && let Some(id) = missing_reasoning_id(&error)
-                && self.inline_ids.contains_key(&id)
-            {
+            if let Some(id) = missing_reasoning_id(&error) {
+                let blocker = if replay_closed {
+                    Some("output_delivered")
+                } else if context.request_recovery().is_some() {
+                    Some("recovery_already_attempted")
+                } else if error.same_account_retry_blocked() {
+                    Some("same_account_retry_blocked")
+                } else if let Err(reason) = self.eligibility.portable {
+                    Some(reason)
+                } else if !self.inline_ids.contains_key(&id) {
+                    Some("reasoning_id_unmatched")
+                } else {
+                    None
+                };
+                if let Some(reason) = blocker {
+                    context.trace().record_evidence(
+                        "provider.history_recovery",
+                        json!({"eligible":false,"reason":reason,"action":"remove_missing_reasoning_id"}),
+                    );
+                    return error;
+                }
                 let mut recovery = self.recovery.clone();
                 recovery.missing_reasoning_id = Some(id);
                 context.trace().record_evidence(
