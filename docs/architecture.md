@@ -626,7 +626,7 @@ OpenAI Provider 将 HTTP 历史摘要绑定到上游物理 WebSocket，独占连
 Key 的可移植历史策略随账号范围冻结，OpenAI Provider 正常保留推理与原生续接。上游明确拒绝历史推理项时，Provider 检查已知历史依赖，Core 在交付、副作用、发送和取消边界内最多批准一次同账号恢复。重试时 Provider 会复核同账号的目标身份
 
 - 密文拒绝后排除加密推理项并开启新链，排除集随当前请求的合法换号重试保留。成功恢复后通过历史排除端口在 Redis 原子记录排除项指纹，缓存故障不影响原响应或请求内恢复
-- OAuth 明确拒绝未持久化的内联推理 ID 时，Provider 用 ID 摘要定位唯一的无密文推理项，仅在原账号移除该 ID，不跨请求缓存
+- OAuth 明确拒绝未持久化的内联推理 ID 时，Provider 用 ID 摘要定位唯一的无密文推理项，仅在原账号移除该 ID，不跨请求缓存。已编译隐私策略负责声明启用步骤是否仅改写轮次元数据，Provider 据此判断能否按原输入定位目标
 
 Core 和 Store 不解释 reasoning 或密文；HTTP 与 WebSocket 共用转换入口，配置及失败合同见 [Client Key](api.md#7-client-key)
 

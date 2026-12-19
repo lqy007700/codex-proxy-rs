@@ -1976,7 +1976,7 @@ HTTP 返回 `403` 和 `image_generation_disabled`，WebSocket 每个 `response.c
 上游明确拒绝输入且尚未交付有效输出时，HTTP/SSE 和 WebSocket 共用一次同账号兼容恢复机会，不消耗换号次数，也不重置其他恢复预算
 
 - OAuth 与 API Key 收到结构化 `invalid_encrypted_content` 时，移除该输入中具有非空密文的 `reasoning` 整项，清除旧轮次路由状态
-- OAuth 在 `store: false` 下收到 `404 invalid_request_error`，且上游明确指出 `input` 中某个 ID 未持久化时，仅移除对应内联 `reasoning` 的 `id`，保留摘要及其余字段。该项须有 `summary` 数组、无密文且 ID 唯一。后台请求、非生成请求、引用提示模板、启用出站中间件或隐私规则时跳过此恢复
+- OAuth 在 `store: false` 下收到 `404 invalid_request_error`，且上游明确指出 `input` 中某个 ID 未持久化时，仅移除对应内联 `reasoning` 的 `id`，保留摘要及其余字段。该项须有 `summary` 数组、无密文且 ID 唯一。后台请求、非生成请求、引用提示模板、启用出站中间件时跳过此恢复。隐私策略仅启用工作区附加信息（`turn_metadata`）步骤时允许恢复，重发时仍执行隐私处理；启用其他范围的步骤时跳过此恢复
 
 两种恢复均保留可见消息、消息阶段、工具调用及结果的顺序、ID 和正文。若已经观察到正文或工具调用，不会因缺失 ID 重发请求
 
