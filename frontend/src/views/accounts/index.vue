@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import type { Account, AccountModelTestDetail } from '@/api'
-import { useTableColumns, ZCard, ZCheckbox, ZConfirmDialog, ZPagination, ZSegmented, ZTable, ZTableColumnSettings } from '@codex-proxy/ui'
+import { useTableColumns, ZCard, ZCheckbox, ZConfirmDialog, ZIconButton, ZPagination, ZSegmented, ZTable, ZTableColumnSettings } from '@codex-proxy/ui'
 
-import { ChevronDown } from '@lucide/vue'
+import { Activity, ChevronDown } from '@lucide/vue'
 import { ref, shallowRef } from 'vue'
 import AccountPlanBadge from '@/components/account/AccountPlanBadge.vue'
 import AccountGroupMarks from '@/components/AccountGroupMarks.vue'
@@ -177,6 +177,7 @@ const {
   connectionTestSelectedModel,
   connectionTestModelOptions,
   connectionTestStatusView,
+  quickTestConnection,
   openConnectionTest,
   handleRefreshConnectionTestModels,
   handleTestConnection,
@@ -359,7 +360,7 @@ const {
             </template>
 
             <template #status="{ row }">
-              <div class="flex items-center gap-2">
+              <div class="-mr-3 flex items-center gap-1">
                 <AccountSchedulingSwitch
                   :enabled="row.enabled"
                   :pending="togglingSchedulingAccountIds.has(row.id)"
@@ -377,6 +378,15 @@ const {
                   :next-refresh-at="row.nextRefreshAt"
                   :next-refresh-at-display="row.nextRefreshAtDisplay"
                 />
+                <ZIconButton
+                  size="small"
+                  title="测试连接"
+                  :aria-label="`${accountCompactIdentityLabel(row)} 的测试连接`"
+                  :loading="testingConnectionIds.has(row.id)"
+                  @click.stop="quickTestConnection(row)"
+                >
+                  <Activity class="size-4 text-z-link" />
+                </ZIconButton>
                 <AccountWebSocketDegradedIndicator v-if="row.websocketDegraded" />
               </div>
             </template>

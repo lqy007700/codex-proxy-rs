@@ -2,12 +2,13 @@ import type { Account, AccountModelsResponse } from '@/api'
 import { CheckCircle2, Clock3, Wifi, XCircle } from '@lucide/vue'
 
 import { useEventSource } from '@vueuse/core'
-import { clamp } from 'es-toolkit'
+import { clamp, sample } from 'es-toolkit'
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { getAccountModels, refreshAccountModels } from '@/api'
 import { API_BASE_URL } from '@/api/constants'
 import { useIdSet } from '@/composables/useIdSet'
 import { useRequestState } from '@/composables/useRequestState'
+import { accountCompactIdentityLabel } from '@/utils/accountIdentity'
 import { notification as ZNotification } from '@/utils/notification'
 import { errorMessage, withMinimumDuration } from '@/utils/operation'
 
@@ -116,6 +117,11 @@ const CONNECTION_TEST_SOURCE_LABEL: Record<ConnectionTestFailureSource, string> 
   upstream: '上游响应',
 }
 
+function connectionTestUrl(accountId: string, modelId: string) {
+  const params = new URLSearchParams({ accountId, modelId })
+  return `${API_BASE_URL}/api/admin/accounts/connection-test?${params}`
+}
+
 function parseConnectionTestEvent(raw: string): ConnectionTestEvent | null {
   const value: unknown = JSON.parse(raw)
   if (!value || typeof value !== 'object' || !('type' in value) || typeof value.type !== 'string')
@@ -177,6 +183,7 @@ export function useAccountConnectionTest(options: { reload: () => Promise<unknow
   const connectionTestFinishedAt = shallowRef('')
   const connectionTestDurationMs = shallowRef<number | null>(null)
   const testingConnections = useIdSet<string>()
+  const quickTestStreams = new Set<EventSource>()
   const modelsRequest = useRequestState()
   const modelsRequestMode = shallowRef<'load' | 'refresh'>('load')
   const loadingConnectionTestModels = computed(() => modelsRequest.loading.value && modelsRequestMode.value === 'load')
@@ -238,6 +245,58 @@ export function useAccountConnectionTest(options: { reload: () => Promise<unknow
       iconClass: 'text-z-text-quaternary',
     }
   })
+
+  function quickTestConnection(account: Account) {
+    const { id, modelAccess } = account
+    if (testingConnections.has(id))
+      return
+    const label = accountCompactIdentityLabel(account)
+    // 只从明确勾选的模型抽取，不回退到完整目录或排除列表
+    if (modelAccess.mode !== 'allowlist' || !modelAccess.models.length) {
+      ZNotification.warning({ message: `账号 ${label} 未选择可用模型`, duration: 2000 })
+      return
+    }
+
+    const url = connectionTestUrl(id, sample(modelAccess.models))
+    const startedAt = performance.now()
+    let stream: EventSource | undefined
+    function finish(result: 'test_complete' | 'error' | 'disconnected') {
+      if (stream && !quickTestStreams.delete(stream))
+        return
+      stream?.close()
+      testingConnections.remove(id)
+      const success = result === 'test_complete'
+      ZNotification({
+        type: success ? 'success' : 'error',
+        title: `账号 ${label} 测试${success ? '成功' : '失败'}`,
+        message: `响应时间：${((performance.now() - startedAt) / 1000).toFixed(2)} s`,
+        duration: 2000,
+      })
+      if (result !== 'disconnected')
+        void options.reload()
+    }
+
+    testingConnections.add(id)
+    try {
+      // 每行独立接收终态，避免占用手动测试弹窗的流和日志
+      stream = new EventSource(url, { withCredentials: true })
+      quickTestStreams.add(stream)
+      stream.onerror = () => finish('disconnected')
+      stream.onmessage = ({ data }) => {
+        try {
+          const event = parseConnectionTestEvent(data)
+          if (event?.type === 'test_complete' || event?.type === 'error')
+            finish(event.type)
+        }
+        catch {
+          finish('disconnected')
+        }
+      }
+    }
+    catch {
+      finish('disconnected')
+    }
+  }
 
   function openConnectionTest(account: Account) {
     abortConnectionTest()
@@ -491,12 +550,7 @@ export function useAccountConnectionTest(options: { reload: () => Promise<unknow
           new Promise<void>((resolve) => {
             run = { accountId: account.id, resolve }
             connectionTestRun = run
-            const params = new URLSearchParams({
-              accountId: account.id,
-              modelId: connectionTestSelectedModel.value,
-            })
-            connectionTestStreamUrl.value
-              = `${API_BASE_URL}/api/admin/accounts/connection-test?${params}`
+            connectionTestStreamUrl.value = connectionTestUrl(account.id, connectionTestSelectedModel.value)
             openConnectionTestEventSource()
             if (!connectionTestEventSource.value)
               failConnectionTest('当前浏览器不支持连接测试')
@@ -546,6 +600,9 @@ export function useAccountConnectionTest(options: { reload: () => Promise<unknow
 
   onBeforeUnmount(() => {
     abortConnectionTest()
+    for (const stream of quickTestStreams)
+      stream.close()
+    quickTestStreams.clear()
   })
 
   return {
@@ -564,6 +621,7 @@ export function useAccountConnectionTest(options: { reload: () => Promise<unknow
     connectionTestSelectedModel,
     connectionTestModelOptions,
     connectionTestStatusView,
+    quickTestConnection,
     openConnectionTest,
     handleRefreshConnectionTestModels,
     handleTestConnection,
