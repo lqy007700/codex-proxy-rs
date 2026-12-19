@@ -85,6 +85,26 @@ impl ClientRetryStore for RedisClientRetryRepository {
         })
     }
 
+    fn claim_failure_fallback<'a>(
+        &'a self,
+        key: &'a ClientRetryKey,
+        ttl: Duration,
+    ) -> BoxFuture<'a, Result<bool, CoreStoreError>> {
+        Box::pin(async move {
+            // 独立于每次覆盖的失败版本，防止并发客户端重发反复刷新换号机会。
+            redis::cmd("SET")
+                .arg(format!("{}:fallback", self.key(key)))
+                .arg(1)
+                .arg("NX")
+                .arg("PX")
+                .arg(u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX))
+                .query_async::<Option<String>>(&mut self.connection.clone())
+                .await
+                .map(|result| result.is_some())
+                .map_err(unavailable)
+        })
+    }
+
     fn clear_failure<'a>(
         &'a self,
         key: &'a ClientRetryKey,

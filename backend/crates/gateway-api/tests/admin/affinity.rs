@@ -71,7 +71,10 @@ use gateway_admin::{
 };
 use std::sync::Arc;
 
-struct NamedBindings;
+#[derive(Default)]
+struct NamedBindings {
+    saved_rule: std::sync::Mutex<Option<NewApiAffinityUpdate>>,
+}
 #[async_trait]
 impl AffinityBindingStore for NamedBindings {
     async fn reset_token_round(&self, _: &AffinitySession) -> Result<(), AdminError> {
@@ -173,14 +176,16 @@ impl AffinityJournalStore for NamedBindings {
                 request_limit: 7,
                 initial_account: None,
                 target_account: None,
+                allow_failure_fallback: true,
             }),
         })
     }
     async fn save_newapi_affinity(
         &self,
         _: &MutationContext,
-        _: &NewApiAffinityUpdate,
+        update: &NewApiAffinityUpdate,
     ) -> Result<Revision, AdminError> {
+        *self.saved_rule.lock().unwrap() = Some(update.clone());
         Ok(Revision::new(1).unwrap())
     }
     async fn sources(&self) -> Result<Vec<IdentitySource>, AdminError> {
@@ -225,7 +230,7 @@ impl AffinityJournalStore for NamedBindings {
 
 #[tokio::test]
 async fn permanent_binding_api_checks_key_and_returns_display_time_without_a_session() {
-    let store = Arc::new(NamedBindings);
+    let store = Arc::new(NamedBindings::default());
     let fixture = AdminTestFixture::with_affinity(AffinityStorePorts {
         bindings: store.clone(),
         journal: store,
@@ -273,10 +278,10 @@ async fn permanent_binding_api_checks_key_and_returns_display_time_without_a_ses
 
 #[tokio::test]
 async fn newapi_rule_api_reads_by_identity_and_rejects_invalid_configuration() {
-    let store = Arc::new(NamedBindings);
+    let store = Arc::new(NamedBindings::default());
     let fixture = AdminTestFixture::with_affinity(AffinityStorePorts {
         bindings: store.clone(),
-        journal: store,
+        journal: store.clone(),
     })
     .await;
     fixture.auth.insert_session("valid-session");
@@ -294,9 +299,17 @@ async fn newapi_rule_api_reads_by_identity_and_rejects_invalid_configuration() {
     assert!(body["data"]["default"]["initialAccount"].is_null());
     assert_eq!(body["data"]["overrideConfig"]["requestLimit"], 7);
     assert!(body["data"]["overrideConfig"]["initialAccount"].is_null());
-    for config in [
-        r#"{"enabled":false,"requestLimit":50,"targetAccount":null}"#,
-        r#"{"enabled":false,"requestLimit":50,"initialAccount":"acct_a","targetAccount":null}"#,
+    assert_eq!(body["data"]["default"]["allowFailureFallback"], false);
+    assert_eq!(body["data"]["overrideConfig"]["allowFailureFallback"], true);
+    for (config, expected) in [
+        (
+            r#"{"enabled":false,"requestLimit":50,"targetAccount":null}"#,
+            false,
+        ),
+        (
+            r#"{"enabled":false,"requestLimit":50,"initialAccount":"acct_a","targetAccount":null,"allowFailureFallback":true}"#,
+            true,
+        ),
     ] {
         let response = router
             .clone()
@@ -314,6 +327,8 @@ async fn newapi_rule_api_reads_by_identity_and_rejects_invalid_configuration() {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+        let update = store.saved_rule.lock().unwrap().take().unwrap();
+        assert_eq!(update.config.unwrap().allow_failure_fallback, expected);
     }
     let response = router.clone().oneshot(Request::builder().method("POST")
         .uri("/api/admin/affinity/newapi-rule")
@@ -332,7 +347,7 @@ async fn newapi_rule_api_reads_by_identity_and_rejects_invalid_configuration() {
 #[tokio::test]
 async fn affinity_list_projects_optional_name_outside_strict_observation_and_keeps_time_and_cursor()
 {
-    let store = Arc::new(NamedBindings);
+    let store = Arc::new(NamedBindings::default());
     let fixture = AdminTestFixture::with_affinity(AffinityStorePorts {
         bindings: store.clone(),
         journal: store,

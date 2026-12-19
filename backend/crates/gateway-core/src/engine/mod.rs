@@ -340,6 +340,8 @@ struct NewApiTokenAdmission {
     switched: bool,
     round: String,
     target_active: AtomicBool,
+    allow_failure_fallback: bool,
+    skipped_protected_target: bool,
 }
 
 impl NewApiTokenAffinity {
@@ -355,6 +357,13 @@ impl NewApiTokenAffinity {
             Self::Switching { admission, .. } => admission.get(),
             Self::Permanent(_) => None,
         }
+    }
+
+    fn allows_failure_fallback(&self) -> bool {
+        self.target_active()
+            && self
+                .admission()
+                .is_some_and(|state| state.allow_failure_fallback)
     }
 
     fn target_active(&self) -> bool {
@@ -754,15 +763,40 @@ impl AttemptContext {
 
     /// 跨 attempt 保留首次成功准入的轮次与切换结果
     pub fn record_newapi_token_affinity_round(&self, switched: bool, round: String) {
-        if let Some(NewApiTokenAffinity::Switching { admission, .. }) =
+        self.record_newapi_token_selection(switched, round, None);
+    }
+
+    /// 仅安全新链传入实际选中的账号。重试沿用首次准入资格，不重新判断链路归属。
+    pub fn record_newapi_token_selection(
+        &self,
+        switched: bool,
+        round: String,
+        safe_selection: Option<&ProviderAccountId>,
+    ) {
+        if let Some(NewApiTokenAffinity::Switching { admission, rule }) =
             &self.request.newapi_token_affinity
         {
             let _ = admission.set(NewApiTokenAdmission {
+                allow_failure_fallback: switched
+                    && rule.allow_failure_fallback
+                    && safe_selection.is_some(),
+                skipped_protected_target: switched
+                    && safe_selection.is_some_and(|id| id != &rule.target_account),
                 switched,
                 round,
                 target_active: AtomicBool::new(switched),
             });
         }
+    }
+
+    /// 冷却绕行后，同一逻辑请求不因冷却恰好结束而重新选择目标。
+    #[must_use]
+    pub fn newapi_token_skipped_protected_target(&self) -> bool {
+        self.request
+            .newapi_token_affinity
+            .as_ref()
+            .and_then(NewApiTokenAffinity::admission)
+            .is_some_and(|state| state.skipped_protected_target)
     }
 
     /// 暂停或过期后，旧请求仍保持已准入标记，但不能继续约束目标恢复

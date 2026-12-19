@@ -45,12 +45,14 @@ fn newapi_rule_uses_identity_override_before_default_and_freezes_configuration()
         request_limit: 50,
         initial_account: Some("acct_initial".into()),
         target_account: Some("acct_default".into()),
+        allow_failure_fallback: true,
     };
     let override_config = NewApiTokenAffinityConfig {
         enabled: false,
         request_limit: 7,
         initial_account: None,
         target_account: None,
+        allow_failure_fallback: false,
     };
     let snapshot = RuntimeSnapshot::new(
         ConfigRevision::new(1).unwrap(),
@@ -62,12 +64,32 @@ fn newapi_rule_uses_identity_override_before_default_and_freezes_configuration()
     .unwrap()
     .with_newapi_token_affinity(
         default.clone(),
-        BTreeMap::from([(identity.clone(), override_config)]),
+        BTreeMap::from([(identity.clone(), override_config.clone())]),
     );
     assert!(snapshot.newapi_token_affinity_rule(&caller).is_none());
+    let overridden = snapshot.clone().with_newapi_token_affinity(
+        default.clone(),
+        BTreeMap::from([(
+            identity.clone(),
+            NewApiTokenAffinityConfig {
+                enabled: true,
+                target_account: Some("acct_override".into()),
+                ..override_config
+            },
+        )]),
+    );
+    let rule = overridden.newapi_token_affinity_rule(&caller).unwrap();
+    assert_eq!(rule.target_account.as_str(), "acct_override");
+    assert!(!rule.allow_failure_fallback);
     let inherited = snapshot
         .clone()
         .with_newapi_token_affinity(default, BTreeMap::new());
+    assert!(
+        inherited
+            .newapi_token_affinity_rule(&caller)
+            .unwrap()
+            .allow_failure_fallback
+    );
     assert_eq!(
         inherited
             .newapi_token_affinity_rule(&caller)
@@ -98,7 +120,8 @@ fn newapi_rule_uses_identity_override_before_default_and_freezes_configuration()
             enabled: true,
             request_limit: 0,
             initial_account: None,
-            target_account: Some("acct_x".into())
+            target_account: Some("acct_x".into()),
+            allow_failure_fallback: false,
         }
         .is_valid()
     );
@@ -107,7 +130,8 @@ fn newapi_rule_uses_identity_override_before_default_and_freezes_configuration()
             enabled: true,
             request_limit: 1,
             initial_account: None,
-            target_account: None
+            target_account: None,
+            allow_failure_fallback: false,
         }
         .is_valid()
     );
@@ -118,6 +142,23 @@ fn newapi_rule_uses_identity_override_before_default_and_freezes_configuration()
         }
         .is_valid()
     );
+}
+
+#[test]
+fn newapi_rule_failure_fallback_defaults_off_and_round_trips() {
+    use gateway_core::policy::NewApiTokenAffinityConfig;
+
+    let old = r#"{"enabled":true,"requestLimit":5,"targetAccount":"acct_target"}"#;
+    let mut config: NewApiTokenAffinityConfig = serde_json::from_str(old).unwrap();
+    assert!(!config.allow_failure_fallback);
+    assert!(!config.effective_rule().unwrap().allow_failure_fallback);
+
+    config.allow_failure_fallback = true;
+    let serialized = serde_json::to_value(&config).unwrap();
+    assert_eq!(serialized["allowFailureFallback"], true);
+    let decoded: NewApiTokenAffinityConfig = serde_json::from_value(serialized).unwrap();
+    assert_eq!(decoded, config);
+    assert!(decoded.effective_rule().unwrap().allow_failure_fallback);
 }
 
 #[test]

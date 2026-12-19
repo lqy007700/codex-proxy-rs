@@ -273,6 +273,7 @@ async fn newapi_rules_reject_invalid_identity_limits_and_missing_target_before_s
             request_limit: 50,
             initial_account: None,
             target_account: None,
+            allow_failure_fallback: false,
         }),
     };
     assert_eq!(

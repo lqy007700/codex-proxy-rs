@@ -88,6 +88,7 @@ OpenAI 过载可改为直接返回或在初始账号剩余预算内按自定义�
 [单个 Token 的永久绑定](api.md#账号亲和管理)优先于临时指定和切换规则，临时分流后保留目标。回归入口见[可信身份选号测试](../backend/crates/providers/openai/tests/provider/contract/trusted_identity.rs)
 
 未指定账号时同一 Token 的会话独立调度，切换规则跨会话计数，按本轮首次绑定账号判断资格。停用目标账号调度时，普通新请求恢复常规选号，保留本轮资格与计数。
+全局及单 Token 规则均可开启[目标故障临时分流](../backend/crates/providers/openai/tests/provider/contract/newapi_failure_fallback/mod.rs)，默认关闭。错误保护期间绕行，安全重试不改变主绑定。
 缺少原生会话时，Chat 和 Responses 可按扩展头提示选号，沿用调用方隔离与指定账号优先级。无提示时保持普通轮换，提示本身不授权复用 WebSocket 历史，见[传输与亲和测试](../backend/crates/providers/openai/tests/provider/contract/transport.rs)
 管理端调整整个 Key 时暂停本轮计数和自动切换，调整单个会话不影响其他会话或计数。
 完整合同见[账号亲和与换号](api.md#账号亲和与换号)，回归入口为 [Token 选号测试](../backend/crates/providers/openai/tests/credential/contract/token_count.rs)和 [Redis 绑定测试](../backend/crates/gateway-store/tests/redis/provider_session_affinity.rs)
@@ -304,6 +305,7 @@ Key 用量页的错误范围仅包含失败与未完成，不能将两类页面�
 | `0067_prompt_rewrite_rules.sql`、`0068_account_platform_icons.sql` | 提示词改写规则与账号图标，沿用本发行线的编号 |
 | `0071_newapi_token_account_bindings.sql` | New API Token 永久绑定，独立于 Redis 观测与计数轮次 |
 | `0072_overload_retry.sql` | OpenAI 过载等待超限策略与同账号间隔，旧客户端省略时保留现值 |
+| `0073_newapi_token_affinity_failure_fallback.sql` | New API Token 全局和独立规则的目标故障分流开关 |
 
 实际文件和冻结摘要见[迁移目录](../backend/migrations/README.md#冻结规则)。
 业务备份沿用当前精简归档合同；下载已有 PostgreSQL custom 归档时保留 `.dump` 扩展，不将其误标为 `.sql.gz`。

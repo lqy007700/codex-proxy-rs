@@ -35,6 +35,35 @@ fn key(client: &str, thread: &str, turn: &str) -> ClientRetryKey {
 }
 
 #[tokio::test]
+async fn client_retry_fallback_is_atomic_isolated_and_expires_independently() {
+    let Some((store, _, _)) = repository().await else {
+        return;
+    };
+    let current = key("key_one", "thread", "turn");
+    let ttl = Duration::from_secs(2);
+    let (first, second) = tokio::join!(
+        store.claim_failure_fallback(&current, ttl),
+        store.claim_failure_fallback(&current, ttl)
+    );
+    assert_ne!(first.unwrap(), second.unwrap());
+    let version = ModelRequestId::new("req_newer").unwrap();
+    store
+        .record_failure(&current, &version, Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert!(!store.claim_failure_fallback(&current, ttl).await.unwrap());
+    assert!(
+        store
+            .claim_failure_fallback(&key("key_two", "thread", "turn"), ttl)
+            .await
+            .unwrap()
+    );
+    tokio::time::sleep(ttl + Duration::from_millis(50)).await;
+    assert!(store.claim_failure_fallback(&current, ttl).await.unwrap());
+    assert_eq!(store.load(&current).await.unwrap(), Some(version));
+}
+
+#[tokio::test]
 async fn client_retry_versions_should_protect_newer_failures() {
     let Some((store, _, _)) = repository().await else {
         return;

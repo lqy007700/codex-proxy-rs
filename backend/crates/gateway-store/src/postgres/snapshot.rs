@@ -178,20 +178,22 @@ async fn load_newapi_affinity_snapshot(
     >,
 )> {
     use gateway_core::policy::{NewApiTokenAffinityConfig, NewApiTokenIdentity};
-    let default: (bool, i64, Option<String>, Option<String>) = sqlx::query_as("select enabled, request_limit, initial_account, target_account from newapi_token_affinity_default where singleton")
+    let default: (bool, i64, Option<String>, Option<String>, bool) = sqlx::query_as("select enabled, request_limit, initial_account, target_account, allow_failure_fallback from newapi_token_affinity_default where singleton")
         .fetch_one(&mut **transaction).await.map_err(|e| postgres_unavailable("load New API default", e))?;
-    let convert = |(enabled, request_limit, initial_account, target_account): (
-        bool,
-        i64,
-        Option<String>,
-        Option<String>,
-    )| {
+    let convert = |(
+        enabled,
+        request_limit,
+        initial_account,
+        target_account,
+        allow_failure_fallback,
+    ): (bool, i64, Option<String>, Option<String>, bool)| {
         let config = NewApiTokenAffinityConfig {
             enabled,
             request_limit: u32::try_from(request_limit)
                 .map_err(|_| invalid("invalid New API request limit"))?,
             initial_account,
             target_account,
+            allow_failure_fallback,
         };
         if !config.is_valid() {
             return Err(invalid("invalid New API affinity config"));
@@ -199,11 +201,19 @@ async fn load_newapi_affinity_snapshot(
         Ok(config)
     };
     let default = convert(default)?;
-    let rows = sqlx::query_as("select source_id, user_id, token_id, enabled, request_limit, initial_account, target_account from newapi_token_affinity_overrides")
+    let rows = sqlx::query_as("select source_id, user_id, token_id, enabled, request_limit, initial_account, target_account, allow_failure_fallback from newapi_token_affinity_overrides")
         .fetch_all(&mut **transaction).await.map_err(|e| postgres_unavailable("load New API overrides", e))?;
     let mut overrides = BTreeMap::new();
-    for (source_id, user_id, token_id, enabled, request_limit, initial_account, target_account) in
-        rows
+    for (
+        source_id,
+        user_id,
+        token_id,
+        enabled,
+        request_limit,
+        initial_account,
+        target_account,
+        allow_failure_fallback,
+    ) in rows
     {
         let identity = NewApiTokenIdentity {
             source_id,
@@ -215,7 +225,13 @@ async fn load_newapi_affinity_snapshot(
         }
         overrides.insert(
             identity,
-            convert((enabled, request_limit, initial_account, target_account))?,
+            convert((
+                enabled,
+                request_limit,
+                initial_account,
+                target_account,
+                allow_failure_fallback,
+            ))?,
         );
     }
     Ok((default, overrides))

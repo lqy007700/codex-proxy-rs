@@ -52,6 +52,7 @@ async fn token_configuration_survives_without_redis_and_obeys_scope_revision_and
             request_limit: 50,
             initial_account: Some("acct_a".into()),
             target_account: Some("acct_b".into()),
+            allow_failure_fallback: true,
         }),
     };
     journal
@@ -69,6 +70,7 @@ async fn token_configuration_survives_without_redis_and_obeys_scope_revision_and
             request_limit: 3,
             initial_account: Some("acct_b".into()),
             target_account: Some("acct_b".into()),
+            allow_failure_fallback: true,
         }),
     };
     let mut missing_key = update.clone();
@@ -118,6 +120,24 @@ async fn token_configuration_survives_without_redis_and_obeys_scope_revision_and
         update.config.as_ref()
     );
     assert!(!before.newapi_overrides.contains_key(&identity));
+
+    update.config.as_mut().unwrap().allow_failure_fallback = false;
+    journal
+        .save_newapi_affinity(&context(), &update)
+        .await
+        .unwrap();
+    let view = journal.newapi_affinity(Some(&identity)).await.unwrap();
+    assert_eq!(view.override_config, update.config);
+    let snapshot = PgRuntimeSnapshotRepository::new(database.pool.clone())
+        .load_runtime_snapshot()
+        .await
+        .unwrap();
+    assert!(snapshot.newapi_default.allow_failure_fallback);
+    assert_eq!(
+        snapshot.newapi_overrides.get(&identity),
+        update.config.as_ref()
+    );
+
     let bad_actor = MutationContext {
         actor: MutationActor::AdminSession {
             admin_user_id: "missing-admin".into(),

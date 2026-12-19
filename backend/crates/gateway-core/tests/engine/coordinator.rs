@@ -56,7 +56,8 @@ use gateway_core::upstream::{UpstreamSendState, UpstreamTransport};
 use serde_json::{Map, Value, json};
 
 #[derive(Default)]
-struct RetryMarkers {
+pub(super) struct RetryMarkers {
+    fallback_claims: Mutex<BTreeSet<String>>,
     entries: Mutex<BTreeMap<String, ModelRequestId>>,
     unavailable: bool,
     stalled: bool,
@@ -83,6 +84,7 @@ impl ClientRetryStore for RetryMarkers {
             if self.unavailable {
                 return Err(StoreError::new(StoreErrorKind::Unavailable));
             }
+
             Ok(self
                 .entries
                 .lock()
@@ -106,11 +108,28 @@ impl ClientRetryStore for RetryMarkers {
             if self.unavailable {
                 return Err(StoreError::new(StoreErrorKind::Unavailable));
             }
+
             self.entries
                 .lock()
                 .unwrap()
                 .insert(retry_marker_key(key), version.clone());
             Ok(())
+        })
+    }
+
+    fn claim_failure_fallback<'a>(
+        &'a self,
+        key: &'a ClientRetryKey,
+        ttl: Duration,
+    ) -> futures::future::BoxFuture<'a, Result<bool, StoreError>> {
+        Box::pin(async move {
+            assert_eq!(ttl, Duration::from_secs(300));
+
+            Ok(self
+                .fallback_claims
+                .lock()
+                .unwrap()
+                .insert(retry_marker_key(key)))
         })
     }
 
@@ -135,7 +154,7 @@ impl ClientRetryStore for RetryMarkers {
     }
 }
 
-fn retry_turn_operation(thread: &str, turn: &str) -> Operation {
+pub(super) fn retry_turn_operation(thread: &str, turn: &str) -> Operation {
     let Operation::Generate(request) = generate_operation() else {
         unreachable!()
     };
@@ -867,7 +886,11 @@ impl Provider for ScriptedProvider {
         context: AttemptContext,
     ) -> Result<ProviderStream, ProviderError> {
         if let Some(switched) = self.newapi_admission {
-            context.record_newapi_token_affinity_round(switched, "first-round".into());
+            context.record_newapi_token_selection(
+                switched,
+                "first-round".into(),
+                Some(&ProviderAccountId::new("acct_start").unwrap()),
+            );
         }
         self.operations
             .lock()

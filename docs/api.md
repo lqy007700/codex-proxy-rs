@@ -2128,7 +2128,7 @@ HTTP 返回 `429`，`error.code` 为 `key_daily_budget_exceeded` 或 `key_weekly
 - 保存目标须提供关联来源的当前 `clientKeyId`，校验普通 OpenAI 账号及授权范围。轮换 CPR Key 不改变绑定身份，每次请求仍按实际 Key 校验权限
 - 解除时 `accountId` 为 `null`，清除临时 Key 指定和本轮计数，恢复已保存的切换规则。永久绑定期间不可另行指定 Key 或会话账号，也不能修改该 Token 的切换规则
 
-规则查询不带参数时返回全局默认；查询 Token 时同时提供 `sourceId`、`userId`、`tokenId`，响应包含 `default` 和可为空的 `overrideConfig`，不要求存在活动绑定。规则包含 `enabled`、`requestLimit`、可为空的 `initialAccount` 和 `targetAccount`，默认关闭、阈值为 50、源账号为空；阈值须为正整数，启用须指定目标账号。`initialAccount` 省略或为 `null` 时不限制首次账号
+规则查询不带参数时返回全局默认；查询 Token 时同时提供 `sourceId`、`userId`、`tokenId`，响应包含 `default` 和可为空的 `overrideConfig`，不要求存在活动绑定。规则包含 `enabled`、`requestLimit`、`allowFailureFallback`、可为空的 `initialAccount` 和 `targetAccount`，默认关闭、阈值为 50、源账号为空；阈值须为正整数，启用须指定目标账号。`initialAccount` 省略或为 `null` 时不限制首次账号
 
 写入使用 `{identity, clientKeyId, config}`：`identity` 为 `{sourceId,userId,tokenId}` 时写入 Token 覆盖，`config: null` 删除覆盖并恢复继承；`identity: null` 时写入全局默认且 `config` 不能为空。源账号和目标账号须为可调度的普通 OpenAI 账号，Token 指定任一账号时须提供当前 `clientKeyId`，账号须在该 Key 的范围内；运行时仍按当前 Key 权限和账号状态选择。Token 覆盖是完整规则，即使显式关闭也优先于全局默认。持久规则随配置修订发布，不随 Redis 绑定过期
 
@@ -2374,7 +2374,8 @@ Guardian 以 `subagent_kind` 或 `client_metadata.x-openai-subagent` 值 `guardi
 
 启用 [New API Token 切换规则](#账号亲和管理)后，以本轮首次绑定的账号判断是否符合源账号条件，源账号为空时任意首次账号均符合。符合时按 Token 跨会话累计成功准入的逻辑请求，同一请求的重试不重复计数；达到阈值后的下一个请求开始指定目标账号，后续请求持续使用该目标。
 管理员停用目标账号调度时，普通新请求在当前 Key 授权范围内按常规策略选号。保留本轮计数和资格，重新启用调度后，符合切换条件的新请求恢复使用目标账号。
-目标缺失、权限不足或容量受限等其他情况仍按原有检查处理，不自动改选其他账号或 Provider。允许的同账号重试仍按原有规则执行，旧原生续接的 owner 与目标不同时要求客户端以完整历史开始新链。
+`allowFailureFallback` 省略或为 `false` 时，目标故障不自动改选。开启后，普通新链跳过错误保护中或等待保护探测的目标；遇到允许安全重放的服务故障或容量拒绝时，按初始账号与轮换预算在当前 Provider 的授权池内临时分流。初始尝试次数设为 1 时，首次失败即可换号。分流不迁移主绑定，目标恢复后新链重新优先使用目标。
+同一客户端轮次已有失败标记时，仍抑制原账号重试，5 分钟内最多额外尝试一次换号。目标缺失、权限不足、已交付业务内容或发送结果不明时不放开目标限制。旧原生续接的 owner 与目标不同时要求客户端以完整历史开始新链。
 首次资格判定锁定后，修改源账号在下一轮生效。阈值、目标和启停按当前配置生效。
 管理端调整整个 Token 成功后，本轮停止计数和自动切换，单会话调整不暂停计数。Token 管理记录到期或丢失时，手动指定和本轮状态失效，下一轮沿用已保存的规则重新判定。缺少首次账号记录的既有活动绑定遇到带源账号条件的规则时等待下一轮。
 规则关闭、切换前及 `relaxed` 模式沿用普通调度，包括允许的临时容量分流。挂起的管理指令仍按其原有优先级处理

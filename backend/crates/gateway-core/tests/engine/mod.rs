@@ -34,6 +34,7 @@ fn newapi_admission_is_shared_by_clones_and_is_write_once() {
         request_limit: NonZeroU32::MIN,
         initial_account: None,
         target_account: ProviderAccountId::new("acct_target").unwrap(),
+        allow_failure_fallback: false,
     };
     let request = || {
         RequestAttemptContext::new(

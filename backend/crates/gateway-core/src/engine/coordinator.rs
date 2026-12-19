@@ -1415,7 +1415,11 @@ where
                             && !connection_fallback
                             && self.can_rotate_unavailable_retry_account(&error)
                     });
-                    let selection_recovery = !target_admitted && !error.retry_is_prohibited()
+                    let target_pool_fallback = self.target_allows_failure_fallback()
+                        && self.account_recovery.is_reselecting()
+                        && !self.account_recovery.is_fallback()
+                        && self.current_provider_has_fallback();
+                    let selection_recovery = (!target_admitted || target_pool_fallback) && !error.retry_is_prohibited()
                         && self.last_retryable_failure.as_ref().is_none_or(|failure| matches!(
                             failure.pre_delivery_retry(),
                             Some(crate::error::PreDeliveryRetry::SameAccountTransientRetry {
@@ -1434,7 +1438,10 @@ where
                         && matches!(error.kind(), ProviderErrorKind::NoEligibleAccount
                             | ProviderErrorKind::AccountCapacityUnavailable | ProviderErrorKind::QuotaExhausted
                             | ProviderErrorKind::ConcurrencyQueueTimeout)
-                        && if self.account_recovery.is_fallback() {
+                        && if target_pool_fallback {
+                            self.account_recovery.enter_fallback();
+                            true
+                        } else if self.account_recovery.is_fallback() {
                             self.advance_provider_candidate()
                         } else if pinned_account.is_some() && !self.account_recovery.is_reselecting() {
                             self.account_recovery.leave_initial();
@@ -1789,7 +1796,22 @@ where
         })
     }
 
-    // 仅已准入切换目标的请求禁止恢复换号，切换前仍沿用普通调度
+    // 自动切换的临时分流始终留在当前 Provider，不能借空池推进其他路由。
+    fn target_allows_failure_fallback(&self) -> bool {
+        self.newapi_token_affinity
+            .as_ref()
+            .is_some_and(NewApiTokenAffinity::allows_failure_fallback)
+    }
+
+    fn current_provider_has_fallback(&self) -> bool {
+        self.plan
+            .candidates()
+            .get(self.candidate_index)
+            .is_some_and(|candidate| {
+                candidate.has_scheduling_role(crate::account::AccountSchedulingRole::Fallback)
+            })
+    }
+
     fn newapi_token_target_admitted(&self) -> bool {
         self.newapi_token_affinity
             .as_ref()
@@ -2151,10 +2173,41 @@ where
             }
             _ => (None, None),
         };
+        // 只接受 Provider 明确允许安全重放的服务或容量故障，普通参数错误不放开目标。
+        let target_failure_fallback = self.target_allows_failure_fallback()
+            && bounded_transient_retry
+            && ordinary_retry
+            && !return_overload
+            && !error.retry_is_prohibited()
+            && !self.account_recovery.is_fallback()
+            && !self.cancellation.is_cancelled()
+            && !self.deadline.is_elapsed()
+            && matches!(
+                error.kind(),
+                ProviderErrorKind::Unavailable | ProviderErrorKind::UpstreamCapacityUnavailable
+            );
+        // 客户端已重发时不重试原账号；同轮并发重发共享一次补救机会。
+        let client_fallback = suppress_transient_retry
+            && target_failure_fallback
+            && !self.account_recovery.is_reselecting()
+            && self
+                .newapi_token_affinity
+                .as_ref()
+                .and_then(NewApiTokenAffinity::admission)
+                .is_some_and(|state| !state.skipped_protected_target)
+            && self
+                .client_retry
+                .as_ref()
+                .expect("observed client failure")
+                .claim_failure_fallback()
+                .await;
+        let can_rotate = !target_admitted || target_failure_fallback;
         let staged_recovery = !return_overload
             && !self.account_recovery.is_fallback()
             && !error.retry_is_prohibited()
-            && ((bounded_transient_retry && ordinary_retry && !suppress_transient_retry)
+            && ((bounded_transient_retry
+                && ordinary_retry
+                && (!suppress_transient_retry || client_fallback))
                 || account_rotation_retry);
         if staged_recovery {
             // 沿用初始账号已消耗的业务次数，切换错误类型不能重置间隔或扩充预算
@@ -2171,6 +2224,7 @@ where
                 } else {
                     self.account_recovery.record_failure(
                         account_rotation_retry
+                            || client_fallback
                             || (retry_after_exceeds_limit && overload_delay.is_none())
                             || same_account_retry_blocked,
                     )
@@ -2193,7 +2247,7 @@ where
             if budget_exhausted
                 || self.routing_attempts.saturating_add(1) >= self.plan.max_attempts().get()
             {
-                if !target_admitted {
+                if can_rotate {
                     self.account_recovery.enter_fallback();
                 }
                 retry_same = false;
@@ -2208,11 +2262,16 @@ where
             };
             if retry_same {
                 transient_retry = Some(delay);
-            } else if !target_admitted
-                && (!self.account_recovery.is_fallback() || self.has_fallback_account())
+            } else if can_rotate
+                && (!self.account_recovery.is_fallback()
+                    || if target_admitted {
+                        self.current_provider_has_fallback()
+                    } else {
+                        self.has_fallback_account()
+                    })
             {
                 rotation_delay = Some(delay);
-                if self.account_recovery.is_fallback() {
+                if self.account_recovery.is_fallback() && !target_admitted {
                     self.candidate_index = 0;
                 }
             }
@@ -2230,7 +2289,7 @@ where
                 .contains(current.metadata.provider_account_id());
         // 业务恢复由两个独立尝试预算约束；其他恢复仍按实际账号变化限制换号
         // RetryThenReturnError 耗尽后直接交付错误，不能落入 ordinary_retry 的换号兜底
-        let rotation_retry = !target_admitted
+        let rotation_retry = can_rotate
             && !continuation_retry
             && !same_account_retry
             && transient_retry.is_none()
@@ -2338,6 +2397,14 @@ where
             "sendState": format!("{attempt_send_state:?}"),
         });
         // 单独编码重放门禁，避免大型诊断对象触及 json 宏展开深度上限
+        if target_admitted {
+            retry_decision["newapiTarget"] = json!({
+                "failureFallbackAllowed": self.target_allows_failure_fallback(),
+                "eligibleFailure": target_failure_fallback,
+                "clientFallbackClaimed": client_fallback,
+                "rotating": retryable && rotation_retry,
+            });
+        }
         retry_decision["providerReplaySafe"] = json!(error.replay_is_safe());
         retry_decision["retryProhibited"] = json!(error.retry_is_prohibited());
         retry_decision["middlewareRetrySuppressed"] =
@@ -2418,6 +2485,10 @@ where
                     reserve_connection_rotation: false,
                 });
             } else if !continuation_retry {
+                if target_failure_fallback && rotation_retry {
+                    self.excluded_accounts
+                        .insert(current.metadata.provider_account_id().clone());
+                }
                 if let super::recovery::AccountRecoveryStage::OtherAccounts { initial, .. } =
                     self.account_recovery.stage()
                 {

@@ -33,6 +33,15 @@ pub trait ClientRetryStore: Send + Sync {
         ttl: Duration,
     ) -> BoxFuture<'a, Result<(), StoreError>>;
 
+    /// 同一失败轮次最多补一次换号；不支持原子占用的存储保持原有抑制。
+    fn claim_failure_fallback<'a>(
+        &'a self,
+        _key: &'a ClientRetryKey,
+        _ttl: Duration,
+    ) -> BoxFuture<'a, Result<bool, StoreError>> {
+        Box::pin(async { Ok(false) })
+    }
+
     /// 比较与删除必须原子执行，迟到成功不能删除较新的失败
     fn clear_failure<'a>(
         &'a self,
@@ -69,6 +78,16 @@ impl ClientRetryGuard {
 
     pub(super) fn has_failure(&self) -> bool {
         self.observed.is_some()
+    }
+
+    pub(super) async fn claim_failure_fallback(&self) -> bool {
+        bounded(
+            "claim_failure_fallback",
+            &self.request_id,
+            self.store.claim_failure_fallback(&self.key, FAILURE_TTL),
+        )
+        .await
+        .unwrap_or(false)
     }
 
     pub(super) async fn failure(&mut self) {

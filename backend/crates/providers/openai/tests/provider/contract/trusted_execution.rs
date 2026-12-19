@@ -72,6 +72,26 @@ pub(super) async fn start(
     scope: Arc<FrozenAccountScope>,
     client_key: &str,
 ) -> Box<dyn ExecutionSession> {
+    start_with_snapshot(
+        provider,
+        operation,
+        settings,
+        scope,
+        client_key,
+        |snapshot| snapshot,
+    )
+    .await
+    .session
+}
+
+pub(super) async fn start_with_snapshot(
+    provider: Arc<CodexProvider>,
+    operation: Operation,
+    settings: SettingsValues,
+    scope: Arc<FrozenAccountScope>,
+    client_key: &str,
+    configure: impl FnOnce(RuntimeSnapshot) -> RuntimeSnapshot,
+) -> StartedExecution {
     let kind = ProviderKind::new("openai").unwrap();
     let snapshot = RuntimeSnapshot::new(
         ConfigRevision::new(1).unwrap(),
@@ -99,7 +119,7 @@ pub(super) async fn start(
     )
     .unwrap();
     let service = DefaultExecutionService::new(
-        RuntimeSnapshotHandle::new(snapshot),
+        RuntimeSnapshotHandle::new(configure(snapshot)),
         Arc::new(super::selection_retry::NoopExecutionStore),
         ProviderRegistry::new([provider as Arc<dyn Provider>]).unwrap(),
         Arc::new(Ports),
@@ -142,7 +162,6 @@ pub(super) async fn start(
         })
         .await
         .unwrap()
-        .session
 }
 
 #[tokio::test]

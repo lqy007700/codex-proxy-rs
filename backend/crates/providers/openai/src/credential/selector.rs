@@ -706,6 +706,7 @@ impl CodexCredentialSelector {
         let mut snapshot_retries = 0;
         let mut defer_token_directive = false;
         let mut permanent_wait_rejection = None;
+        let mut protected_target = None;
         'capacity: loop {
             let prior_rule_admission =
                 token_rule.and_then(|_| request.attempt.newapi_token_affinity_admission());
@@ -914,10 +915,21 @@ impl CodexCredentialSelector {
                 .as_ref()
                 .and_then(|_| healthy_binding.map(ProviderSessionBinding::account_id));
             let projection_started = std::time::Instant::now();
+            // 临时分流只放开本次物理选号，不改变自动切换轮次、指令优先级或主绑定。
+            let diverted_target = rule_target.filter(|target| {
+                rule.is_some_and(|rule| rule.allow_failure_fallback)
+                    && !follow_only
+                    && continuation_account.is_none()
+                    && !queue_replay_probe
+                    && ((token_selection && protected_target.as_ref() == Some(*target))
+                        || (prior_rule_admission == Some(true)
+                            && (request.attempt.newapi_token_skipped_protected_target()
+                                || request.attempt.excluded_accounts().contains(*target))))
+            });
             let single_target = pinned_account
                 .as_ref()
                 .or(queued_account.as_ref())
-                .or(rule_target)
+                .or(rule_target.filter(|_| diverted_target.is_none()))
                 .or(projected_account);
             let selected_account = if let Some(target) = single_target {
                 self.repository
@@ -929,7 +941,8 @@ impl CodexCredentialSelector {
                 None
             };
             // 仅普通新链可绕过已明确停用调度的规则目标，保留本轮计数和切换资格
-            let disabled_target = token_selection
+            let disabled_target = diverted_target.is_none()
+                && token_selection
                 && rule_target.is_some()
                 && request_switched.is_none()
                 && selected_account
@@ -938,6 +951,7 @@ impl CodexCredentialSelector {
             let rule_target = rule_target.filter(|_| !disabled_target);
             let switched = rule_target.is_some();
             *rule_target_selected = switched;
+            let rule_target = rule_target.filter(|_| diverted_target.is_none());
             let accounts = if single_target.is_some() && !disabled_target {
                 selected_account
                     .filter(|account| diagnostic || account.enabled())
@@ -959,6 +973,7 @@ impl CodexCredentialSelector {
                 token_selection
                     && manual_target.is_none()
                     && binding.directive().is_none()
+                    && diverted_target.is_none()
                     && (single_target.is_none() || disabled_target)
                     && self
                         .primary_migration_reason(
@@ -1238,10 +1253,21 @@ impl CodexCredentialSelector {
                         .ok()
                         .flatten()
                         .map(|value| value.scheduling_state());
-                    rate_limits.insert(
-                        id.clone(),
-                        state.filter(|state| state.is_active(SystemTime::now())),
-                    );
+                    let active = state.filter(|state| state.is_active(SystemTime::now()));
+                    if token_selection
+                        && !queue_replay_probe
+                        && rule_target == Some(id)
+                        && rule.is_some_and(|rule| rule.allow_failure_fallback)
+                        && active.is_some_and(|state| state.kind.is_error_protection())
+                    {
+                        protected_target = Some(id.clone());
+                        request.attempt.trace().record(
+                            "account.affinity.fallback",
+                            serde_json::json!({"reason": "error_protection"}),
+                        );
+                        continue 'capacity;
+                    }
+                    rate_limits.insert(id.clone(), active);
                 }
                 for (id, cooldown) in model_cooldowns {
                     if let Some(cooldown) = cooldown.ok().flatten().filter(|cooldown| {
@@ -1385,6 +1411,7 @@ impl CodexCredentialSelector {
                 .prepare_cyber_policy_scope(cyber_policy_session_key)
                 .await;
             let mut excluded = request.attempt.excluded_accounts().clone();
+            excluded.extend(diverted_target.cloned());
             if queue_replay_probe && request.requires_direct_authentication {
                 excluded.extend(
                     candidates
@@ -1759,7 +1786,9 @@ impl CodexCredentialSelector {
                 };
                 affinity.observe_preferred_selection(selection.preferred());
                 let selected = selection.candidate();
-                if rule_target.is_some_and(|target| target != selected.account.id()) {
+                if rule_target.is_some_and(|target| target != selected.account.id())
+                    || diverted_target == Some(selected.account.id())
+                {
                     return Err(CredentialSelectionError::NoEligibleCredential);
                 }
                 // 管理员挂起指令属于发送边界，插件的显式选号也不能绕过
@@ -1991,7 +2020,7 @@ impl CodexCredentialSelector {
                                     && !(state.latched && request_switched == Some(false))
                             }) {
                                 let session_account = if switched {
-                                    account.id()
+                                    &rule.target_account
                                 } else if let Some(primary) = image_primary_to_keep {
                                     primary
                                 } else if request_switched.is_some() {
@@ -2057,9 +2086,11 @@ impl CodexCredentialSelector {
                                 }
                                 continue 'capacity;
                             }
-                            request.attempt.record_newapi_token_affinity_round(
+                            request.attempt.record_newapi_token_selection(
                                 request_switched.unwrap_or(switched),
                                 round,
+                                (token_selection && !queue_replay_probe && !diagnostic)
+                                    .then_some(account.id()),
                             );
                             true
                         } else {

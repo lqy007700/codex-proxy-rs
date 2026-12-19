@@ -176,11 +176,11 @@ impl AffinityJournalStore for PgAffinityJournal {
             .execute(&mut *tx)
             .await
             .map_err(unavailable)?;
-        let row = sqlx::query("select enabled, request_limit, initial_account, target_account from newapi_token_affinity_default where singleton")
+        let row = sqlx::query("select enabled, request_limit, initial_account, target_account, allow_failure_fallback from newapi_token_affinity_default where singleton")
             .fetch_one(&mut *tx).await.map_err(unavailable)?;
         let default = decode_newapi_config(&row)?;
         let override_config = if let Some(identity) = identity {
-            sqlx::query("select enabled, request_limit, initial_account, target_account from newapi_token_affinity_overrides where source_id=$1 and user_id=$2 and token_id=$3")
+            sqlx::query("select enabled, request_limit, initial_account, target_account, allow_failure_fallback from newapi_token_affinity_overrides where source_id=$1 and user_id=$2 and token_id=$3")
                 .bind(&identity.source_id).bind(&identity.user_id).bind(&identity.token_id)
                 .fetch_optional(&mut *tx).await.map_err(unavailable)?
                 .as_ref().map(decode_newapi_config).transpose()?
@@ -251,12 +251,12 @@ impl AffinityJournalStore for PgAffinityJournal {
         }
         match (&update.identity, &update.config) {
             (None, Some(config)) => {
-                sqlx::query("update newapi_token_affinity_default set enabled=$1, request_limit=$2, initial_account=$3, target_account=$4 where singleton")
-                    .bind(config.enabled).bind(i64::from(config.request_limit)).bind(&config.initial_account).bind(&config.target_account).execute(&mut *tx).await.map_err(unavailable)?;
+                sqlx::query("update newapi_token_affinity_default set enabled=$1, request_limit=$2, initial_account=$3, target_account=$4, allow_failure_fallback=$5 where singleton")
+                    .bind(config.enabled).bind(i64::from(config.request_limit)).bind(&config.initial_account).bind(&config.target_account).bind(config.allow_failure_fallback).execute(&mut *tx).await.map_err(unavailable)?;
             }
             (Some(identity), Some(config)) => {
-                sqlx::query("insert into newapi_token_affinity_overrides(source_id,user_id,token_id,enabled,request_limit,initial_account,target_account) values($1,$2,$3,$4,$5,$6,$7) on conflict(source_id,user_id,token_id) do update set enabled=excluded.enabled,request_limit=excluded.request_limit,initial_account=excluded.initial_account,target_account=excluded.target_account")
-                    .bind(&identity.source_id).bind(&identity.user_id).bind(&identity.token_id).bind(config.enabled).bind(i64::from(config.request_limit)).bind(&config.initial_account).bind(&config.target_account).execute(&mut *tx).await.map_err(unavailable)?;
+                sqlx::query("insert into newapi_token_affinity_overrides(source_id,user_id,token_id,enabled,request_limit,initial_account,target_account,allow_failure_fallback) values($1,$2,$3,$4,$5,$6,$7,$8) on conflict(source_id,user_id,token_id) do update set enabled=excluded.enabled,request_limit=excluded.request_limit,initial_account=excluded.initial_account,target_account=excluded.target_account,allow_failure_fallback=excluded.allow_failure_fallback")
+                    .bind(&identity.source_id).bind(&identity.user_id).bind(&identity.token_id).bind(config.enabled).bind(i64::from(config.request_limit)).bind(&config.initial_account).bind(&config.target_account).bind(config.allow_failure_fallback).execute(&mut *tx).await.map_err(unavailable)?;
             }
             (Some(identity), None) => {
                 sqlx::query("delete from newapi_token_affinity_overrides where source_id=$1 and user_id=$2 and token_id=$3")
@@ -451,6 +451,7 @@ fn decode_newapi_config(
         request_limit: u32::try_from(limit).map_err(unavailable)?,
         initial_account: row.try_get("initial_account").map_err(unavailable)?,
         target_account: row.try_get("target_account").map_err(unavailable)?,
+        allow_failure_fallback: row.try_get("allow_failure_fallback").map_err(unavailable)?,
     };
     if !config.is_valid() {
         return Err(AdminError::internal("New API 规则数据无效"));

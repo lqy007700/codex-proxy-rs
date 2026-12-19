@@ -46,6 +46,8 @@ pub struct NewApiTokenAffinityConfig {
     pub request_limit: u32,
     pub initial_account: Option<String>,
     pub target_account: Option<String>,
+    #[serde(default)]
+    pub allow_failure_fallback: bool,
 }
 
 impl Default for NewApiTokenAffinityConfig {
@@ -55,6 +57,7 @@ impl Default for NewApiTokenAffinityConfig {
             request_limit: 50,
             initial_account: None,
             target_account: None,
+            allow_failure_fallback: false,
         }
     }
 }
@@ -88,6 +91,7 @@ impl NewApiTokenAffinityConfig {
                 .transpose()
                 .ok()?,
             target_account: ProviderAccountId::new(self.target_account.clone()?).ok()?,
+            allow_failure_fallback: self.allow_failure_fallback,
         })
     }
 }
@@ -97,4 +101,5 @@ pub struct NewApiTokenAffinityRule {
     pub request_limit: NonZeroU32,
     pub initial_account: Option<ProviderAccountId>,
     pub target_account: ProviderAccountId,
+    pub allow_failure_fallback: bool,
 }

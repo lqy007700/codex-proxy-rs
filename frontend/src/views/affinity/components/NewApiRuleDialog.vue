@@ -24,6 +24,7 @@ const permanentlyBound = ref(false)
 const inherit = ref(false)
 const draft = reactive({
   enabled: false,
+  allowFailureFallback: false,
   requestLimit: '50',
   targetAccount: undefined as string | undefined,
   initialAccount: undefined as string | undefined,
@@ -63,6 +64,7 @@ function optionsForAccount(selected: string | undefined) {
 
 function setDraft(config: NewApiAffinityConfig) {
   draft.enabled = config.enabled
+  draft.allowFailureFallback = config.allowFailureFallback
   draft.requestLimit = String(config.requestLimit)
   draft.targetAccount = config.targetAccount ?? undefined
   draft.initialAccount = config.initialAccount ?? undefined
@@ -133,6 +135,7 @@ async function save() {
         ? null
         : {
             enabled: draft.enabled,
+            allowFailureFallback: draft.allowFailureFallback,
             requestLimit: Number(draft.requestLimit),
             targetAccount: draft.targetAccount || null,
             initialAccount: draft.initialAccount || null,
@@ -238,6 +241,12 @@ watch(open, (value) => {
             重试
           </ZButton>
         </div>
+      </ZFormItem>
+      <ZFormItem label="目标账号故障时允许临时分流">
+        <ZSwitch :model-value="displayedConfig?.allowFailureFallback ?? draft.allowFailureFallback" aria-label="目标账号故障时允许临时分流" aria-describedby="newapi-rule-fallback-hint" :disabled="inherit || mutation.loading.value" @update:model-value="draft.allowFailureFallback = $event" />
+        <p id="newapi-rule-fallback-hint" class="mb-0 mt-1 text-z-xs text-z-text-secondary">
+          目标账号冷却或发生可恢复的服务故障时，可将能安全重试的请求临时分流至其他合格账号，保留原绑定
+        </p>
       </ZFormItem>
       <p class="mb-0 text-z-sm text-z-text-secondary">
         规则持续保存，Token 管理记录与请求计数随亲和有效期到期

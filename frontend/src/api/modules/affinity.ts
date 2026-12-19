@@ -23,8 +23,9 @@ export function savePermanentAffinity(data: { identity: NewApiTokenIdentity, cli
     retry: false,
   })
 }
-export interface NewApiAffinityConfig { enabled: boolean, requestLimit: number, targetAccount: string | null, initialAccount?: string | null }
+export interface NewApiAffinityConfig { enabled: boolean, requestLimit: number, targetAccount: string | null, initialAccount?: string | null, allowFailureFallback: boolean }
 export interface NewApiAffinityView { default: NewApiAffinityConfig, overrideConfig: NewApiAffinityConfig | null }
+type NewApiAffinityRuleResponse = Omit<NewApiAffinityConfig, 'allowFailureFallback'> & { allowFailureFallback?: boolean }
 export interface AffinitySession {
   tokenName?: string | null
   reference: string
@@ -93,13 +94,21 @@ export function saveIdentitySource(data: IdentitySource) {
     data,
   })
 }
-export function getNewApiAffinityRule(identity: NewApiTokenIdentity | null, options: RequestOptions = {}) {
-  return request<NewApiAffinityView>({
+function normalizeNewApiAffinityConfig(config: NewApiAffinityRuleResponse): NewApiAffinityConfig {
+  return { ...config, allowFailureFallback: config.allowFailureFallback ?? false }
+}
+
+export async function getNewApiAffinityRule(identity: NewApiTokenIdentity | null, options: RequestOptions = {}): Promise<NewApiAffinityView> {
+  const response = await request<{ default: NewApiAffinityRuleResponse, overrideConfig: NewApiAffinityRuleResponse | null }>({
     url: '/api/admin/affinity/newapi-rule',
     method: 'GET',
     params: identity ?? undefined,
     ...options,
   })
+  return {
+    default: normalizeNewApiAffinityConfig(response.default),
+    overrideConfig: response.overrideConfig && normalizeNewApiAffinityConfig(response.overrideConfig),
+  }
 }
 export function saveNewApiAffinityRule(data: { identity: NewApiTokenIdentity | null, clientKeyId: string | null, config: NewApiAffinityConfig | null }) {
   return request<{ saved: boolean }>({

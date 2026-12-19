@@ -14,6 +14,7 @@ mod images;
 mod messages;
 mod messages_transport;
 mod model_account_eligibility;
+mod newapi_failure_fallback;
 mod outbound;
 pub(super) use outbound::outbound_context;
 mod passthrough;
