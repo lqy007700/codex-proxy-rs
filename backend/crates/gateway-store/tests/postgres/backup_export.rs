@@ -30,7 +30,7 @@ async fn business_backup_restores_core_state_and_usage_without_request_history()
         insert into newapi_token_affinity_overrides(source_id,user_id,token_id,enabled,request_limit,initial_account,target_account) values('b7bb7de9-7b06-4caa-8070-352af86a8a4a','1','2',false,7,'acct_override',null);
         insert into newapi_token_account_bindings(source_id,user_id,token_id,account_id,client_key_id,created_at,updated_at) values('b7bb7de9-7b06-4caa-8070-352af86a8a4a','1','2','deleted_account','deleted_key','2026-01-01T00:00:00Z','2026-02-01T00:00:00Z');
         insert into plugin_artifacts(sha256,plugin_id,version,metadata_json,source_json,archive,accepted_at) values(repeat('a',64),'backup.test','1.0.0','{}','{}',decode('010203','hex'),now());
-        update runtime_settings set usage_retention_days=3;
+        update runtime_settings set usage_retention_days=3, overload_wait_action='retry_same_account', overload_retry_delays_seconds=ARRAY[0, 5, 12]::BIGINT[];
         update model_requests set cost_source='provider_reported',cost_amount=0.5,cost_currency='USD';
         insert into request_analytics_1h(bucket_start,collection,dimensions,outcome,schema_version,histogram_version,counts,costs,distributions)
         values('2026-10-15T12:00:00Z','usage_contribution',array['plugin','model','','','','','maintained'],'',0,0,'{\"request_count\":7,\"total_tokens\":900}','{\"USD\":\"1.25\"}','{}')")
@@ -213,6 +213,13 @@ async fn business_backup_restores_core_state_and_usage_without_request_history()
                 .await
                 .unwrap();
         assert_eq!(retention_days, 3);
+        let overload: (String, Vec<i64>) = sqlx::query_as(
+            "select overload_wait_action, overload_retry_delays_seconds from runtime_settings",
+        )
+        .fetch_one(&database.pool)
+        .await
+        .unwrap();
+        assert_eq!(overload, ("retry_same_account".into(), vec![0, 5, 12]));
         let restored_rules: serde_json::Value =
             sqlx::query_scalar("select prompt_rewrite_rules_json from runtime_settings")
                 .fetch_one(&database.pool)

@@ -1956,7 +1956,16 @@ where
                     && !self.deadline.is_elapsed()
             })
             .cloned();
-        let continuation_retry = !same_account_retry_blocked
+        let retry_after_exceeds_limit = error
+            .retry_after()
+            .is_some_and(|delay| delay > self.plan.max_retry_after());
+        // 仅容量拒绝使用过载策略，普通服务错误和传输回退仍遵守原有等待上限
+        let overload = retry_after_exceeds_limit
+            && error.kind() == ProviderErrorKind::UpstreamCapacityUnavailable;
+        let return_overload = overload
+            && self.plan.overload_wait_action == crate::settings::OverloadWaitAction::ReturnError;
+        let continuation_retry = !return_overload
+            && !same_account_retry_blocked
             && !execution_effect_observed
             && self.prepare_continuation_retry(
                 &current,
@@ -1981,10 +1990,6 @@ where
         let connection_retry_requested = self.current_send_state() == UpstreamSendState::NotSent
             && self.continuation_attempt == ContinuationAttempt::None
             && error.allows_connection_rotation();
-        // 服务器建议不可截短；超限后只允许沿既有安全门禁推进恢复阶段
-        let retry_after_exceeds_limit = error
-            .retry_after()
-            .is_some_and(|delay| delay > self.plan.max_retry_after());
         // Provider 的有界同账号传输恢复是尽力重试策略，不要求把 Sent/Ambiguous
         // 改写成安全证明；外部副作用、取消、预算与下游提交仍由 Core 拦截
         let transport_recovery = match error.pre_delivery_retry() {
@@ -2146,11 +2151,19 @@ where
             }
             _ => (None, None),
         };
-        let staged_recovery = !self.account_recovery.is_fallback()
+        let staged_recovery = !return_overload
+            && !self.account_recovery.is_fallback()
             && !error.retry_is_prohibited()
             && ((bounded_transient_retry && ordinary_retry && !suppress_transient_retry)
                 || account_rotation_retry);
         if staged_recovery {
+            // 沿用初始账号已消耗的业务次数，切换错误类型不能重置间隔或扩充预算
+            let overload_delay = if overload {
+                self.plan
+                    .overload_retry_delay(self.bounded_transient_retries)
+            } else {
+                None
+            };
             // 已进入轮换阶段时，明确的资格拒绝不占用下一次普通故障恢复
             let mut retry_same =
                 if error.account_rotation_exempt() && self.account_recovery.is_reselecting() {
@@ -2158,7 +2171,7 @@ where
                 } else {
                     self.account_recovery.record_failure(
                         account_rotation_retry
-                            || retry_after_exceeds_limit
+                            || (retry_after_exceeds_limit && overload_delay.is_none())
                             || same_account_retry_blocked,
                     )
                 };
@@ -2185,9 +2198,11 @@ where
                 }
                 retry_same = false;
             }
-            // 本地业务同账号重试固定等待一秒；上游明确等待仍优先，跨账号不继承旧账号退避
-            let delay = if retry_same && !retry_after_exceeds_limit && !same_account_retry_blocked {
-                error.retry_after().unwrap_or(Duration::from_secs(1))
+            // 自定义间隔仅替代超限建议，进入下一账号时不继承旧等待
+            let delay = if retry_same {
+                overload_delay
+                    .or_else(|| error.retry_after())
+                    .unwrap_or(Duration::from_secs(1))
             } else {
                 Duration::ZERO
             };
@@ -2237,17 +2252,18 @@ where
                     ..
                 })
             );
-        let retryable = request_recovery.is_some()
-            || (!error.retry_is_prohibited()
-                && (!self.account_recovery.is_fallback()
-                    || rotation_delay.is_some()
-                    || once_per_request_retry)
-                && (continuation_retry
-                    || same_account_retry
-                    || transient_retry.is_some()
-                    || transport_recovery.is_some()
-                    || connection_rotation.is_some()
-                    || rotation_retry));
+        let retryable = !return_overload
+            && (request_recovery.is_some()
+                || (!error.retry_is_prohibited()
+                    && (!self.account_recovery.is_fallback()
+                        || rotation_delay.is_some()
+                        || once_per_request_retry)
+                    && (continuation_retry
+                        || same_account_retry
+                        || transient_retry.is_some()
+                        || transport_recovery.is_some()
+                        || connection_rotation.is_some()
+                        || rotation_retry)));
 
         let retry_allowed_before_policy = retryable;
         let retryable = match self

@@ -121,6 +121,7 @@ fn request_with_opaque_headers(
                     "X-Codex-Installation-Id",
                     STANDARD.encode(b"second-client-installation")
                 ],
+                ["x-goog-api-key", STANDARD.encode(b"client-google-key")],
                 ["x-oai-attestation", STANDARD.encode(b"client-attestation")],
                 ["x-oai-is", STANDARD.encode(b"client-is")],
                 ["x-oai-is-update", STANDARD.encode(b"client-is-update")]
@@ -255,6 +256,8 @@ async fn backend_http_should_preserve_business_headers_without_downstream_transp
         // HTTP 正文由 transport 重编码为 zstd，不能沿用下游 Content-Encoding
         if name == "content-encoding" {
             assert_eq!(raw_header_values(&raw, name), vec![b"zstd".to_vec()]);
+        } else if name == "accept-encoding" {
+            assert_eq!(raw_header_values(&raw, name), vec![b"zstd,gzip".to_vec()]);
         } else {
             assert!(
                 raw_header_values(&raw, name).is_empty(),
@@ -326,6 +329,7 @@ async fn backend_http_should_preserve_business_headers_without_downstream_transp
     for dropped in [
         "openai-beta",
         "x-openai-actor-authorization",
+        "x-goog-api-key",
         "x-oai-attestation",
         "x-oai-is",
         "x-oai-is-update",
@@ -468,6 +472,7 @@ async fn check_websocket_business_headers(session_id: Option<&str>) {
     assert!(values("x-openai-internal-codex-residency").is_empty());
     for dropped in [
         "x-openai-actor-authorization",
+        "x-goog-api-key",
         "x-oai-attestation",
         "x-oai-is",
         "x-oai-is-update",

@@ -16,6 +16,15 @@ fn metadata(window_number: u64) -> Value {
         "sentry-trace":"source-trace", "baggage":"sentry-environment=synthetic"})
 }
 
+fn desktop_git_state(context: &str) -> Value {
+    let document = roxmltree::Document::parse(context).unwrap();
+    let git = document
+        .descendants()
+        .find(|node| node.has_tag_name("git"))
+        .unwrap();
+    serde_json::from_str(git.text().unwrap()).unwrap()
+}
+
 fn payload(websocket: bool, window_number: u64) -> ProtocolPayload {
     let mut full = metadata(window_number);
     full["tool_namespaces_info"] = json!({"inventory":"body-only"});
@@ -323,18 +332,7 @@ async fn account_correlation_preserves_turns_across_transports_and_account_switc
                 });
             }
             assert_eq!(json!(&input[1..]), expected_history);
-            let document =
-                roxmltree::Document::parse(input[0]["content"][0]["text"].as_str().unwrap())
-                    .unwrap();
-            let git: Value = serde_json::from_str(
-                document
-                    .descendants()
-                    .find(|node| node.has_tag_name("git"))
-                    .unwrap()
-                    .text()
-                    .unwrap(),
-            )
-            .unwrap();
+            let git = desktop_git_state(input[0]["content"][0]["text"].as_str().unwrap());
             for (desktop, wire) in [
                 ("sessionId", "session_id"),
                 ("threadId", "thread_id"),
@@ -365,6 +363,59 @@ async fn account_correlation_preserves_turns_across_transports_and_account_switc
     assert_ne!(captures[0].0, captures[8].0);
     assert_ne!(captures[0].1, captures[8].1);
     assert_eq!(captures[0].2, captures[8].2);
+}
+
+#[tokio::test]
+async fn account_switch_omits_session_fields_from_turn_metadata_and_desktop_git() {
+    let payload = payload(false, 1);
+    let mut context = payload.context().clone();
+    context.insert("client_request_id".into(), json!(SESSION_ID));
+    context["opaque_request_headers"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(["x-client-request-id", STANDARD.encode(SESSION_ID)]));
+    let request = capture_scoped_http_request(
+        "req_switch_metadata",
+        "acct_scope_new",
+        "acct_scope_same",
+        payload.body().clone(),
+        context,
+    )
+    .await;
+    let body = captured_request_body(&request);
+    assert_ne!(
+        request.headers["x-client-request-id"],
+        body["prompt_cache_key"].as_str().unwrap()
+    );
+    for encoded in [
+        request.headers["x-codex-turn-metadata"].to_str().unwrap(),
+        body["client_metadata"]["x-codex-turn-metadata"]
+            .as_str()
+            .unwrap(),
+    ] {
+        let turn: Value = serde_json::from_str(encoded).unwrap();
+        for key in ["session_id", "thread_id", "window_id"] {
+            assert!(turn.get(key).is_none(), "{key}");
+        }
+        assert_scoped_id(
+            turn["context_window_id"].as_str().unwrap(),
+            CONTEXT_WINDOW_ID,
+        );
+        assert_eq!(turn["turn_id"], "source-turn");
+        assert_eq!(turn["future"], json!({"keep":true}));
+    }
+    let git = desktop_git_state(body["input"][0]["content"][0]["text"].as_str().unwrap());
+    assert!(git.get("sessionId").is_none());
+    assert!(git.get("threadId").is_none());
+    assert_eq!(git["clientUserMessageId"], "source-turn");
+    assert_eq!(git["path"], "/workspace/project");
+    // 工具结果属于用户历史，不能将其中的同名业务字段当作账号身份清理
+    assert_eq!(body["input"][3]["output"], "tool result");
+    assert_eq!(
+        body["input"][3]["internal_chat_message_metadata_passthrough"]["executed_tool_calls"][0]["tool_result_metadata"]
+            ["session_id"],
+        "tool-business-extension"
+    );
 }
 
 #[tokio::test]

@@ -154,7 +154,7 @@ pub(crate) async fn load_runtime_settings_from_pool(pool: &PgPool) -> StoreResul
                     refresh_concurrency, max_concurrent_per_account,
                     rotation_strategy, smart_scheduling_json, quota_reset_window_weights_json, model_mappings_json, usage_retention_days, ops_event_retention_days,
                     audit_retention_days, min_codex_desktop_version,
-                    min_codex_cli_version, updated_at, responses_max_decompressed_body_bytes, max_waiting_per_key, max_waiting_per_account, concurrency_wait_timeout_seconds, max_retry_after_seconds, openai_guardian_reserved_concurrency, openai_oauth_guardian_review_model, openai_request_country_json, openai_request_settings_json, openai_websocket_pool_json, openai_account_affinity, max_account_rotations, recovery_attempts, recovery_rotation_attempts, api_key_session_reset_recovery, prompt_rewrite_rules_json, openai_session_affinity_ttl_hours,
+                    min_codex_cli_version, updated_at, responses_max_decompressed_body_bytes, max_waiting_per_key, max_waiting_per_account, concurrency_wait_timeout_seconds, max_retry_after_seconds, overload_wait_action, overload_retry_delays_seconds, openai_guardian_reserved_concurrency, openai_oauth_guardian_review_model, openai_request_country_json, openai_request_settings_json, openai_websocket_pool_json, openai_account_affinity, max_account_rotations, recovery_attempts, recovery_rotation_attempts, api_key_session_reset_recovery, prompt_rewrite_rules_json, openai_session_affinity_ttl_hours,
                     account_error_protection_json, account_error_protection_revision,
                     account_warmup_enabled, account_warmup_cron, account_warmup_model, reset_credit_lead_minutes, reset_credit_max_weekly_remaining_percent
              from runtime_settings where id = 1",
@@ -335,7 +335,7 @@ pub(crate) async fn load_runtime_settings_in_transaction(
                 refresh_concurrency, max_concurrent_per_account,
                 rotation_strategy, smart_scheduling_json, quota_reset_window_weights_json, model_mappings_json, usage_retention_days, ops_event_retention_days,
                 audit_retention_days, min_codex_desktop_version,
-                min_codex_cli_version, updated_at, responses_max_decompressed_body_bytes, max_waiting_per_key, max_waiting_per_account, concurrency_wait_timeout_seconds, max_retry_after_seconds, openai_guardian_reserved_concurrency, openai_oauth_guardian_review_model, openai_request_country_json, openai_request_settings_json, openai_websocket_pool_json, openai_account_affinity, max_account_rotations, recovery_attempts, recovery_rotation_attempts, api_key_session_reset_recovery, prompt_rewrite_rules_json, openai_session_affinity_ttl_hours,
+                min_codex_cli_version, updated_at, responses_max_decompressed_body_bytes, max_waiting_per_key, max_waiting_per_account, concurrency_wait_timeout_seconds, max_retry_after_seconds, overload_wait_action, overload_retry_delays_seconds, openai_guardian_reserved_concurrency, openai_oauth_guardian_review_model, openai_request_country_json, openai_request_settings_json, openai_websocket_pool_json, openai_account_affinity, max_account_rotations, recovery_attempts, recovery_rotation_attempts, api_key_session_reset_recovery, prompt_rewrite_rules_json, openai_session_affinity_ttl_hours,
                 account_error_protection_json, account_error_protection_revision,
                 account_warmup_enabled, account_warmup_cron, account_warmup_model, reset_credit_lead_minutes, reset_credit_max_weekly_remaining_percent
          from runtime_settings where id = 1",
@@ -426,6 +426,8 @@ pub(crate) async fn update_runtime_settings_in_transaction(
                      openai_request_country_json = $36,
                      openai_request_settings_json = coalesce($37, openai_request_settings_json),
                      openai_websocket_pool_json = coalesce($38, openai_websocket_pool_json),
+                     overload_wait_action = coalesce($41, overload_wait_action),
+                     overload_retry_delays_seconds = coalesce($42, overload_retry_delays_seconds),
 	                 updated_at = now()
 	             where id = 1
 	             returning config_revision",
@@ -478,6 +480,8 @@ pub(crate) async fn update_runtime_settings_in_transaction(
     .bind(update.values.openai_websocket_pool.map(sqlx::types::Json))
     .bind(update.values.prompt_rewrite_rules.as_ref().map(sqlx::types::Json))
     .bind(update.values.api_key_session_reset_recovery)
+    .bind(update.values.overload_wait_action.map(|action| action.as_str()))
+    .bind(update.values.overload_retry_delays_seconds.as_ref().map(|delays| delays.iter().copied().map(i64::from).collect::<Vec<_>>()))
     .fetch_optional(&mut **transaction)
     .await
     .map_err(|source| postgres_unavailable("update runtime settings in transaction", source))?
@@ -567,6 +571,8 @@ struct RuntimeSettingsRow {
     max_waiting_per_account: i64,
     concurrency_wait_timeout_seconds: i64,
     max_retry_after_seconds: i64,
+    overload_wait_action: String,
+    overload_retry_delays_seconds: Vec<i64>,
     openai_guardian_reserved_concurrency: i64,
     openai_oauth_guardian_review_model: bool,
     openai_request_country_json: sqlx::types::Json<gateway_core::account::OpenAiRequestCountry>,
@@ -642,6 +648,20 @@ fn runtime_settings_from_row(row: RuntimeSettingsRow) -> StoreResult<RuntimeSett
             max_waiting_per_account: to_u32(row.max_waiting_per_account)?,
             concurrency_wait_timeout_seconds: to_u32(row.concurrency_wait_timeout_seconds)?,
             max_retry_after_seconds: to_u32(row.max_retry_after_seconds)?,
+            overload_wait_action: Some(
+                gateway_core::settings::OverloadWaitAction::parse(&row.overload_wait_action)
+                    .ok_or_else(|| StoreError::InvalidData {
+                        entity: "runtime settings",
+                        message: "invalid overload wait action".to_owned(),
+                        source: None,
+                    })?,
+            ),
+            overload_retry_delays_seconds: Some(
+                row.overload_retry_delays_seconds
+                    .into_iter()
+                    .map(to_u32)
+                    .collect::<StoreResult<_>>()?,
+            ),
             openai_guardian_reserved_concurrency: to_u32(row.openai_guardian_reserved_concurrency)?,
             openai_account_affinity: gateway_core::account::AccountAffinity::parse(
                 &row.openai_account_affinity,

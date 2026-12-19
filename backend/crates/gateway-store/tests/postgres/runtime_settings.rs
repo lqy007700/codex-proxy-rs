@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, TimeDelta, Utc};
+use gateway_core::settings::OverloadWaitAction;
 use gateway_store::postgres::{
     PgRuntimeSettingsRepository, RuntimeSettingsRepository, RuntimeSettingsUpdate,
 };
@@ -36,6 +37,8 @@ pub(super) fn settings_with_margin(refresh_margin_seconds: u64) -> RuntimeSettin
             max_waiting_per_account: 0,
             concurrency_wait_timeout_seconds: 30,
             max_retry_after_seconds: 240,
+            overload_wait_action: Some(OverloadWaitAction::SwitchAccount),
+            overload_retry_delays_seconds: Some(vec![30, 60, 120]),
             openai_guardian_reserved_concurrency: 0,
             openai_account_affinity: gateway_core::account::AccountAffinity::Relaxed,
             max_account_rotations: 3,
@@ -672,9 +675,19 @@ async fn retry_after_limit_defaults_and_updates_reach_the_runtime_snapshot() {
             .max_retry_after_seconds,
         240
     );
-    for limit in [60, 0, u32::MAX] {
+    for (limit, action, delays) in [
+        (60, OverloadWaitAction::ReturnError, vec![]),
+        (0, OverloadWaitAction::SwitchAccount, vec![0]),
+        (
+            u32::MAX,
+            OverloadWaitAction::RetrySameAccount,
+            vec![1, 2, u32::MAX],
+        ),
+    ] {
         let mut update = settings_with_margin(300);
         update.values.max_retry_after_seconds = limit;
+        update.values.overload_wait_action = Some(action);
+        update.values.overload_retry_delays_seconds = Some(delays.clone());
         repository.update_runtime_settings(update).await.unwrap();
         assert_eq!(
             repository
@@ -689,12 +702,30 @@ async fn retry_after_limit_defaults_and_updates_reach_the_runtime_snapshot() {
             .load_runtime_snapshot()
             .await
             .unwrap();
+        // 旧管理客户端只保存已知字段时不得重置已配置的过载策略
+        let mut legacy = settings_with_margin(300);
+        legacy.values.overload_wait_action = None;
+        legacy.values.overload_retry_delays_seconds = None;
+        repository.update_runtime_settings(legacy).await.unwrap();
+        let saved = repository.load_runtime_settings().await.unwrap().values;
+        assert_eq!(saved.overload_wait_action, Some(action));
+        assert_eq!(saved.overload_retry_delays_seconds.as_ref(), Some(&delays));
+        let values = serde_json::to_value(snapshot.settings).unwrap();
+        assert_eq!(values["max_retry_after_seconds"], limit);
+        assert_eq!(values["overload_wait_action"], action.as_str());
         assert_eq!(
-            serde_json::to_value(snapshot.settings).unwrap()["max_retry_after_seconds"],
-            limit
+            values["overload_retry_delays_seconds"],
+            serde_json::json!(delays)
         );
     }
     for invalid in [-1_i64, i64::from(u32::MAX) + 1] {
+        assert!(
+            sqlx::query("update runtime_settings set overload_retry_delays_seconds = array[$1::bigint] where id = 1")
+                .bind(invalid)
+                .execute(&database.pool)
+                .await
+                .is_err()
+        );
         assert!(
             sqlx::query("update runtime_settings set max_retry_after_seconds = $1 where id = 1")
                 .bind(invalid)

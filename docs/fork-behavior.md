@@ -38,7 +38,8 @@ Core 统一负责退避、阶段推进和安全重放，Provider 负责错误分
 
 容量错误、普通服务错误和通用 HTTP `400` 拒绝共用请求预算，切换错误码、账号或传输方式不重新获得一份业务重试次数。
 普通服务错误和通用 HTTP `400` 拒绝保留同轮次失败抑制，容量拒绝不受该失败标记抑制。
-上游 `Retry-After` 在请求冻结的等待上限内优先；超限时提前结束原账号阶段，按既有预算尝试其他普通账号及保底。
+上游 `Retry-After` 在请求冻结的等待上限内优先；超限默认提前结束原账号阶段，按既有预算尝试其他普通账号及保底。
+OpenAI 过载可改为直接返回或在初始账号剩余预算内按自定义间隔重试，原生增量续接仍受连接归属限制。工具级限流只结束当前请求，不触发账号冷却或换号
 无有效提示时初始账号的业务重试间隔 1 秒，换号和保底立即尝试，完整配置合同见[容量拒绝与重试](api.md#容量拒绝与重试)
 
 初始账号尝试次数由 `recoveryAttempts=N` 控制，默认 4，包含首次尝试。
@@ -301,6 +302,7 @@ Key 用量页的错误范围仅包含失败与未完成，不能将两类页面�
 | `0065_newapi_token_affinity.sql`、`0066_newapi_token_affinity_initial_account.sql` | New API Token 切换规则与首次账号条件，上游同编号迁移不能覆盖 |
 | `0067_prompt_rewrite_rules.sql`、`0068_account_platform_icons.sql` | 提示词改写规则与账号图标，沿用本发行线的编号 |
 | `0071_newapi_token_account_bindings.sql` | New API Token 永久绑定，独立于 Redis 观测与计数轮次 |
+| `0072_overload_retry.sql` | OpenAI 过载等待超限策略与同账号间隔，旧客户端省略时保留现值 |
 
 实际文件和冻结摘要见[迁移目录](../backend/migrations/README.md#冻结规则)。
 业务备份沿用当前精简归档合同；下载已有 PostgreSQL custom 归档时保留 `.dump` 扩展，不将其误标为 `.sql.gz`。

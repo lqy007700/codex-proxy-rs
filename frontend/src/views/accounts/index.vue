@@ -246,7 +246,7 @@ const {
 </script>
 
 <template>
-  <div class="flex min-h-0 w-full flex-col xl:h-[calc(100dvh-3rem)] xl:flex-none xl:overflow-hidden">
+  <div class="flex h-[calc(100dvh-3rem)] min-h-min! w-full flex-none! flex-col">
     <AppPageHeader
       title="账号管理"
       description="维护账号池，查看可用性、配额与使用状态"
@@ -256,7 +256,7 @@ const {
 
     <ZCard
       v-if="section === 'accounts'"
-      class="mt-4 flex flex-col xl:min-h-0 xl:flex-1"
+      class="mt-4 flex min-h-min flex-1 basis-0 flex-col"
     >
       <template #header>
         <AccountFilters
@@ -290,9 +290,9 @@ const {
       </template>
 
       <template #body>
-        <div class="flex min-h-0 flex-col xl:h-full">
+        <div class="flex h-full min-h-0 flex-col">
           <ZTable
-            class="h-100! min-h-100 flex-none [--z-table-row-height:72px] xl:h-auto! xl:min-h-0 xl:flex-1"
+            class="min-h-48 flex-1 [--z-table-row-height:72px] contain-size"
             :columns="visibleColumns"
             :data="accounts"
             :loading="loading"

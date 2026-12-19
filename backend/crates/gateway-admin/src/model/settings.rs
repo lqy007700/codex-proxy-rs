@@ -67,6 +67,10 @@ pub struct RuntimeSettingsValues {
     pub max_waiting_per_account: u32,
     pub concurrency_wait_timeout_seconds: u32,
     pub max_retry_after_seconds: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overload_wait_action: Option<gateway_core::settings::OverloadWaitAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overload_retry_delays_seconds: Option<Vec<u32>>,
     pub openai_guardian_reserved_concurrency: u32,
     pub openai_account_affinity: gateway_core::account::AccountAffinity,
     pub max_account_rotations: u32,

@@ -21,6 +21,7 @@ export function detectRequestLocation(options: RequestOptions = {}) {
   })
 }
 
+export type OverloadWaitAction = 'switch_account' | 'return_error' | 'retry_same_account'
 export type AccountAffinity = 'relaxed' | 'preferred' | 'strict'
 
 export type OpenAiRequestCountry
@@ -109,6 +110,8 @@ export interface RuntimeSettings {
   maxWaitingPerAccount: number
   concurrencyWaitTimeoutSeconds: number
   maxRetryAfterSeconds: number
+  overloadWaitAction: OverloadWaitAction
+  overloadRetryDelaysSeconds: number[]
   responsesMaxDecompressedBodyBytes: number
   rotationStrategy: RotationStrategy
   minCodexDesktopVersion: string | null

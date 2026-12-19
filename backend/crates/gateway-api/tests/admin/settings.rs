@@ -59,6 +59,8 @@ fn update_body() -> Value {
         "openaiSessionAffinityTtlHours": 24,
         "concurrencyWaitTimeoutSeconds": 30,
         "maxRetryAfterSeconds": 240,
+        "overloadWaitAction": "switch_account",
+        "overloadRetryDelaysSeconds": [30, 60, 120],
         "responsesMaxDecompressedBodyBytes": 67108864,
         "rotationStrategy": "round_robin",
         "smartScheduling": gateway_core::account::SmartSchedulingConfig::default(),
@@ -543,6 +545,8 @@ fn settings_response_should_cover_the_full_runtime_settings_contract() {
             max_waiting_per_account: 0,
             concurrency_wait_timeout_seconds: 30,
             max_retry_after_seconds: 240,
+            overload_wait_action: Some(gateway_core::settings::OverloadWaitAction::SwitchAccount),
+            overload_retry_delays_seconds: Some(vec![30, 60, 120]),
             openai_guardian_reserved_concurrency: 0,
             openai_account_affinity: gateway_core::account::AccountAffinity::Relaxed,
             max_account_rotations: 3,
@@ -621,6 +625,8 @@ fn settings_response_should_cover_the_full_runtime_settings_contract() {
     expected["recoveryAttempts"] = json!(4);
     expected["recoveryRotationAttempts"] = json!(1);
     expected["apiKeySessionResetRecovery"] = json!(false);
+    expected["overloadWaitAction"] = json!("switch_account");
+    expected["overloadRetryDelaysSeconds"] = json!([30, 60, 120]);
     expected["maxRetryAfterSeconds"] = json!(240);
     expected["openaiOauthGuardianReviewModel"] = json!(true);
     expected["openaiRequestCountry"] = json!({"mode": "follow_location"});
@@ -1673,11 +1679,17 @@ async fn guardian_reservation_round_trips_and_rejects_invalid_values() {
 
 #[tokio::test]
 async fn account_affinity_and_rotation_budget_round_trip_and_reject_invalid_values() {
-    for (mode, rotations, ttl) in [("relaxed", 0, 1), ("preferred", 3, 24), ("strict", 31, 720)] {
+    for (mode, rotations, ttl, action, delays) in [
+        ("relaxed", 0, 1, "return_error", vec![]),
+        ("preferred", 3, 24, "switch_account", vec![0]),
+        ("strict", 31, 720, "retry_same_account", vec![2, 5]),
+    ] {
         let fixture = AdminTestFixture::new().await;
         fixture.auth.insert_session("valid-session");
         let mut body = update_body();
         body["openaiAccountAffinity"] = json!(mode);
+        body["overloadWaitAction"] = json!(action);
+        body["overloadRetryDelaysSeconds"] = json!(delays);
         body["maxAccountRotations"] = json!(rotations);
         body["openaiSessionAffinityTtlHours"] = json!(ttl);
         let response = app(fixture.state())
@@ -1691,6 +1703,11 @@ async fn account_affinity_and_rotation_budget_round_trip_and_reject_invalid_valu
         assert_eq!(response.status(), StatusCode::OK);
         let response = response_json(response).await;
         assert_eq!(response["data"]["openaiAccountAffinity"], mode);
+        assert_eq!(response["data"]["overloadWaitAction"], action);
+        assert_eq!(
+            response["data"]["overloadRetryDelaysSeconds"],
+            json!(delays)
+        );
         assert_eq!(response["data"]["maxAccountRotations"], rotations);
         assert_eq!(response["data"]["openaiSessionAffinityTtlHours"], ttl);
     }

@@ -280,6 +280,7 @@ pub(super) fn scope_request(
     headers: &mut HeaderMap,
     installation_id: Option<&str>,
     session_epoch: u64,
+    omit_session_ids: bool,
     guardian: Option<CodexGuardianRole>,
 ) {
     scope_headers(headers, installation_id, session_epoch);
@@ -334,12 +335,19 @@ pub(super) fn scope_request(
         }
         let _ = rewrite_git_context(text, 1024 * 1024, |value| {
             Ok(value.as_object_mut().map_or(0, |object| {
-                map_fields(
-                    object,
-                    installation_id,
-                    session_epoch,
-                    &["sessionId", "threadId"],
-                )
+                if omit_session_ids {
+                    let before = object.len();
+                    object.remove("sessionId");
+                    object.remove("threadId");
+                    before - object.len()
+                } else {
+                    map_fields(
+                        object,
+                        installation_id,
+                        session_epoch,
+                        &["sessionId", "threadId"],
+                    )
+                }
             }))
         });
     }

@@ -142,9 +142,7 @@ impl CodexBackendClient {
         );
         super::diagnostics::request::capture_body(&trace, &outbound);
         let headers_started_at = Instant::now();
-        let response = self
-            .client
-            .execute(outbound)
+        let response = super::encoding::execute(&self.client, outbound)
             .await
             .map_err(CodexClientError::HttpJson)?;
         let upstream_headers_ms = elapsed_duration_millis(headers_started_at.elapsed());

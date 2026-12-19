@@ -737,11 +737,7 @@ pub(super) async fn create_json_attempt(
                 JsonTarget::Video(video) => {
                     // 上传签名、工具参数和视频内容不进入上游正文诊断
                     request_context.trace = None;
-                    if video.is_call() {
-                        JsonEndpoint::VideoTool(&video.path)
-                    } else {
-                        JsonEndpoint::VideoFile(&video.path)
-                    }
+                    video.endpoint()
                 }
             };
             request.client.post_raw_json(
@@ -1345,6 +1341,11 @@ pub(super) fn cold_response_stream(response: ColdResponse) -> EventStream {
                 .any(|event| matches!(event, GatewayEvent::Completed(_)));
             let terminal_changed = completed
                 && observation_state.mark_completed(terminal_response_is_incomplete(&events));
+            if completed && terminal_failure.is_none()
+                && let Some(final_chunk) = &response.final_chunk
+            {
+                final_chunk.finish(&mut body);
+            }
             if response_transport == CodexBackendTransport::WebSocket
                 && completed && terminal_failure.is_none()
                 && let Some(scope) = session_transport_scope.as_ref()

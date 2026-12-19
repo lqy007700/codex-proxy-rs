@@ -1220,7 +1220,11 @@ fn plan_with_profiles(
         fast_mode,
         profiles,
         Default::default(),
-        240,
+        (
+            240,
+            gateway_core::settings::OverloadWaitAction::SwitchAccount,
+            vec![30, 60, 120],
+        ),
     )
 }
 
@@ -1231,7 +1235,7 @@ fn plan_with_protection(
     fast_mode: FastMode,
     profiles: BTreeMap<ProviderKind, gateway_core::account::OpaqueProviderData>,
     protection: gateway_core::account::AccountErrorProtection,
-    max_retry_after_seconds: u32,
+    retry: (u32, gateway_core::settings::OverloadWaitAction, Vec<u32>),
 ) -> RoutingPlan {
     let provider = ProviderKind::new("openai").expect("provider");
     let public_model = PublicModelId::new("gpt-5").expect("public model");
@@ -1288,7 +1292,8 @@ fn plan_with_protection(
         )
         .with_request_location(request_location, true)
         .with_account_error_protection(protection)
-        .with_max_retry_after_seconds(max_retry_after_seconds),
+        .with_max_retry_after_seconds(retry.0)
+        .with_overload_retry(retry.1, retry.2),
         vec![provider.clone()],
         vec![ProviderModel::new(
             provider.clone(),
@@ -2598,7 +2603,11 @@ fn native_capacity_above_wait_limit_rotates_before_requesting_client_replay() {
             FastMode::Default,
             BTreeMap::new(),
             Default::default(),
-            240,
+            (
+                240,
+                gateway_core::settings::OverloadWaitAction::SwitchAccount,
+                vec![30, 60, 120],
+            ),
         );
         let original_body = Bytes::from_static(br#"{"error":{"code":"server_is_overloaded","headers":{"retry-after":"309","retry-after-ms":"309000"}}}"#);
         let rejection = if bounded {
@@ -4589,8 +4598,83 @@ fn retry_after_plan(operation: &Operation, limit: u32) -> RoutingPlan {
         FastMode::Default,
         BTreeMap::new(),
         Default::default(),
-        limit,
+        (
+            limit,
+            gateway_core::settings::OverloadWaitAction::SwitchAccount,
+            vec![30, 60, 120],
+        ),
     )
+}
+
+#[test]
+fn overload_actions_preserve_the_existing_attempt_budget() {
+    use gateway_core::settings::OverloadWaitAction::{
+        RetrySameAccount, ReturnError, SwitchAccount,
+    };
+    for (action, delays, expected) in [
+        (
+            RetrySameAccount,
+            vec![0],
+            vec!["acct_first", "acct_first", "acct_second"],
+        ),
+        (RetrySameAccount, vec![], vec!["acct_first", "acct_second"]),
+        (SwitchAccount, vec![0], vec!["acct_first", "acct_second"]),
+        (ReturnError, vec![0], vec!["acct_first"]),
+    ] {
+        let operation = generate_operation();
+        let plan = plan_with_protection(
+            &operation,
+            AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::MIN)
+                .with_recovery_attempts(2)
+                .with_recovery_rotation_attempts(1),
+            Default::default(),
+            FastMode::Default,
+            BTreeMap::new(),
+            Default::default(),
+            (1, action, delays),
+        );
+        let scripts = expected
+            .iter()
+            .map(|&account_id| Script::Stream {
+                account_id,
+                items: if account_id == "acct_second" {
+                    complete_stream(None)
+                } else {
+                    vec![Err(transient_rejection()
+                        .with_transient_retry(
+                            NonZeroU32::new(3).unwrap(),
+                            Duration::ZERO,
+                            Duration::ZERO,
+                            Duration::ZERO,
+                            bounded_rotation_policy(),
+                        )
+                        .with_retry_after(Duration::from_secs(300)))]
+                },
+            })
+            .collect();
+        let (coordinator, _, provider) = coordinator(scripts);
+        let mut session = block_on(coordinator.start(
+            model_request(&operation, SystemTime::now() + Duration::from_secs(30)),
+            operation,
+            plan,
+            None,
+            None,
+            CancellationToken::new(),
+        ))
+        .unwrap();
+        assert_eq!(
+            block_on(session.collect_uncommitted()).is_err(),
+            action == ReturnError
+        );
+        let contexts = provider.contexts.lock().unwrap();
+        assert_eq!(contexts.len(), expected.len());
+        if contexts.len() > 1 {
+            assert_eq!(
+                contexts[1].required_account().is_some(),
+                expected[1] == "acct_first"
+            );
+        }
+    }
 }
 
 #[test]
@@ -8911,7 +8995,11 @@ fn error_protection_tracks_real_retry_attempts_and_skips_diagnostic_runs() {
             FastMode::Default,
             BTreeMap::new(),
             policy().as_ref().clone(),
-            240,
+            (
+                240,
+                gateway_core::settings::OverloadWaitAction::SwitchAccount,
+                vec![30, 60, 120],
+            ),
         );
         let feedback = Arc::new(Feedback::default());
         let failure = ProviderError::new(ProviderErrorKind::Unavailable, UpstreamSendState::Sent)

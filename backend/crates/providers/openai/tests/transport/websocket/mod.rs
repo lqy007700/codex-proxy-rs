@@ -1581,8 +1581,7 @@ async fn websocket_stream_should_allow_silence_below_idle_timeout() {
 
     created_rx.await.unwrap();
     tokio::task::yield_now().await;
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(30)).await;
+    // 真实 TCP 需要在 25 秒保活时处理 Ping 和 Pong，不能一次快进整个静默窗口
     let response = response_task
         .await
         .expect("websocket task should finish")
@@ -2135,8 +2134,7 @@ async fn codex_backend_client_stream_should_wait_for_terminal_after_active_webso
         .expect("stream should yield partial frame")
         .expect("partial frame should be valid");
     assert!(std::str::from_utf8(&first).unwrap().contains("partial"));
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(30)).await;
+    // 真实 TCP 需要在 25 秒保活时处理 Ping 和 Pong，不能一次快进整个静默窗口
     tokio::task::yield_now().await;
     let terminal = response
         .body

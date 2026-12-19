@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { ZCard, ZForm, ZFormItem, ZIconButton, ZInput, ZPopover } from '@codex-proxy/ui'
+import type { OverloadWaitAction } from '@/api'
+import { ZCard, ZForm, ZFormItem, ZIconButton, ZInput, ZPopover, ZSelect } from '@codex-proxy/ui'
 
 import { CircleAlert, Gauge } from '@lucide/vue'
 
@@ -9,6 +10,13 @@ const maxWaitingPerAccount = defineModel<string>('maxWaitingPerAccount', { requi
 const concurrencyWaitTimeoutSeconds = defineModel<string>('concurrencyWaitTimeoutSeconds', { required: true })
 const maxRetryAfterSeconds = defineModel<string>('maxRetryAfterSeconds', { required: true })
 const openaiGuardianReservedConcurrency = defineModel<string>('openaiGuardianReservedConcurrency', { required: true })
+const overloadWaitAction = defineModel<OverloadWaitAction>('overloadWaitAction', { required: true })
+const overloadDelays = defineModel<string>('overloadDelays', { required: true })
+const overloadOptions = [
+  { label: '尝试换号', value: 'switch_account' },
+  { label: '直接返回错误', value: 'return_error' },
+  { label: '重试当前账号', value: 'retry_same_account' },
+]
 </script>
 
 <template>
@@ -66,12 +74,18 @@ const openaiGuardianReservedConcurrency = defineModel<string>('openaiGuardianRes
               </ZIconButton>
             </template>
             <div class="max-w-72 space-y-2 px-3 py-2 text-z-sm leading-relaxed text-z-text-secondary">
-              <p>上游建议等待超出此值时，按现有重试规则尝试换号，无可用账号时返回上游错误</p>
+              <p>OpenAI 过载时，建议等待超出此值才会触发过载处理策略</p>
               <p>此值不是请求总时长，未提供有效等待建议时仍使用本地退避</p>
             </div>
           </ZPopover>
         </template>
         <ZInput v-model="maxRetryAfterSeconds" aria-label="上游重试等待上限（秒）" type="number" min="0" max="4294967295" step="1" />
+      </ZFormItem>
+      <ZFormItem label="过载等待超限" description="仅在 OpenAI 过载且建议等待超过上限时生效">
+        <ZSelect v-model="overloadWaitAction" aria-label="过载等待超限" :options="overloadOptions" />
+      </ZFormItem>
+      <ZFormItem v-if="overloadWaitAction === 'retry_same_account'" label="重试间隔（秒）" description="用逗号分隔，末项可重复使用，留空跳过同账号重试，仍受初始账号尝试次数限制">
+        <ZInput v-model="overloadDelays" aria-label="重试间隔（秒）" placeholder="30, 60, 120" />
       </ZFormItem>
     </ZForm>
   </ZCard>

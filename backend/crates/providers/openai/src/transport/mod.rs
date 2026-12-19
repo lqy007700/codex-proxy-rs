@@ -12,6 +12,7 @@ mod client_stream;
 mod client_video;
 pub(crate) mod connection;
 mod correlation;
+mod encoding;
 pub(crate) use correlation::{replace_body_fragment, scope_file_thread, scope_mcp_metadata};
 pub mod diagnostics;
 mod downstream;

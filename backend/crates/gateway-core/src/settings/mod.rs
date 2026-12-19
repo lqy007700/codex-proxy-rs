@@ -8,7 +8,8 @@ pub mod request_profiles;
 mod values;
 pub use openai::{OpenAiRequestSettings, OpenAiWebSocketPoolSettings};
 pub use values::{
-    SettingsValues, client_min_versions, response_body_limit, validate_request_limits,
+    OverloadWaitAction, SettingsValues, client_min_versions, response_body_limit,
+    validate_request_limits,
 };
 
 #[derive(Debug, thiserror::Error)]

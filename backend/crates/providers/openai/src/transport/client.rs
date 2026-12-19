@@ -1,6 +1,6 @@
 //! Codex 上游客户端的共享状态、连接配置、请求头与传输合同
 
-pub(crate) use super::client_json::JsonEndpoint;
+pub(crate) use super::client_json::{JsonEndpoint, VideoMcp};
 use std::{
     collections::HashMap,
     fmt,
@@ -667,6 +667,7 @@ pub type CodexResponseMetadataUpdates = CodexWebSocketResponseMetadataUpdates;
 /// Codex Responses 上游流式响应
 pub struct CodexBackendStreamingResponse {
     pub(crate) routing_affinity: Option<super::routing_affinity::ChatGptRoutingAffinity>,
+    pub(crate) final_chunk: Option<super::client_stream::HttpFinalChunk>,
     /// HTTP 为 SSE 字节块，WebSocket 为完整 UTF-8 文本消息
     pub body: CodexBackendSseStream,
     /// 实际使用的上游传输
@@ -912,7 +913,9 @@ impl CodexBackendClient {
         request: reqwest::RequestBuilder,
         fallback: reqwest::RequestBuilder,
     ) -> CodexClientResult<ReqwestResponse> {
-        let response = request.send().await.map_err(CodexClientError::HttpJson)?;
+        let response = super::encoding::send(request)
+            .await
+            .map_err(CodexClientError::HttpJson)?;
         if response.status() != StatusCode::NOT_FOUND
             || self.base_url.trim_end_matches('/') == self.official_base_url.trim_end_matches('/')
         {
@@ -924,7 +927,9 @@ impl CodexBackendClient {
         );
         drop(response);
         // 消费可能已在回退端完成，传输失败不能被先前的 404 覆盖
-        fallback.send().await.map_err(CodexClientError::HttpJson)
+        super::encoding::send(fallback)
+            .await
+            .map_err(CodexClientError::HttpJson)
     }
 
     pub(crate) fn with_fedramp_routing(mut self, enabled: bool) -> Self {

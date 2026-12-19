@@ -109,7 +109,7 @@ impl CodexBackendClient {
             .get(endpoint_url(&self.base_url, path))
             .headers(headers)
             .query(query);
-        let response = request.send().await?;
+        let response = super::encoding::send(request).await?;
         let status = response.status();
         let diagnostics = response_meta::diagnostics(Some(status.as_u16()), response.headers())
             .with_response_origin(Some(response.url().clone()));

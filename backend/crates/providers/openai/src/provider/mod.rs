@@ -1140,6 +1140,7 @@ impl CodexProvider {
             == Some(true)
         {
             upstream.history_protocol = HistoryProtocol::Chat;
+            upstream.apply_response_exclusion_defaults();
         }
         upstream.client_account_follow_only = crate::request_identity::follows_session_with_headers(
             generate.protocol_payload().body(),

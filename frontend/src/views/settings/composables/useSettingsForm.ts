@@ -1,6 +1,6 @@
 import type { ProtectionDraft } from '../components/error-protection/form'
 import type { rotationOptions } from '../constants'
-import type { AccountAffinity, CodexPrivacyPolicy, OpenAiRequestCountry, OpenAiRequestSettings, PromptRewriteRule, ResetWindowWeights, SmartSchedulingConfig } from '@/api'
+import type { AccountAffinity, CodexPrivacyPolicy, OpenAiRequestCountry, OpenAiRequestSettings, OverloadWaitAction, PromptRewriteRule, ResetWindowWeights, SmartSchedulingConfig } from '@/api'
 import type { ProviderRequestProfiles, ProviderRequestProfileUpdates } from '@/api/modules/settings/profiles'
 import { cloneDeep, isEqual } from 'es-toolkit'
 import { computed, onScopeDispose, reactive, ref, shallowRef } from 'vue'
@@ -62,6 +62,8 @@ export function useSettingsForm() {
     maxWaitingPerAccount: null as number | null,
     concurrencyWaitTimeoutSeconds: null as number | null,
     maxRetryAfterSeconds: null as number | null,
+    overloadWaitAction: 'switch_account' as OverloadWaitAction,
+    overloadDelays: '',
     responsesMaxDecompressedBodyMiB: null as number | null,
 
     rotationStrategy: '' as RotationStrategy | '',
@@ -174,6 +176,8 @@ export function useSettingsForm() {
     form.maxWaitingPerAccount = data.maxWaitingPerAccount
     form.concurrencyWaitTimeoutSeconds = data.concurrencyWaitTimeoutSeconds
     form.maxRetryAfterSeconds = data.maxRetryAfterSeconds
+    form.overloadWaitAction = data.overloadWaitAction
+    form.overloadDelays = data.overloadRetryDelaysSeconds.join(', ')
     form.responsesMaxDecompressedBodyMiB = data.responsesMaxDecompressedBodyBytes / MIB
 
     form.smartScheduling = { ...data.smartScheduling }
@@ -306,6 +310,16 @@ export function useSettingsForm() {
     }
     if (maxRetryAfterSeconds === null || !Number.isInteger(maxRetryAfterSeconds) || maxRetryAfterSeconds < 0 || maxRetryAfterSeconds > 4294967295) {
       ZNotification.warning({ message: '上游重试等待上限需为 0～4294967295 的整数' })
+      return
+    }
+    const delayText = form.overloadWaitAction === 'retry_same_account'
+      ? form.overloadDelays
+      : savedSettings.form.overloadDelays
+    const delays = delayText.trim()
+      ? delayText.split(/[,，]/).map(value => value.trim())
+      : []
+    if (delays.some(value => !/^\d+$/.test(value) || Number(value) > 4294967295)) {
+      ZNotification.warning({ message: '重试间隔需为 0～4294967295 的整数，多个间隔用逗号分隔' })
       return
     }
     if (recoveryAttempts === null || !Number.isInteger(recoveryAttempts) || recoveryAttempts < 1 || recoveryAttempts > 31) {
@@ -452,6 +466,8 @@ export function useSettingsForm() {
         maxWaitingPerAccount,
         concurrencyWaitTimeoutSeconds,
         maxRetryAfterSeconds,
+        overloadWaitAction: form.overloadWaitAction,
+        overloadRetryDelaysSeconds: delays.map(Number),
         responsesMaxDecompressedBodyBytes: responsesMaxDecompressedBodyMiB * MIB,
         rotationStrategy,
         smartScheduling: { ...smartScheduling },

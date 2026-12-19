@@ -59,6 +59,18 @@ pub struct RuntimeSettingsFields {
     pub max_waiting_per_account: u32,
     pub concurrency_wait_timeout_seconds: u32,
     pub max_retry_after_seconds: u32,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present_update",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub overload_wait_action: Option<gateway_core::settings::OverloadWaitAction>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present_update",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub overload_retry_delays_seconds: Option<Vec<u32>>,
     pub openai_guardian_reserved_concurrency: u32,
     pub openai_account_affinity: gateway_core::account::AccountAffinity,
     pub max_account_rotations: u32,
@@ -823,6 +835,8 @@ impl RuntimeSettingsFields {
             max_waiting_per_account: self.max_waiting_per_account,
             concurrency_wait_timeout_seconds: self.concurrency_wait_timeout_seconds,
             max_retry_after_seconds: self.max_retry_after_seconds,
+            overload_wait_action: self.overload_wait_action,
+            overload_retry_delays_seconds: self.overload_retry_delays_seconds,
             openai_guardian_reserved_concurrency: self.openai_guardian_reserved_concurrency,
             openai_account_affinity: self.openai_account_affinity,
             max_account_rotations: self.max_account_rotations,
@@ -872,6 +886,8 @@ impl From<gateway_admin::model::settings::RuntimeSettingsValues> for RuntimeSett
             max_waiting_per_account: settings.max_waiting_per_account,
             concurrency_wait_timeout_seconds: settings.concurrency_wait_timeout_seconds,
             max_retry_after_seconds: settings.max_retry_after_seconds,
+            overload_wait_action: settings.overload_wait_action,
+            overload_retry_delays_seconds: settings.overload_retry_delays_seconds,
             openai_guardian_reserved_concurrency: settings.openai_guardian_reserved_concurrency,
             openai_account_affinity: settings.openai_account_affinity,
             max_account_rotations: settings.max_account_rotations,

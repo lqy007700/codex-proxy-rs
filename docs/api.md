@@ -597,7 +597,7 @@ Responses 上游编码会移除 Codex 不接受的顶层 `temperature`、`max_ou
 `instructions` 保持不变。HTTP/SSE 与 WebSocket 共用这条正文兼容规则。
 `prompt_cache_key`、`reasoning`、`include` 等 Codex 参数继续保留。上述参数过滤只作用于顶层，
 不删除工具参数 schema、输入内容或 `client_metadata` 内的同名业务字段；其他未知字段继续透传。
-`prompt_cache_key` 不用于补造会话或线程请求头；客户端未提供缓存键、会话或线程身份时保持缺省
+`prompt_cache_key` 不用于补造会话或线程请求头；客户端未提供缓存键、会话或线程身份时保持缺省。确认换号的当次请求省略旧会话、线程和窗口标识，显式缓存键仍按新账号安装身份和会话代次映射，本地亲和与历史匹配继续使用原始标识
 
 Grok 客户端经 Codex/OAuth 上游执行时，仅在带有 `x-grok-model-override`、`x-grok-turn-idx` 或
 `x-grok-session-id` 标记的请求中，移除 `developer` 消息首个文本块开头的
@@ -904,9 +904,17 @@ M 为 0 时直接进入保底；换号后不重新获得 N 次预算。N 与 M �
 严格亲和的跟随子线程和原生增量续接仍遵守账号归属，不能为保底强行跨账号。
 有效的上游 `Retry-After` 接受秒数、HTTP 日期和零延迟，同账号重试时优先于本地等待，不截断、不叠加随机等待。
 `maxRetryAfterSeconds` 限制单次建议等待，默认 240 秒，取值 0～4294967295，0 表示不接受正数等待。
-超过上限时跳过当前账号等待，在原有共享预算、安全门禁及普通／保底阶段内尝试换号；
+超过上限时默认跳过当前账号等待，在原有共享预算、安全门禁及普通／保底阶段内尝试换号；
 无法恢复时保留最后一次上游错误，不截短建议后重试原账号；容量错误的客户端等待提示按下述交付合同移除。该限制同样作用于 WS 同账号传输重试和转 HTTP 回退。
-具有会话绑定的原生续接在有效输出前遇到可安全重放的容量拒绝且建议等待超限时，在剩余换号预算内迁移到可用替代账号，
+仅在 OpenAI 明确过载且建议等待超限时应用 `overloadWaitAction`。旧客户端保存设置时可省略新增字段，分别保留当前值
+
+- `switch_account`（默认）按现有预算尝试换号和保底
+- `return_error` 结束恢复，按现有错误合同返回
+- `retry_same_account` 在允许安全重试的初始账号阶段按 `overloadRetryDelaysSeconds` 等待。默认 `[30, 60, 120]`，每项取 0～4294967295 秒，0 表示立即重试，空数组跳过同账号等待并推进阶段。按已消耗的业务重试次数取值，超出数组长度沿用末项，不增加尝试次数
+
+工具限流 `tool_rate_limit_exceeded` 直接返回上游错误，不按账号限流重试或冷却
+
+策略允许恢复时，具有会话绑定的原生续接在有效输出前遇到可安全重放的容量拒绝且建议等待超限时，在剩余换号预算内迁移到可用替代账号，
 再返回 `previous_response_not_found`，由客户端携带完整历史开启新链；不向替代账号发送当前增量输入。
 没有替代账号、持久会话绑定或换号预算时返回原容量错误，显式固定账号和严格模式后代跟随约束仍生效。
 原生续接在原账号排队超时且尚未发送时，网关可即时检查同 Provider 的其他可用账号；检查成功时返回同一完整历史重发信号。
@@ -978,7 +986,7 @@ OpenAI 选号阶段确认本次可选账号全部额度耗尽时，HTTP 返回 `
 
 ### 视频文件与 MCP
 
-直连 Client Key 使用 OAuth 账号创建文件。客户端将视频直接上传到返回的临时地址，再确认上传并调用视频工具。
+直连 Client Key 需有可用的 OpenAI OAuth 账号。MCP 的初始化与工具发现从上游协商版本并读取工具定义，仅返回支持的视频工具。客户端将视频直接上传到返回的临时地址，再确认上传并调用视频工具。
 确认与读取限创建文件的 Key 和原始账号，账号不再符合资格或归属过期时不能换号访问
 
 | 路由 | 用途 |
@@ -2202,7 +2210,7 @@ Redis 操作回执保留 30 天；预览日志在到期 30 天后随新预览按
 | 模型映射 | `modelMappings` |
 | 凭据刷新 | `refreshMarginSeconds`、`refreshConcurrency` |
 | [并发与排队](#并发与排队) | `maxConcurrentPerAccount`、`maxWaitingPerKey`、`maxWaitingPerAccount`、`openaiGuardianReservedConcurrency`、`concurrencyWaitTimeoutSeconds` |
-| [上游重试等待](#容量拒绝与重试) | `maxRetryAfterSeconds` |
+| [上游重试等待](#容量拒绝与重试) | `maxRetryAfterSeconds`、`overloadWaitAction`、`overloadRetryDelaysSeconds` |
 | [亲和与换号](#账号亲和与换号) | `openaiAccountAffinity`、`openaiSessionAffinityTtlHours`、`maxAccountRotations`、`recoveryAttempts`、`recoveryRotationAttempts`、`apiKeySessionResetRecovery` |
 | [调度策略](#智能调度) | `rotationStrategy`、`smartScheduling`、`quotaResetWindowWeights` |
 | [请求解压](#请求解压上限) | `responsesMaxDecompressedBodyBytes` |
@@ -3036,6 +3044,7 @@ OpenAI Responses 的 `provider.request.input` 与 `provider.request.outbound` �
 输入保留前 64 项的独立指纹和类别（消息、工具结果或其他），每 16 项一块保留前 32 块指纹，
 另存全量输入指纹并记录超出分块范围的项数。有轮次标识时，`trace.turnHash` 保存按客户端 Key 隔离的轮次摘要。
 结构证据分别统计至多 16 类条目的类型指纹、数量与首次位置，并保留前 16 个推理项的 ID 与密文独立指纹，省略部分明确计数。
+各阶段 `input.reasoningItems` 和 `firstReasoningIndex` 统计当前输入中的推理项数量与首个位置。终态 `inputTransformations` 按上游报告汇总被移除的推理项及原因，未知原因归入 `other`。
 出站关联头仅保存指纹，`provider.request.account_scope` 保存账号归属依据及状态处理前后的指纹。
 这些观测不重组转发正文，准备发送不等同于确认发送，指纹也不证明上游缓存仍存在
 

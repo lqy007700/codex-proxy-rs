@@ -287,7 +287,7 @@ Client Key 鉴权完成后，API adapter 从有界请求头识别客户端，Cor
   该恢复链独立于其他恢复路径的 `maxAccountRotations`，该值为 0 也不阻止业务换号和保底；安全重放、续接归属、取消、deadline 和总路由预算始终有效
   初始账号业务重试无有效上游建议时固定等待 1 秒，其他账号与保底阶段立即重选，不继承前一账号的等待
   同账号重试的有效上游 `Retry-After` 优先于本地等待，不截短或叠加随机等待；Core 按请求冻结的 `maxRetryAfterSeconds` 判断是否接受该等待
-  超限时跳过原账号等待，在既有安全门禁及普通／保底阶段内继续恢复，不重置共享预算；无法恢复时保留上游错误和等待提示
+  超限默认跳过原账号等待。对 Provider 归类的容量拒绝，Core 按请求快照决定直接返回、推进阶段或在初始账号剩余预算内按配置等待，重试次数仍由同一恢复链扣减
   该限制同时覆盖 WS 传输重试和 HTTP 回退，本地退避不受影响；等待仍受取消和请求 deadline 约束
   该退避消耗总路由预算，与 WS 传输恢复、OAuth 刷新及账号额度冷却分开
 - 普通服务故障与 `RetryThenReturnError` 的终态失败按 Client Key、逻辑线程与轮次写入 Redis，后续同轮次请求命中时跳过对应策略的退避和换号重试，直接交回错误；其他恢复策略不受影响
@@ -651,7 +651,7 @@ Continuation 受原请求的调用方、当前 Key 账号范围、Provider 和�
 - OpenAI 按 native → replay owner → replay any 推进，并保留官方 `previous_response_id` 语义；
   已知为 connection-local 的原生续接进入重放阶段时，在选号前返回 `ClientReplayRequired`，不认领或迁移会话绑定。
   正常 native 续接仍由连接池核对原连接及 response ID 是否可用
-- 原生续接的安全容量拒绝超过建议等待上限时，Core 在换号预算内发起 `RotateForClientReplay`。
+- 原生续接的安全容量拒绝超过建议等待上限且策略允许恢复时，Core 在换号预算内发起 `RotateForClientReplay`。
   OpenAI 通过既有选号器迁移会话绑定并释放租约，不发送当前增量输入；客户端收到完整历史重放指令后开启新链。
   无替代账号时保留原失败；API 移除容量等待提示，诊断仍保留原始错误和建议等待
 - 网关持有的 OpenAI 原生续接在原账号排队超时且未发送时，可在冻结的换号预算和策略内即时探测同 Provider 的替代账号。

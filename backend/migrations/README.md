@@ -99,6 +99,8 @@ sha256sum --check --strict .frozen-sha256
 
 `0071_newapi_token_account_bindings.sql` 保存单个 New API Token 的永久绑定，既有部署默认空表，临时指定不会自动转为永久绑定。恢复含此表的业务备份时须使用支持该迁移的版本
 
+`0072_overload_retry.sql` 为运行设置追加过载处理方式与重试间隔，旧数据默认尝试换号，自定义间隔初值为 `[30, 60, 120]` 秒
+
 上游 `v3.60.4` 的 `0053_openai_request_defaults.sql` 与本发行线的 `0053_account_warmup_cron.sql` 编号相同、校验和不同。已有本发行线迁移记录的数据库应继续使用本发行线的镜像
 
 升级前停止写入并制作一致性备份。应用迁移后，旧二进制可能因迁移清单或数据合同拒绝启动，

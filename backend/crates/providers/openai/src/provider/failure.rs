@@ -1741,9 +1741,9 @@ pub(super) const fn provider_error_kind(category: CodexFailureCategory) -> Provi
             ProviderErrorKind::PermissionDenied
         }
         CodexFailureCategory::UsageLimitExhausted => ProviderErrorKind::QuotaExhausted,
-        CodexFailureCategory::RateLimited | CodexFailureCategory::TurnRateLimited => {
-            ProviderErrorKind::RateLimited
-        }
+        CodexFailureCategory::RateLimited
+        | CodexFailureCategory::TurnRateLimited
+        | CodexFailureCategory::ToolRateLimited => ProviderErrorKind::RateLimited,
         CodexFailureCategory::QuotaExhausted | CodexFailureCategory::SpendLimitExceeded => {
             ProviderErrorKind::QuotaExhausted
         }
@@ -1799,6 +1799,7 @@ fn account_failure(failure: &CodexUpstreamFailure) -> Option<CodexAccountFailure
         }
         CodexFailureCategory::ModelUnsupported
         | CodexFailureCategory::TurnRateLimited
+        | CodexFailureCategory::ToolRateLimited
         | CodexFailureCategory::InvalidRequest
         | CodexFailureCategory::GenericBadRequest
         | CodexFailureCategory::PermissionDenied

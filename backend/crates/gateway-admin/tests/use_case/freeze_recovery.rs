@@ -47,6 +47,8 @@ fn runtime_settings(enabled: bool, probe_enabled: bool) -> RuntimeSettings {
             max_waiting_per_account: 0,
             concurrency_wait_timeout_seconds: 30,
             max_retry_after_seconds: 240,
+            overload_wait_action: Some(gateway_core::settings::OverloadWaitAction::SwitchAccount),
+            overload_retry_delays_seconds: Some(vec![30, 60, 120]),
             openai_guardian_reserved_concurrency: 0,
             openai_account_affinity: gateway_core::account::AccountAffinity::Relaxed,
             max_account_rotations: 3,

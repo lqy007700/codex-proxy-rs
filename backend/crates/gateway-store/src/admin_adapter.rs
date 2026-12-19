@@ -105,6 +105,8 @@ impl SettingsStore for AdminSettingsStoreAdapter {
                     "max_waiting_per_account".to_owned(),
                     "concurrency_wait_timeout_seconds".to_owned(),
                     "max_retry_after_seconds".to_owned(),
+                    "overload_wait_action".to_owned(),
+                    "overload_retry_delays_seconds".to_owned(),
                     "openai_guardian_reserved_concurrency".to_owned(),
                     "openai_oauth_guardian_review_model".to_owned(),
                     "openai_request_country".to_owned(),
