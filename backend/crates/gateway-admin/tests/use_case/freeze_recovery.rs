@@ -2,6 +2,7 @@
 
 use gateway_core::engine::probe::AccountProbeTarget;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -248,6 +249,29 @@ impl AccountProbe for SuccessfulProbe {
     }
 }
 
+struct GatedProbe {
+    started: AtomicUsize,
+    completions: tokio::sync::Semaphore,
+}
+
+impl AccountProbe for GatedProbe {
+    fn probe(
+        &self,
+        _: AccountProbeRequest,
+        _: Option<Arc<gateway_core::routing::RuntimeSnapshot>>,
+    ) -> futures::future::BoxFuture<'_, Result<AccountProbeResult, AccountProbeError>> {
+        Box::pin(async {
+            self.started.fetch_add(1, Ordering::Relaxed);
+            self.completions
+                .acquire()
+                .await
+                .expect("probe gate")
+                .forget();
+            Ok(AccountProbeResult { text: Vec::new() })
+        })
+    }
+}
+
 struct FailingProbe;
 
 impl AccountProbe for FailingProbe {
@@ -347,6 +371,47 @@ fn freeze_until(until: DateTime<Utc>) -> BTreeMap<String, AccountFreeze> {
 
 fn freeze_due() -> BTreeMap<String, AccountFreeze> {
     freeze_until(Utc::now() - TimeDelta::seconds(1))
+}
+
+#[tokio::test]
+async fn due_probes_fill_three_slots_and_refill_without_waiting_for_the_batch() {
+    let freeze = freeze_due().remove("acct_test").expect("due freeze");
+    let accounts: Vec<_> = (0..5)
+        .map(|index| {
+            let mut account = account_record("openai");
+            account.id = format!("acct_{index}");
+            account
+        })
+        .collect();
+    let runtime = FreezeRuntimeStore::new(
+        accounts
+            .iter()
+            .map(|account| (account.id.clone(), freeze.clone()))
+            .collect(),
+    );
+    let probe = Arc::new(GatedProbe {
+        started: AtomicUsize::new(0),
+        completions: tokio::sync::Semaphore::new(0),
+    });
+    let (task, store) =
+        recovery_task(runtime_settings(true, true), runtime.clone(), probe.clone()).await;
+    store.set_accounts(accounts);
+
+    // 按名额放行探测，不依赖真实等待时间或账号完成顺序
+    let mut cycle = std::pin::pin!(run_cycle(task.as_ref()));
+    assert!(futures::poll!(&mut cycle).is_pending());
+    assert_eq!(probe.started.load(Ordering::Relaxed), 3);
+    probe.completions.add_permits(1);
+    assert!(futures::poll!(&mut cycle).is_pending());
+    assert_eq!(runtime.cleared().len(), 1);
+    assert_eq!(probe.started.load(Ordering::Relaxed), 4);
+    probe.completions.add_permits(4);
+    cycle.await;
+
+    let mut cleared = runtime.cleared();
+    cleared.sort();
+    assert_eq!(cleared, runtime.freezes.keys().cloned().collect::<Vec<_>>());
+    assert!(runtime.extended().is_empty());
 }
 
 #[tokio::test]

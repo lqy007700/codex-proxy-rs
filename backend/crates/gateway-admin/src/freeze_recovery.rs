@@ -1,6 +1,5 @@
 //! 账号错误保护的到期探测与按冻结快照恢复
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -24,6 +23,8 @@ use crate::use_case::accounts::AccountsService;
 
 /// worker 周期；冷却观测与探测都依赖该节奏
 pub const FREEZE_RECOVERY_INTERVAL: Duration = Duration::from_secs(30);
+// 批量到期时限制同时访问上游的账号数，慢探测不阻塞其他空闲名额
+const RECOVERY_CONCURRENCY: usize = 3;
 pub const FREEZE_RECOVERY_WORKER_OWNER: &str = "account-freeze-recovery";
 pub const WORKER_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 pub const WORKER_MAXIMUM_BACKOFF: Duration = Duration::from_secs(60);
@@ -83,19 +84,18 @@ impl FreezeRecoveryTask {
         Some(policy)
     }
 
-    async fn active_freezes(&self) -> BTreeMap<String, AccountFreeze> {
-        self.deps.runtime.active_freezes().await.unwrap_or_default()
-    }
-
     async fn run_cycle_inner(&self) {
         let Some(policy) = self.freeze_policy().await else {
             return;
         };
-        let freezes = self.active_freezes().await;
-        if freezes.is_empty() {
+        let Ok(freezes) = self.deps.runtime.active_freezes().await else {
             return;
-        }
-        self.recover_due_freezes(&freezes, &policy).await;
+        };
+        futures::stream::iter(freezes)
+            .for_each_concurrent(RECOVERY_CONCURRENCY, |(account_id, freeze)| {
+                self.recover_due_freeze(account_id, freeze, &policy)
+            })
+            .await;
     }
 
     async fn load_account(&self, account_id: &str) -> Option<Option<AccountPageItem>> {
@@ -108,25 +108,24 @@ impl FreezeRecoveryTask {
     }
 
     /// 到达探测时间后才恢复；关闭自动冻结或探测时，已有冻结仍等待原冷却结束
-    async fn recover_due_freezes(
+    async fn recover_due_freeze(
         &self,
-        freezes: &BTreeMap<String, AccountFreeze>,
+        account_id: String,
+        freeze: AccountFreeze,
         policy: &AccountErrorProtection,
     ) {
-        for (account_id, freeze) in freezes {
-            if freeze.until > Utc::now() {
-                continue;
-            }
-            if policy.enabled && policy.probe_enabled && freeze.requires_probe {
-                self.probe_and_recover(account_id, freeze, policy).await;
-            } else if let Err(error) = self
-                .deps
-                .runtime
-                .finish_freeze(account_id, freeze, None)
-                .await
-            {
-                warn!(account_id, error = %error, "解除到期冻结失败");
-            }
+        if freeze.until > Utc::now() {
+            return;
+        }
+        if policy.enabled && policy.probe_enabled && freeze.requires_probe {
+            self.probe_and_recover(&account_id, &freeze, policy).await;
+        } else if let Err(error) = self
+            .deps
+            .runtime
+            .finish_freeze(&account_id, &freeze, None)
+            .await
+        {
+            warn!(account_id, error = %error, "解除到期冻结失败");
         }
     }
 
@@ -263,10 +262,11 @@ impl ScheduledTask for FreezeRecoveryTask {
         context: WorkerCycleContext,
     ) -> futures::future::BoxFuture<'_, Result<(), WorkerTaskError>> {
         Box::pin(async move {
-            if context.cancellation().is_cancelled() {
-                return Ok(());
+            tokio::select! {
+                biased;
+                () = context.cancellation().cancelled() => {},
+                () = self.run_cycle_inner() => {},
             }
-            self.run_cycle_inner().await;
             Ok(())
         })
     }
