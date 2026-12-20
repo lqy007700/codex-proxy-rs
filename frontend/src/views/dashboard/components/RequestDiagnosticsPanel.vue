@@ -5,6 +5,7 @@ import { RefreshCw } from '@lucide/vue'
 import { computed } from 'vue'
 import { useRequestDiagnostics } from '../composables/useRequestDiagnostics'
 import DiagnosticsDownloadButton from './DiagnosticsDownloadButton.vue'
+import RequestSchedulingDecision from './RequestSchedulingDecision.vue'
 import RequestTransportFailure from './RequestTransportFailure.vue'
 import UsageDetailCodePanel from './UsageDetailCodePanel.vue'
 
@@ -16,8 +17,10 @@ const spilloverReasons: Record<string, string> = {
   quota_exhausted: '额度耗尽',
   cooldown: '账号冷却中',
   lease_saturated: '并发已满',
+  higher_priority: '存在更高优先级账号',
   pinned_account: '保留原请求的账号归属',
   scheduling_policy: '调度策略限制',
+  selection_invariant: '选号约束',
 }
 const events = computed(() => (trace.value?.events ?? []).map(event => ({
   ...event,
@@ -54,7 +57,9 @@ const events = computed(() => (trace.value?.events ?? []).map(event => ({
       {{ error }}
     </p>
     <template v-else-if="detail">
+      <RequestSchedulingDecision :detail="detail" />
       <div v-if="detail.relatedRequests?.length" class="mb-3 flex flex-wrap gap-2">
+        <span class="self-center text-z-sm text-z-text-secondary">关联请求（不计入本次尝试）</span>
         <ZButton v-for="related in detail.relatedRequests" :key="related.requestId" type="primary" variant="plain" size="small" class="max-w-full" @click="selectedId = related.requestId">
           {{ related.relation === 'recovered_by' ? '查看恢复请求' : '查看先前失败' }} · {{ related.requestId }}
         </ZButton>
@@ -79,7 +84,7 @@ const events = computed(() => (trace.value?.events ?? []).map(event => ({
                   <span v-if="event.stage === 'account.affinity.permanent'" class="mx-2 text-z-text">
                     永久绑定 {{ event.data.targetAccountId }}
                     <template v-if="event.data.accountId !== event.data.targetAccountId">
-                      → {{ event.data.accountId }} · {{ spilloverReasons[String(event.data.reason)] ?? '临时分流' }}
+                      → {{ event.data.accountId }} · {{ spilloverReasons[String(event.data.reason)] ?? '原因无法确认' }}
                     </template>
                   </span>
                   <span v-else class="mx-2 font-mono text-z-text">{{ event.stage }}</span>
