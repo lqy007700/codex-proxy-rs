@@ -135,11 +135,15 @@ fn assert_private_history(body: &Value, metadata: &str, expected: &Value, case: 
     );
 }
 
-fn repaired_input(original: &Value, index: usize) -> Value {
+fn repaired_input(original: &Value, index: usize, other: usize) -> Value {
     let mut expected = original["input"].clone();
     assert_eq!(
         expected[index].as_object_mut().unwrap().remove("id"),
         Some(json!(MISSING))
+    );
+    assert_eq!(
+        expected[other].as_object_mut().unwrap().remove("id"),
+        Some(json!("rs_other"))
     );
     expected
 }
@@ -171,6 +175,9 @@ async fn missing_item_http_recovery_respects_turn_metadata_privacy() {
                 let body = captured_request_body(request);
                 if body["input"][MISSING_INDEX]["id"] == MISSING {
                     ResponseTemplate::new(404).set_body_json(json!({"error":rejected_item()}))
+                } else if body["input"][OTHER_INDEX]["id"] == "rs_other" {
+                    ResponseTemplate::new(404)
+                        .set_body_json(json!({"error":rejected_id("rs_other")}))
                 } else {
                     ResponseTemplate::new(200)
                         .set_body_raw(CAPTURE_COMPLETED_SSE, "text/event-stream")
@@ -202,16 +209,15 @@ async fn missing_item_http_recovery_respects_turn_metadata_privacy() {
             "{case:?}, websocket={websocket}: {result:?}"
         );
         assert_eq!(result.is_ok(), recover, "{case:?}: {result:?}");
-        assert_eq!(cache.writes.load(Ordering::SeqCst), 0);
+        assert_eq!(cache.writes.load(Ordering::SeqCst), usize::from(recover));
         if websocket {
             assert_eq!(requests[0].method.as_str(), "GET");
             assert_private_metadata(requests[0].headers[TURN_METADATA].to_str().unwrap(), case);
         }
-        for (request, expected) in requests
-            .iter()
-            .skip(openings)
-            .zip([body["input"].clone(), repaired_input(&body, MISSING_INDEX)])
-        {
+        for (request, expected) in requests.iter().skip(openings).zip([
+            body["input"].clone(),
+            repaired_input(&body, MISSING_INDEX, OTHER_INDEX),
+        ]) {
             assert_eq!(request.method.as_str(), "POST");
             assert!(request.headers["authorization"] == requests[0].headers["authorization"]);
             assert_eq!(
@@ -232,8 +238,12 @@ async fn missing_item_http_recovery_respects_turn_metadata_privacy() {
 }
 
 fn rejected_item() -> Value {
+    rejected_id(MISSING)
+}
+
+fn rejected_id(id: &str) -> Value {
     json!({"type":"invalid_request_error","param":"input","code":null,
-        "message":format!("Item with id '{MISSING}' not found. Items are not persisted when `store` is set to false. Try again with `store` set to true, or remove this item from your input.")})
+        "message":format!("Item with id '{id}' not found. Items are not persisted when `store` is set to false. Try again with `store` set to true, or remove this item from your input.")})
 }
 
 fn history() -> Value {
@@ -247,15 +257,16 @@ fn history() -> Value {
     body
 }
 
-fn assert_only_missing_id_removed(first: &Value, second: &Value) {
-    assert_eq!(second["input"], repaired_input(first, 1));
+fn assert_only_inline_ids_removed(first: &Value, second: &Value) {
+    assert_eq!(second["input"], repaired_input(first, 1, 8));
     assert_eq!(second["tools"], first["tools"]);
     assert_eq!(second["store"], false);
     assert!(second.get("previous_response_id").is_none());
 }
 
 #[tokio::test]
-async fn missing_item_retries_once_on_the_same_account_without_caching_or_changing_other_items() {
+async fn missing_item_retries_once_without_changing_ciphertext_or_carrying_ids_to_another_account()
+{
     for (fail_again, overloaded) in [(false, false), (true, false), (false, true)] {
         let server = MockServer::start().await;
         let calls = AtomicUsize::new(0);
@@ -284,18 +295,16 @@ async fn missing_item_retries_once_on_the_same_account_without_caching_or_changi
             provider_with_base_url(&accounts, server.uri()),
             cache.clone(),
         );
-        let result = run_history(
-            provider,
-            history_operation(history(), false, false),
-            2,
-            true,
-        )
-        .await;
+        let mut input = history();
+        if fail_again || overloaded {
+            input["thread_id"] = json!("failed-recovery");
+        }
+        let result = run_history(provider, history_operation(input, false, false), 2, true).await;
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests.len(), if overloaded { 3 } else { 2 }, "{result:?}");
         assert_eq!(result.is_ok(), !fail_again);
         assert!(requests[0].headers["authorization"] == requests[1].headers["authorization"]);
-        assert_only_missing_id_removed(
+        assert_only_inline_ids_removed(
             &captured_request_body(&requests[0]),
             &captured_request_body(&requests[1]),
         );
@@ -308,6 +317,124 @@ async fn missing_item_retries_once_on_the_same_account_without_caching_or_changi
             );
         }
         assert_eq!(cache.writes.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn inline_cache_only_remembers_confirmed_ids_within_the_callers_thread() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(|request: &wiremock::Request| {
+            let body = captured_request_body(request);
+            for index in [MISSING_INDEX, OTHER_INDEX] {
+                if let Some(id) = body["input"][index]["id"].as_str() {
+                    return ResponseTemplate::new(404)
+                        .set_body_json(json!({"error":rejected_id(id)}));
+                }
+            }
+            ResponseTemplate::new(200).set_body_raw(CAPTURE_COMPLETED_SSE, "text/event-stream")
+        })
+        .mount(&server)
+        .await;
+    let accounts = Arc::new(MemoryAccountStore::default());
+    create_account(&accounts, "acct_provider_contract").await;
+    let cache = Arc::new(HistoryCache::default());
+    let provider = with_cache(
+        provider_with_base_url(&accounts, server.uri()),
+        cache.clone(),
+    );
+    for (key, thread) in [
+        ("key_a", "thread-a"),
+        ("key_a", "thread-a"),
+        ("key_a", "thread-a"),
+        ("key_a", "thread-b"),
+        ("key_b", "thread-a"),
+    ] {
+        let mut body = metadata_history();
+        body["thread_id"] = json!(thread);
+        body["session_id"] = json!(thread);
+        start_history(
+            provider.clone(),
+            history_operation(body, false, false),
+            1,
+            true,
+            key,
+        )
+        .await
+        .unwrap()
+        .collect_uncommitted()
+        .await
+        .unwrap();
+    }
+    let requests = server.received_requests().await.unwrap();
+    let original = metadata_history();
+    let repaired = repaired_input(&original, MISSING_INDEX, OTHER_INDEX);
+    let mut one_known = original["input"].clone();
+    one_known[MISSING_INDEX]
+        .as_object_mut()
+        .unwrap()
+        .remove("id");
+    // 第二轮仍保留未被点名的 ID，直到它也被拒绝并成功恢复
+    let inputs = requests
+        .iter()
+        .map(|req| captured_request_body(req)["input"].take())
+        .collect::<Vec<_>>();
+    let full = &original["input"];
+    assert_eq!(
+        inputs.iter().collect::<Vec<_>>(),
+        [
+            full, &repaired, &one_known, &repaired, &repaired, full, &repaired, full, &repaired
+        ]
+    );
+    assert_eq!(cache.writes.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
+async fn missing_item_recovers_single_and_long_histories_in_one_retry() {
+    for count in [1, 10, 100] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(|request: &wiremock::Request| {
+                let body = captured_request_body(request);
+                if let Some(id) = body["input"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find_map(|item| item["id"].as_str())
+                {
+                    return ResponseTemplate::new(404)
+                        .set_body_json(json!({"error":rejected_id(id)}));
+                }
+                ResponseTemplate::new(200).set_body_raw(CAPTURE_COMPLETED_SSE, "text/event-stream")
+            })
+            .mount(&server)
+            .await;
+        let accounts = Arc::new(MemoryAccountStore::default());
+        create_account(&accounts, "acct_provider_contract").await;
+        let mut body = mixed_history();
+        let input = body["input"].as_array_mut().unwrap();
+        input.truncate(1);
+        for index in 0..count {
+            input.push(json!({"type":"reasoning","id":format!("rs_{index}"),"summary":[{"type":"summary_text","text":format!("summary {index}")}]}));
+        }
+        run_history(
+            provider_with_base_url(&accounts, server.uri()),
+            history_operation(body, false, false),
+            1,
+            true,
+        )
+        .await
+        .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        let mut expected = captured_request_body(&requests[0]);
+        for item in &mut expected["input"].as_array_mut().unwrap()[1..] {
+            assert!(item.as_object_mut().unwrap().remove("id").is_some());
+        }
+        assert_eq!(
+            captured_request_body(&requests[1])["input"],
+            expected["input"]
+        );
     }
 }
 
@@ -383,10 +510,10 @@ async fn websocket_metadata_allows_id_recovery_but_text_or_tool_output_closes_it
         let frames = frames.lock().unwrap();
         assert_eq!(frames.len(), if visible { 1 } else { 2 }, "{result:?}");
         assert_eq!(result.is_ok(), !visible, "{result:?}");
-        for ((frame, headers), expected) in frames
-            .iter()
-            .zip([body["input"].clone(), repaired_input(&body, MISSING_INDEX)])
-        {
+        for ((frame, headers), expected) in frames.iter().zip([
+            body["input"].clone(),
+            repaired_input(&body, MISSING_INDEX, OTHER_INDEX),
+        ]) {
             assert!(headers["authorization"] == frames[0].1["authorization"]);
             assert_eq!(headers[TURN_METADATA], frames[0].1[TURN_METADATA]);
             assert_private_history(

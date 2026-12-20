@@ -43,6 +43,7 @@ pub(super) struct HistoryAttempt {
     session_reset_scope: Option<SessionResetScope>,
     session_reset_cache_scope: Option<ProviderSessionAffinityKey>,
     active_session_epoch: u64,
+    pending_inline_commit: Option<(ProviderSessionAffinityKey, [u8; 32])>,
     pending_history_commit: bool,
     pending_session_commit: bool,
     ttl: Duration,
@@ -237,6 +238,44 @@ fn missing_reasoning_id(error: &ProviderError) -> Option<[u8; 32]> {
     (detail["param"] == "input").then(|| Sha256::digest(id).into())
 }
 
+async fn cached_exclusions(
+    context: &AttemptContext,
+    cache: &dyn ProviderHistoryExclusionPort,
+    scope: &ProviderSessionAffinityKey,
+    candidates: &BTreeSet<String>,
+    ttl: Duration,
+) -> Result<BTreeSet<String>, ProviderError> {
+    let result = tokio::select! {
+        biased;
+        () = context.cancellation().cancelled() => return Err(provider_error(ProviderErrorKind::Cancelled, UpstreamSendState::NotSent)),
+        result = tokio::time::timeout(CACHE_TIMEOUT, cache.matching(scope, candidates, ttl)) => result,
+    };
+    if let Ok(Ok(matching)) = result {
+        return Ok(matching);
+    }
+    context.trace().record_evidence(
+        "provider.history_cache",
+        json!({"operation":"matching", "available":false}),
+    );
+    Ok(BTreeSet::new())
+}
+
+fn remove_inline_ids(
+    request: &mut CodexResponsesRequest,
+    indices: impl Iterator<Item = usize>,
+) -> Result<(), ProviderError> {
+    for index in indices {
+        let item = request
+            .body_mut()
+            .get_mut("input")
+            .and_then(|input| input.get_mut(index))
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| unavailable("history_target_changed"))?;
+        item.shift_remove("id");
+    }
+    Ok(())
+}
+
 fn filter(request: &mut CodexResponsesRequest, excluded: &BTreeSet<String>) -> usize {
     let Some(input) = request
         .body_mut()
@@ -418,7 +457,7 @@ impl HistoryAttempt {
         }
         let initial_candidates = candidates(request);
         // 轮次元数据与 input 分开写回，其他改写不能据原始 ID 推断实际出站目标
-        let inline_ids = if portable_enabled && lease.authentication().oauth().is_some() {
+        let mut inline_ids = if portable_enabled && lease.authentication().oauth().is_some() {
             let blocker = if has_outbound_middleware {
                 Some("outbound_middleware")
             } else if context
@@ -546,6 +585,7 @@ impl HistoryAttempt {
             .request_recovery()
             .is_some_and(RequestRecoveryData::is_final_attempt);
         let mut excluded = BTreeSet::new();
+        let mut pending_inline_commit = None;
         let mut pending_history_commit = false;
         let mut pending_session_commit = false;
         let active_session_epoch = if let Some(approved) = approved {
@@ -565,15 +605,6 @@ impl HistoryAttempt {
                 eligibility.session_reset.map_err(unavailable)?;
             } else {
                 eligibility.portable.map_err(unavailable)?;
-            }
-            // 缺失 ID 只对明确拒绝它的目标生效，不写入跨请求的密文排除缓存
-            if let Some(id) = approved.missing_reasoning_id {
-                let item = inline_ids
-                    .get(&id)
-                    .and_then(|index| request.body_mut().get_mut("input")?.get_mut(*index))
-                    .and_then(Value::as_object_mut)
-                    .ok_or_else(|| unavailable("history_target_changed"))?;
-                item.shift_remove("id");
             }
             // 转换归当前逻辑请求，合法换号后仍须沿用；成功缓存仍使用本次目标的作用域
             excluded.clone_from(&approved.fingerprints);
@@ -606,22 +637,46 @@ impl HistoryAttempt {
                     scopes.push(reset_cache_scope);
                 }
                 for scope in scopes {
-                    let result = tokio::select! {
-                        biased;
-                        () = context.cancellation().cancelled() => return Err(provider_error(ProviderErrorKind::Cancelled, UpstreamSendState::NotSent)),
-                        result = tokio::time::timeout(CACHE_TIMEOUT, cache.matching(scope, &initial_candidates, ttl)) => result,
-                    };
-                    match result {
-                        Ok(Ok(matching)) => excluded.extend(matching),
-                        _ => context.trace().record_evidence(
-                            "provider.history_cache",
-                            json!({"operation":"matching", "available":false}),
-                        ),
-                    }
+                    excluded.extend(
+                        cached_exclusions(context, cache, scope, &initial_candidates, ttl).await?,
+                    );
                 }
             }
             epoch
         };
+        // 明文 ID 与密文排除集分开计容，没有稳定会话时只做请求内修复
+        let inline_scope = || {
+            thread.filter(|id| !id.trim().is_empty())?;
+            ProviderSessionAffinityKey::try_new(digest_json(
+                b"codex-history-inline-v1\0",
+                &scope_fields,
+            )?)
+            .ok()
+        };
+        if let Some(id) = approved.and_then(|data| data.missing_reasoning_id) {
+            if !inline_ids.contains_key(&id) {
+                return Err(unavailable("history_target_changed"));
+            }
+            // 上游逐个拒绝旧 ID，唯一一次同账号重试要同时处理可独立回填的明文项
+            pending_inline_commit = inline_scope().map(|scope| (scope, id));
+            remove_inline_ids(request, inline_ids.values().copied())?;
+            inline_ids.clear();
+        } else if !inline_ids.is_empty()
+            && inline_ids.len() <= MAX_HISTORY_EXCLUSIONS
+            && eligibility.portable.is_ok()
+            && let Some(scope) = inline_scope()
+        {
+            let ids = inline_ids.keys().map(hex::encode).collect();
+            let known = cached_exclusions(context, cache, &scope, &ids, ttl).await?;
+            if !known.is_empty() {
+                // 必须在过滤整条密文记录之前按原始下标定位
+                let indices = known.iter().filter_map(|digest| {
+                    let id = <[u8; 32] as hex::FromHex>::from_hex(digest).ok()?;
+                    inline_ids.remove(&id)
+                });
+                remove_inline_ids(request, indices)?;
+            }
+        }
         let removed = if excluded.is_empty() {
             0
         } else {
@@ -664,6 +719,7 @@ impl HistoryAttempt {
             session_reset_scope,
             session_reset_cache_scope,
             active_session_epoch,
+            pending_inline_commit,
             // 末次重建在上次拒绝时已作废旧代次并记录排除集，不重复提交
             pending_history_commit: pending_history_commit && !final_attempt,
             pending_session_commit: pending_session_commit && !final_attempt,
@@ -962,6 +1018,17 @@ impl HistoryAttempt {
                         && wire.data().pointer("/response/id").and_then(Value::as_str).is_some_and(|id| !id.is_empty())
                         && wire.data().pointer("/response/status").and_then(Value::as_str) == Some("completed"));
                 replay_closed |= event.has_client_event() && !event.is_replayable_prelude();
+                // 仅成功终态确认恢复，只记上游点名的 ID，不推断同批其他 ID 也已失效
+                if completed && let Some((scope, id)) = state.pending_inline_commit.take() {
+                    let ids = BTreeSet::from([hex::encode(id)]);
+                    let result = tokio::select! {
+                        biased;
+                        () = context.cancellation().cancelled() => None,
+                        result = tokio::time::timeout(CACHE_TIMEOUT, cache.merge(&scope, &ids, state.ttl)) => Some(result),
+                    };
+                    let stored = matches!(result, Some(Ok(Ok(true))));
+                    context.trace().record_evidence("provider.history_cache", json!({"operation":"merge_inline", "stored":stored, "excludedItems":1}));
+                }
                 if semantic_output || completed {
                     // 即使事件未直接投递客户端，已观察到正文、工具调用或成功终态也不能再次重建
                     state.inline_ids.clear();
