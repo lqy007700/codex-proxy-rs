@@ -30,7 +30,13 @@ fn mapped_snapshot() -> RuntimeSnapshot {
         ),
         (
             account("acct_c"),
-            RuntimeAccount::new(provider.clone(), BTreeSet::new()),
+            RuntimeAccount::new(provider.clone(), BTreeSet::new()).with_model_mappings(
+                serde_json::from_value(serde_json::json!({
+                    "alias": {"target":"target-a","enabled":false},
+                    "target-c": {"target":"target-b","enabled":false}
+                }))
+                .unwrap(),
+            ),
         ),
     ])));
     RuntimeSnapshot::new(
@@ -91,6 +97,21 @@ fn account_mapping_overrides_global_without_chaining_or_splitting_provider_sched
         );
     }
     assert!(candidate.has_scheduling_role(AccountSchedulingRole::Fallback));
+    let direct = snapshot
+        .plan(
+            &PublicModelId::new("target-c").unwrap(),
+            &operation(),
+            snapshot.all_account_scope(),
+            &Default::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        direct.candidates()[0]
+            .upstream_model_for_account(&account("acct_c"))
+            .unwrap()
+            .as_str(),
+        "target-c"
+    );
 }
 
 #[test]

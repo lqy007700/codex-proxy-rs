@@ -1,8 +1,33 @@
+import type { AccountModelMappings } from '@/api'
+import { isEqual } from 'es-toolkit'
 import { accountModelIdError } from './modelAccess'
 
 export interface AccountModelMappingRow {
   requestedModel: string
   upstreamModel: string
+  enabled: boolean
+}
+
+export function accountMappingRows(mappings: AccountModelMappings): AccountModelMappingRow[] {
+  return Object.entries(mappings).map(([requestedModel, value]) => ({
+    requestedModel,
+    upstreamModel: typeof value === 'string'
+      ? value
+      : value.target,
+    enabled: typeof value === 'string',
+  }))
+}
+
+export function changedAccountMappings(rows: AccountModelMappingRow[], original: AccountModelMappings): AccountModelMappings | undefined {
+  const mappings: AccountModelMappings = Object.fromEntries(rows.map(({ requestedModel, upstreamModel, enabled }) => [
+    requestedModel,
+    enabled
+      ? upstreamModel
+      : { target: upstreamModel, enabled: false as const },
+  ]))
+  return isEqual(mappings, original)
+    ? undefined
+    : mappings
 }
 
 export function accountModelMappingsError(rows: AccountModelMappingRow[]): string | undefined {

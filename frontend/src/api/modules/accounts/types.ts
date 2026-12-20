@@ -131,6 +131,8 @@ export interface AccountUsage {
   models: AccountModelUsage[]
 }
 
+export type AccountModelMappings = Record<string, string | { target: string, enabled: false }>
+
 export interface AccountModelAccess {
   mode: 'all' | 'allowlist' | 'denylist'
   models: string[]
@@ -183,7 +185,7 @@ export interface Account {
   weight: number
   schedulingRole: AccountSchedulingRole
   modelAccess: AccountModelAccess
-  modelMappings: Record<string, string>
+  modelMappings: AccountModelMappings
   allowCredits: boolean
   accessTokenExpiresAt: string | null
   accessTokenExpiresAtDisplay: string | null

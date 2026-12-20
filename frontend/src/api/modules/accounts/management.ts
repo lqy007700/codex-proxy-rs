@@ -1,5 +1,5 @@
 import type { RequestOptions } from '../../request'
-import type { Account, AccountIdParam, AccountModelAccess, AccountRefreshResponse, AccountSchedulingRole, FastMode } from './types'
+import type { Account, AccountIdParam, AccountModelAccess, AccountModelMappings, AccountRefreshResponse, AccountSchedulingRole, FastMode } from './types'
 import request from '../../request'
 
 export interface AccountPageMeta {
@@ -66,7 +66,7 @@ interface AccountUpdateParam {
   concurrencyLimit: number | null
   weight: number
   modelAccess?: AccountModelAccess
-  modelMappings?: Record<string, string>
+  modelMappings?: AccountModelMappings
   groupIds: string[]
 }
 
@@ -81,7 +81,7 @@ interface AccountBatchUpdateParam {
   concurrencyLimit?: number | null
   weight?: number
   modelAccess?: AccountModelAccess
-  modelMappings?: Record<string, string>
+  modelMappings?: AccountModelMappings
   groupIds?: string[]
 }
 

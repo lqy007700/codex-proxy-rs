@@ -7,7 +7,7 @@ import { useAsyncAction } from '@/composables/useAsyncAction'
 import { useRequestState } from '@/composables/useRequestState'
 import { notification as ZNotification } from '@/utils/notification'
 import { accountModelAccessError } from '../utils/modelAccess'
-import { accountModelMappingsError } from '../utils/modelMappings'
+import { accountMappingRows, accountModelMappingsError, changedAccountMappings } from '../utils/modelMappings'
 import { concurrencyLimitInput, parseAccountSchedulingForm } from '../utils/schedulingForm'
 import { apiKeyAccountError, emptyApiKeyAccountForm, isOpenAiApiKeyAccount, isOpenAiOAuthAccount, isXaiApiKeyAccount, parseApiKeyConfiguration } from '../utils/upstreamApiKey'
 
@@ -91,7 +91,7 @@ export function useAccountEditor(options: {
       ...account.modelAccess,
       models: [...account.modelAccess.models],
     }
-    modelMappings.value = Object.entries(account.modelMappings ?? {}).map(([requestedModel, upstreamModel]) => ({ requestedModel, upstreamModel }))
+    modelMappings.value = accountMappingRows(account.modelMappings ?? {})
     selectedGroupIds.value = account.groups.map(group => group.id)
     apiKey.value = emptyApiKeyAccountForm()
     oauthTransport.value = 'prefer_websocket'
@@ -136,10 +136,6 @@ export function useAccountEditor(options: {
     await saveAction.run(async () => {
       const name = displayName.value.trim()
       const nameChanged = name !== (account.displayName ?? '')
-      const mappings = Object.fromEntries(modelMappings.value.map(row => [row.requestedModel, row.upstreamModel]))
-      const originalMappings = account.modelMappings ?? {}
-      const mappingsChanged = Object.keys(mappings).length !== Object.keys(originalMappings).length
-        || Object.entries(mappings).some(([source, target]) => originalMappings[source] !== target)
       const settings = {
         accountId: account.id,
         platformIcon: platformIcon.value === (account.platformIcon ?? null)
@@ -160,7 +156,7 @@ export function useAccountEditor(options: {
         concurrencyLimit: scheduling.values.concurrencyLimit,
         weight: scheduling.values.weight,
         modelAccess: modelAccess.value,
-        modelMappings: mappingsChanged ? mappings : undefined,
+        modelMappings: changedAccountMappings(modelMappings.value, account.modelMappings ?? {}),
         groupIds: [
           ...new Set(selectedGroupIds.value),
         ],

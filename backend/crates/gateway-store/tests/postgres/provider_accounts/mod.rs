@@ -4147,9 +4147,11 @@ async fn account_model_mappings_preserve_other_settings_and_survive_reimport_and
         .insert_provider_account(input.clone())
         .await
         .unwrap();
-    let mappings =
-        AccountModelMappings::new(BTreeMap::from([("alias".to_owned(), "target".to_owned())]))
-            .unwrap();
+    let mapping_json = serde_json::json!({
+        "alias": "target",
+        "disabled": {"target":"old-target","enabled":false}
+    });
+    let mappings: AccountModelMappings = serde_json::from_value(mapping_json.clone()).unwrap();
     let store = admin_account_store(&database.pool);
     let context = MutationContext {
         actor: MutationActor::System,
@@ -4178,6 +4180,10 @@ async fn account_model_mappings_preserve_other_settings_and_survive_reimport_and
         .unwrap()
         .unwrap();
     assert_eq!(loaded.summary.model_mappings, mappings);
+    assert_eq!(
+        serde_json::to_value(&loaded.summary.model_mappings).unwrap(),
+        mapping_json
+    );
     assert_eq!(loaded.summary.credential_revision.get(), 1);
     assert_eq!(loaded.summary.weight, input.weight);
     assert_eq!(loaded.summary.concurrency_limit, input.concurrency_limit);
