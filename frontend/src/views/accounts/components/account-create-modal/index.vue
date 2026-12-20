@@ -7,14 +7,12 @@ import { GoogleAntigravity, Openai, Xai } from '@boxicons/vue'
 import { ZButton, ZDialog, ZIconButton, ZSegmented } from '@codex-proxy/ui'
 import { Copy, LayoutGrid, Settings2 } from '@lucide/vue'
 import { computed } from 'vue'
-import AccountPlanBadge from '@/components/account/AccountPlanBadge.vue'
-import ProviderIconGroup from '@/components/ProviderIconGroup.vue'
 import { useCopyText } from '@/composables/useCopyText'
 import { accountCreateProvider, accountProxyError } from '../../utils/accountCreate'
 import { accountModelAccessError } from '../../utils/modelAccess'
 import { parseAccountSchedulingForm } from '../../utils/schedulingForm'
 import AccountApiKeyFields from '../AccountApiKeyFields.vue'
-import AccountIdentityCell from '../AccountIdentityCell.vue'
+import AccountIdentityCard from '../AccountIdentityCard.vue'
 import AccountImportFields from './AccountImportFields.vue'
 import AccountOAuthFields from './AccountOAuthFields.vue'
 import AccountSetupFields from './AccountSetupFields.vue'
@@ -101,38 +99,17 @@ function continueToImport() {
     </template>
 
     <div class="grid gap-4">
-      <div
-        v-if="reauthorizing && account"
-        class="flex flex-wrap items-center justify-between gap-4 rounded-z bg-z-fill-quaternary px-4 py-3.5"
-      >
-        <AccountIdentityCell
-          class="min-w-0 flex-1"
-          :account="account"
-          size="lg"
-        />
-        <div class="flex shrink-0 items-center gap-3">
-          <AccountPlanBadge
-            :plan-type="account.planType"
-            :plan-type-display="account.planTypeDisplay"
-            size="sm"
-          />
-          <ProviderIconGroup
-            :platform-icon="account.platformIcon"
-            :provider="account.provider"
-            :authentication-kind="account.authenticationKind"
-          />
-          <ZIconButton
-            variant="solid"
-            size="small"
-            aria-label="复制账号"
-            :disabled="busy || !accountCopyValue"
-            @click="copyWithToast(accountCopyValue, { successText: '账号已复制' })"
-          >
-            <Copy class="size-3.5" />
-          </ZIconButton>
-        </div>
-      </div>
-
+      <AccountIdentityCard v-if="reauthorizing && account" :account="account">
+        <ZIconButton
+          variant="solid"
+          size="small"
+          aria-label="复制账号"
+          :disabled="busy || !accountCopyValue"
+          @click="copyWithToast(accountCopyValue, { successText: '账号已复制' })"
+        >
+          <Copy class="size-3.5" />
+        </ZIconButton>
+      </AccountIdentityCard>
       <AccountSetupFields
         v-if="view.configuring"
         v-model="form"

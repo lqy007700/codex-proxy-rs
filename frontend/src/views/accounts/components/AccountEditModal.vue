@@ -5,13 +5,11 @@ import type { ApiKeyAccountForm } from '../utils/upstreamApiKey'
 import type { Account, AccountGroupRef, AccountModelAccess } from '@/api'
 
 import { ZButton, ZDialog, ZEmpty, ZFormItem, ZInput, ZSegmented, ZTextarea } from '@codex-proxy/ui'
-import AccountPlanBadge from '@/components/account/AccountPlanBadge.vue'
 import HelpPopover from '@/components/HelpPopover.vue'
 import PlatformIconField from '@/components/PlatformIconField.vue'
-import ProviderIconGroup from '@/components/ProviderIconGroup.vue'
 import { isOpenAiApiKeyAccount, isOpenAiOAuthAccount, isXaiApiKeyAccount } from '../utils/upstreamApiKey'
 import AccountApiKeyFields from './AccountApiKeyFields.vue'
-import AccountIdentityCell from './AccountIdentityCell.vue'
+import AccountIdentityCard from './AccountIdentityCard.vue'
 import AccountModelMappingsField from './AccountModelMappingsField.vue'
 import AccountSettingsFields from './AccountSettingsFields.vue'
 
@@ -60,23 +58,7 @@ const selectedGroupIds = defineModel<string[]>('selectedGroupIds', { required: t
     :close-on-click-modal="!saving" :close-on-press-escape="!saving" @closed="emit('afterLeave')"
   >
     <div v-if="account" class="grid gap-5">
-      <div
-        class="flex flex-wrap items-center justify-between gap-4 rounded-z bg-z-fill-quaternary px-4 py-3.5"
-      >
-        <AccountIdentityCell
-          class="min-w-0 flex-1"
-          :account="account"
-          size="lg"
-        />
-        <div class="flex shrink-0 items-center gap-3">
-          <AccountPlanBadge :authentication-kind="account.authenticationKind" :plan-type="account.planType" :plan-type-display="account.planTypeDisplay" size="sm" />
-          <ProviderIconGroup
-            :platform-icon="account.platformIcon"
-            :provider="account.provider"
-            :authentication-kind="account.authenticationKind"
-          />
-        </div>
-      </div>
+      <AccountIdentityCard :account="account" show-notes />
 
       <PlatformIconField v-model="platformIcon" :disabled="saving" />
       <ZFormItem label="显示名称">

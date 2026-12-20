@@ -589,7 +589,7 @@ const {
       :loading="deletingAccount"
       @confirm="handleDelete"
     >
-      <p class="m-0">
+      <p class="m-0 wrap-anywhere">
         确定要删除
         {{
           pendingDeleteAccount?.email

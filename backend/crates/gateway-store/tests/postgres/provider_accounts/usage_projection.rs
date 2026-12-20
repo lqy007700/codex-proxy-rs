@@ -179,6 +179,8 @@ async fn model_success_rates_preserve_usage_across_source_summary_and_pending_re
         ("health_only_failed", "failed-only", "failed", 502),
         ("health_only_cancelled", "no-sample", "cancelled", 499),
         ("health_only_caller", "no-sample", "failed", 400),
+        ("health_timeout", "mixed", "cancelled", 408),
+        ("health_aborted", "cancelled-only", "cancelled", 499),
     ]
     .into_iter()
     .enumerate()
@@ -243,6 +245,7 @@ async fn model_success_rates_preserve_usage_across_source_summary_and_pending_re
         assert_eq!(mixed.health.success_rate(), Some(50.0));
         assert_eq!(mixed.health.success_requests, 2);
         assert_eq!(mixed.health.failed_requests, 1);
+        assert_eq!(mixed.health.cancelled_requests, 2);
         assert_eq!(mixed.health.caller_error_requests, 1);
         assert_eq!(mixed.health.incomplete_requests, 1);
         let failed = usage
@@ -259,9 +262,17 @@ async fn model_success_rates_preserve_usage_across_source_summary_and_pending_re
             .find(|model| model.model == "no-sample")
             .unwrap();
         assert_eq!(excluded.health.success_rate(), None);
+        let cancelled = usage
+            .models
+            .iter()
+            .find(|model| model.model == "cancelled-only")
+            .unwrap();
+        assert_eq!(cancelled.health.cancelled_requests, 1);
+        assert_eq!(cancelled.health.caller_error_requests, 0);
+        assert_eq!(cancelled.health.success_rate(), None);
     }
     drain_analytics(&database.pool).await;
-    // 模拟升级前已投影的取消 499 计数，查询必须按终态忽略，不能要求重建历史桶
+    // 旧桶可能将取消的 4xx 计入调用方错误，查询必须按终态忽略，不能要求重建历史桶
     for table in ["request_analytics_15m", "request_analytics_1h"] {
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "update {table} set counts=jsonb_set(counts,'{{caller_error_count}}',counts->'cancelled_count') where collection='account_model' and dimensions[1]='acct_health' and outcome='cancelled'"
@@ -290,6 +301,27 @@ async fn model_success_rates_preserve_usage_across_source_summary_and_pending_re
                 .unwrap()
                 .health
         );
+    }
+
+    // 清理取消请求不能扣掉真正的调用方错误，也不能在全取消模型上扣出负数
+    sqlx::query("delete from model_requests where id in ('health_timeout','health_aborted')")
+        .execute(&database.pool)
+        .await
+        .unwrap();
+    let cleaned = store.load_account_usage_by_windows(&windows).await.unwrap();
+    let rolling = store
+        .load_account_usage(windows[0].range, &["acct_health".to_owned()])
+        .await
+        .unwrap();
+    assert_eq!(rolling.len(), 1);
+    assert_eq!(cleaned.len(), windows.len());
+    for usage in cleaned.iter().map(|result| &result.usage).chain(&rolling) {
+        let models = &usage.models;
+        assert!(!models.iter().any(|model| model.model == "cancelled-only"));
+        let mixed = models.iter().find(|model| model.model == "mixed").unwrap();
+        assert_eq!(mixed.health.cancelled_requests, 1);
+        assert_eq!(mixed.health.caller_error_requests, 1);
+        assert_eq!(mixed.health.success_rate(), Some(50.0));
     }
 
     // 待投影的成功变失败必须撤销费用与最近使用时间，失败变成功则补入当前源版本

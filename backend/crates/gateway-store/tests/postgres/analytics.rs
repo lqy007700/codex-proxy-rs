@@ -130,6 +130,52 @@ async fn provider_counts_match_for_rollups_boundaries_and_filtered_facts() {
 }
 
 #[tokio::test]
+async fn diagnostic_latency_truncates_fractional_milliseconds_and_preserves_missing_samples() {
+    let Some(database) = TestDatabase::create("analytics_diagnostic_latency").await else {
+        return;
+    };
+    let start = DateTime::parse_from_rfc3339("2026-09-01T10:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    for (id, minute, latency) in [
+        ("latency_zero", 5, Some(0_i64)),
+        ("latency_odd", 20, Some(101)),
+        ("latency_missing", 35, None),
+    ] {
+        seed(&database.pool, id, start + TimeDelta::minutes(minute), &[]).await;
+        sqlx::query("update model_requests set request_observation_json=jsonb_set(request_observation_json,'{timings,local}',jsonb_strip_nulls(jsonb_build_object('latencyMs',$2::bigint))) where id=$1")
+            .bind(id).bind(latency).execute(&database.pool).await.unwrap();
+    }
+    drain_analytics(&database.pool).await;
+    let repo = observability_repository(&database.pool);
+    // 整桶与边界查询均只对有耗时的样本求均值，0 毫秒不能视为缺失
+    for (from, to, expected) in [
+        (0, 60, Some(50)),
+        (4, 36, Some(50)),
+        (0, 15, Some(0)),
+        (30, 45, None),
+    ] {
+        let range = ObservabilityRange::new(
+            start + TimeDelta::minutes(from),
+            start + TimeDelta::minutes(to),
+        )
+        .unwrap();
+        let diagnostics = repo
+            .usage_diagnostics(
+                range,
+                Default::default(),
+                DiagnosticDimension::Provider,
+                100,
+            )
+            .await
+            .unwrap();
+        assert_eq!(diagnostics.items.len(), 1);
+        assert_eq!(diagnostics.items[0].average_latency_ms, expected);
+    }
+    database.close().await;
+}
+
+#[tokio::test]
 async fn health_counters_match_for_rollups_and_facts_without_counting_recovery_or_cancelled_499() {
     let Some(database) = TestDatabase::create("analytics_health_counters").await else {
         return;

@@ -483,9 +483,7 @@ impl<'a> AnalyticsSnapshot<'a> {
                 failure_count: metrics.failure_count,
                 attempt_count: state.count("attempt_count"),
                 total_tokens: metrics.total_tokens,
-                average_latency_ms: (metrics.latency_count > 0).then(|| {
-                    (metrics.latency_sum_ms as f64 / metrics.latency_count as f64).round() as u64
-                }),
+                average_latency_ms: metrics.latency_sum_ms.checked_div(metrics.latency_count),
                 latency_p95_ms: state
                     .percentile("latency_ms", 0.95)
                     .map(|value| value.round() as u64),

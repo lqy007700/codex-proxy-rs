@@ -97,16 +97,16 @@ const avatarToneClass = computed(() => {
       <template v-else>{{ initial }}</template>
     </span>
     <div class="min-w-0 flex-1">
-      <div class="flex min-w-0 items-center gap-2">
+      <div class="flex min-w-0 items-center gap-x-2 gap-y-1" :class="{ 'flex-wrap': showPlan }">
         <AccountNotesPopover v-if="compactEmail" :notes="compactEmail" :summary="displayTitle" label="账号邮箱" text-class="text-z font-heavy text-z-text" />
-        <span v-else class="min-w-0 truncate text-z font-heavy text-z-text" :class="{ 'flex-1': !nameOnly }" :title="displayTitle">
+        <span v-else class="min-w-0 truncate text-z font-heavy text-z-text" :class="{ 'flex-[1_1_8rem]': showPlan, 'flex-1': !showPlan && !nameOnly }" :title="displayTitle">
           {{ displayTitle }}
         </span>
         <AccountFallbackIndicator v-if="account.schedulingRole === 'fallback'" />
         <span
           v-if="metaPosition === 'title' && (showPlan || $slots.meta)"
-          class="inline-flex shrink-0 items-center justify-end"
-          :class="metaGapClass"
+          class="inline-flex items-center justify-end"
+          :class="[metaGapClass, { 'shrink-0': !showPlan, 'min-w-0 max-w-full flex-wrap': showPlan }]"
         >
           <slot name="meta" />
           <AccountPlanBadge v-if="showPlan" :authentication-kind="account.authenticationKind" :plan-type="account.planType" :plan-type-display="account.planTypeDisplay" :size="metaSize" />
