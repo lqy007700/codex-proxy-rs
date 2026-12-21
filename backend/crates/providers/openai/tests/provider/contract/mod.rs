@@ -1106,8 +1106,8 @@ async fn replay_compatibility_should_not_apply_codex_rules_to_api_key_accounts()
 }
 
 #[tokio::test]
-async fn replay_compatibility_should_strip_invalid_prefixed_inline_item_ids_for_oauth_and_api_key()
-{
+async fn replay_compatibility_should_strip_invalid_inline_item_ids_for_oauth_and_api_key() {
+    let referenced = format!("fc_{}", "r".repeat(123));
     let input = json!([
         {"type":"item_reference","id":"resp_msg_referenced_before"},
         {"type":"message","id":"resp_msg_referenced_before","role":"assistant","content":[{"type":"output_text","text":"referenced before"}]},
@@ -1129,10 +1129,17 @@ async fn replay_compatibility_should_strip_invalid_prefixed_inline_item_ids_for_
         {"type":"custom_tool_call_output","id":"resp_ctco_1","call_id":"call_custom","output":"applied"},
         {"type":"custom_tool_call","id":"ctc_valid","call_id":"call_valid_custom","name":"patch","input":"diff"},
         {"type":"custom_tool_call_output","id":"ctco_valid","call_id":"call_valid_custom","output":"applied"},
-        {"type":"compaction_trigger"}
+        {"type":"compaction_trigger"},
+        {"type":"function_call","id":format!("fc_{}", "a".repeat(61)),"call_id":"call_64","name":"echo","arguments":"{}"},
+        {"type":"function_call","id":format!("fc_{}", "b".repeat(62)),"call_id":"call_65","name":"echo","arguments":"{}"},
+        {"type":"function_call","id":format!("fc_{}", "c".repeat(123)),"call_id":"call_126","name":"echo","arguments":"{}"},
+        {"type":"function_call_output","call_id":"call_126","output":"ok"},
+        {"type":"function_call","id":referenced,"call_id":"call_ref","name":"echo","arguments":"{}"},
+        {"type":"item_reference","id":referenced},
+        {"type":"function_call","id":format!("fc_{}", "e".repeat(123)),"call_id":"call_bound","name":"echo","arguments":"{}","encrypted_function_args":["bound"]}
     ]);
     let mut expected = input.clone();
-    for stripped in [2, 3, 4, 8, 11, 12, 16, 17] {
+    for stripped in [2, 3, 4, 8, 11, 12, 16, 17, 22, 23] {
         expected[stripped]
             .as_object_mut()
             .unwrap()
