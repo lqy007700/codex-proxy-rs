@@ -321,13 +321,16 @@ async fn missing_item_retries_once_without_changing_ciphertext_or_carrying_ids_t
 }
 
 #[tokio::test]
-async fn inline_cache_only_remembers_confirmed_ids_within_the_callers_thread() {
+async fn inline_cache_remembers_recovered_batch_within_the_callers_thread() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(|request: &wiremock::Request| {
             let body = captured_request_body(request);
-            for index in [MISSING_INDEX, OTHER_INDEX] {
-                if let Some(id) = body["input"][index]["id"].as_str() {
+            for item in body["input"].as_array().unwrap() {
+                if item["type"] == "reasoning"
+                    && item["encrypted_content"].is_null()
+                    && let Some(id) = item["id"].as_str()
+                {
                     return ResponseTemplate::new(404)
                         .set_body_json(json!({"error":rejected_id(id)}));
                 }
@@ -343,17 +346,39 @@ async fn inline_cache_only_remembers_confirmed_ids_within_the_callers_thread() {
         provider_with_base_url(&accounts, server.uri()),
         cache.clone(),
     );
-    for (key, thread) in [
-        ("key_a", "thread-a"),
-        ("key_a", "thread-a"),
-        ("key_a", "thread-a"),
-        ("key_a", "thread-b"),
-        ("key_b", "thread-a"),
+
+    let base = metadata_history();
+    let mut with_encrypted = base.clone();
+    with_encrypted["input"].as_array_mut().unwrap().push(json!({
+        "type": "reasoning",
+        "id": "rs_new_encrypted",
+        "encrypted_content": "fresh-ciphertext",
+        "summary": [],
+    }));
+    let mut with_later_plain = with_encrypted.clone();
+    with_later_plain["input"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "type": "reasoning",
+            "id": "rs_later_missing",
+            "encrypted_content": null,
+            "summary": [{"type": "summary_text", "text": "later plain summary"}],
+        }));
+
+    let mut traces = Vec::new();
+    for (key, thread, mut body) in [
+        ("key_a", "thread-a", base.clone()),
+        ("key_a", "thread-a", base.clone()),
+        ("key_a", "thread-a", with_encrypted.clone()),
+        ("key_a", "thread-a", with_later_plain.clone()),
+        ("key_a", "thread-a", with_later_plain.clone()),
+        ("key_a", "thread-b", base.clone()),
+        ("key_b", "thread-a", base.clone()),
     ] {
-        let mut body = metadata_history();
         body["thread_id"] = json!(thread);
         body["session_id"] = json!(thread);
-        start_history(
+        let mut session = start_history(
             provider.clone(),
             history_operation(body, false, false),
             1,
@@ -361,32 +386,223 @@ async fn inline_cache_only_remembers_confirmed_ids_within_the_callers_thread() {
             key,
         )
         .await
-        .unwrap()
-        .collect_uncommitted()
-        .await
         .unwrap();
+        let trace = session.trace();
+        session.collect_uncommitted().await.unwrap();
+        traces.push(trace.snapshot().unwrap());
     }
+
     let requests = server.received_requests().await.unwrap();
-    let original = metadata_history();
-    let repaired = repaired_input(&original, MISSING_INDEX, OTHER_INDEX);
-    let mut one_known = original["input"].clone();
-    one_known[MISSING_INDEX]
+    let full = &base["input"];
+    let repaired = repaired_input(&base, MISSING_INDEX, OTHER_INDEX);
+    let mut encrypted_repaired = repaired_input(&with_encrypted, MISSING_INDEX, OTHER_INDEX);
+    assert_eq!(
+        encrypted_repaired.as_array().unwrap().last().unwrap()["id"],
+        json!("rs_new_encrypted")
+    );
+    let mut later_pre_filtered = repaired_input(&with_later_plain, MISSING_INDEX, OTHER_INDEX);
+    let mut later_all_repaired = later_pre_filtered.clone();
+    later_all_repaired
+        .as_array_mut()
+        .unwrap()
+        .last_mut()
+        .unwrap()
         .as_object_mut()
         .unwrap()
         .remove("id");
-    // 第二轮仍保留未被点名的 ID，直到它也被拒绝并成功恢复
+
+    // 首轮整批缓存后，同线程后续请求不再为同批旧 ID 重复触发 404，同时保留新密文 ID
+    // 后续再混入新的失效明文 ID 时仅需额外恢复一次并增量合并；跨线程和跨调用方继续隔离
     let inputs = requests
         .iter()
         .map(|req| captured_request_body(req)["input"].take())
         .collect::<Vec<_>>();
-    let full = &original["input"];
     assert_eq!(
         inputs.iter().collect::<Vec<_>>(),
         [
-            full, &repaired, &one_known, &repaired, &repaired, full, &repaired, full, &repaired
+            full,
+            &repaired,
+            &repaired,
+            &encrypted_repaired,
+            &later_pre_filtered,
+            &later_all_repaired,
+            &later_all_repaired,
+            full,
+            &repaired,
+            full,
+            &repaired,
         ]
     );
     assert_eq!(cache.writes.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        encrypted_repaired.as_array_mut().unwrap().pop().unwrap()["encrypted_content"],
+        json!("fresh-ciphertext")
+    );
+    assert_eq!(
+        later_pre_filtered.as_array_mut().unwrap().last().unwrap()["id"],
+        json!("rs_later_missing")
+    );
+
+    let find_event = |snapshot: &Value, stage: &str| {
+        snapshot["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["stage"] == stage)
+            .map(|event| &event["data"])
+            .cloned()
+    };
+    assert_eq!(
+        find_event(&traces[0], "provider.request.portable_history"),
+        Some(json!({
+            "removedReasoningItems": 0,
+            "removedInlineReasoningIds": 2,
+            "requestRecovery": true,
+        }))
+    );
+    assert_eq!(
+        find_event(&traces[0], "provider.history_cache"),
+        Some(json!({
+            "operation": "merge_inline",
+            "stored": true,
+            "excludedItems": 2,
+        }))
+    );
+    assert_eq!(
+        find_event(&traces[1], "provider.request.portable_history"),
+        Some(json!({
+            "removedReasoningItems": 0,
+            "removedInlineReasoningIds": 2,
+            "requestRecovery": false,
+        }))
+    );
+    assert_eq!(
+        find_event(&traces[3], "provider.history_cache"),
+        Some(json!({
+            "operation": "merge_inline",
+            "stored": true,
+            "excludedItems": 3,
+        }))
+    );
+}
+
+#[tokio::test]
+async fn inline_cache_falls_back_to_rejected_id_when_batch_exceeds_limit() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(|request: &wiremock::Request| {
+            let body = captured_request_body(request);
+            for item in body["input"].as_array().unwrap() {
+                if item["type"] == "reasoning"
+                    && item["encrypted_content"].is_null()
+                    && let Some(id) = item["id"].as_str()
+                {
+                    return ResponseTemplate::new(404)
+                        .set_body_json(json!({"error":rejected_id(id)}));
+                }
+            }
+            ResponseTemplate::new(200).set_body_raw(CAPTURE_COMPLETED_SSE, "text/event-stream")
+        })
+        .mount(&server)
+        .await;
+    let accounts = Arc::new(MemoryAccountStore::default());
+    create_account(&accounts, "acct_provider_contract").await;
+    let cache = Arc::new(HistoryCache::default());
+    let provider = with_cache(
+        provider_with_base_url(&accounts, server.uri()),
+        cache.clone(),
+    );
+
+    let over_limit = gateway_core::provider_ports::MAX_HISTORY_EXCLUSIONS + 1;
+    let mut large = metadata_history();
+    large["thread_id"] = json!("thread-over-limit");
+    large["session_id"] = json!("thread-over-limit");
+    let input = large["input"].as_array_mut().unwrap();
+    input.truncate(1);
+    input.push(json!({
+        "type": "reasoning",
+        "id": MISSING,
+        "encrypted_content": null,
+        "summary": [{"type": "summary_text", "text": "rejected first"}],
+    }));
+    for index in 1..over_limit {
+        input.push(json!({
+            "type": "reasoning",
+            "id": format!("rs_bulk_{index}"),
+            "encrypted_content": null,
+            "summary": [],
+        }));
+    }
+
+    let mut session = start_history(
+        provider.clone(),
+        history_operation(large, false, false),
+        1,
+        true,
+        "key_over_limit",
+    )
+    .await
+    .unwrap();
+    let trace = session.trace();
+    session.collect_uncommitted().await.unwrap();
+    let snapshot = trace.snapshot().unwrap();
+    let cache_event = snapshot["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["stage"] == "provider.history_cache")
+        .map(|event| &event["data"])
+        .cloned();
+    assert_eq!(
+        cache_event,
+        Some(json!({
+            "operation": "merge_inline",
+            "stored": true,
+            "excludedItems": 1,
+        }))
+    );
+    assert_eq!(cache.writes.load(Ordering::SeqCst), 1);
+    let stored_counts = cache
+        .values
+        .lock()
+        .unwrap()
+        .values()
+        .map(BTreeSet::len)
+        .collect::<Vec<_>>();
+    assert_eq!(stored_counts, vec![1]);
+
+    // 历史缩减回上限内时，降级缓存的点名 ID 仍可预先剥离，其余未缓存 ID 保留到首次拒绝
+    let mut compact = metadata_history();
+    compact["thread_id"] = json!("thread-over-limit");
+    compact["session_id"] = json!("thread-over-limit");
+    start_history(
+        provider,
+        history_operation(compact.clone(), false, false),
+        1,
+        true,
+        "key_over_limit",
+    )
+    .await
+    .unwrap()
+    .collect_uncommitted()
+    .await
+    .unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 4);
+    let mut only_missing_stripped = compact["input"].clone();
+    only_missing_stripped[MISSING_INDEX]
+        .as_object_mut()
+        .unwrap()
+        .remove("id");
+    assert_eq!(
+        captured_request_body(&requests[2])["input"],
+        only_missing_stripped
+    );
+    assert_eq!(
+        captured_request_body(&requests[3])["input"],
+        repaired_input(&compact, MISSING_INDEX, OTHER_INDEX)
+    );
 }
 
 #[tokio::test]

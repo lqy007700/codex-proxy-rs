@@ -43,7 +43,7 @@ pub(super) struct HistoryAttempt {
     session_reset_scope: Option<SessionResetScope>,
     session_reset_cache_scope: Option<ProviderSessionAffinityKey>,
     active_session_epoch: u64,
-    pending_inline_commit: Option<(ProviderSessionAffinityKey, [u8; 32])>,
+    pending_inline_commit: Option<(ProviderSessionAffinityKey, BTreeSet<String>)>,
     pending_history_commit: bool,
     pending_session_commit: bool,
     ttl: Duration,
@@ -653,12 +653,20 @@ impl HistoryAttempt {
             )?)
             .ok()
         };
+        let mut removed_inline_ids = 0;
         if let Some(id) = approved.and_then(|data| data.missing_reasoning_id) {
             if !inline_ids.contains_key(&id) {
                 return Err(unavailable("history_target_changed"));
             }
             // 上游逐个拒绝旧 ID，唯一一次同账号重试要同时处理可独立回填的明文项
-            pending_inline_commit = inline_scope().map(|scope| (scope, id));
+            // 终态成功后整批缓存本轮实际剥离的明文 ID，超出单批上限时降级保留上游点名的 ID
+            let commit_ids = if inline_ids.len() <= MAX_HISTORY_EXCLUSIONS {
+                inline_ids.keys().map(hex::encode).collect()
+            } else {
+                BTreeSet::from([hex::encode(id)])
+            };
+            removed_inline_ids = inline_ids.len();
+            pending_inline_commit = inline_scope().map(|scope| (scope, commit_ids));
             remove_inline_ids(request, inline_ids.values().copied())?;
             inline_ids.clear();
         } else if !inline_ids.is_empty()
@@ -670,11 +678,15 @@ impl HistoryAttempt {
             let known = cached_exclusions(context, cache, &scope, &ids, ttl).await?;
             if !known.is_empty() {
                 // 必须在过滤整条密文记录之前按原始下标定位
-                let indices = known.iter().filter_map(|digest| {
-                    let id = <[u8; 32] as hex::FromHex>::from_hex(digest).ok()?;
-                    inline_ids.remove(&id)
-                });
-                remove_inline_ids(request, indices)?;
+                let indices: Vec<usize> = known
+                    .iter()
+                    .filter_map(|digest| {
+                        let id = <[u8; 32] as hex::FromHex>::from_hex(digest).ok()?;
+                        inline_ids.remove(&id)
+                    })
+                    .collect();
+                removed_inline_ids = indices.len();
+                remove_inline_ids(request, indices.into_iter())?;
             }
         }
         let removed = if excluded.is_empty() {
@@ -686,10 +698,16 @@ impl HistoryAttempt {
             // 后续 attempt 仍从原始输入编码，必须同时重用已批准的排除集和新链边界
             clear_request_turn_state(request);
         }
-        if removed > 0 {
+        if removed > 0 || removed_inline_ids > 0 {
+            let inline_recovery =
+                approved.is_some_and(|recovery| recovery.missing_reasoning_id.is_some());
             context.trace().record_evidence(
                 "provider.request.portable_history",
-                json!({"removedReasoningItems":removed, "requestRecovery":pending_history_commit}),
+                json!({
+                    "removedReasoningItems": removed,
+                    "removedInlineReasoningIds": removed_inline_ids,
+                    "requestRecovery": pending_history_commit || inline_recovery,
+                }),
             );
         }
         if active_session_epoch > 0 {
@@ -1018,16 +1036,16 @@ impl HistoryAttempt {
                         && wire.data().pointer("/response/id").and_then(Value::as_str).is_some_and(|id| !id.is_empty())
                         && wire.data().pointer("/response/status").and_then(Value::as_str) == Some("completed"));
                 replay_closed |= event.has_client_event() && !event.is_replayable_prelude();
-                // 仅成功终态确认恢复，只记上游点名的 ID，不推断同批其他 ID 也已失效
-                if completed && let Some((scope, id)) = state.pending_inline_commit.take() {
-                    let ids = BTreeSet::from([hex::encode(id)]);
+                // 仅成功终态确认恢复，整批缓存本次重试实际移除的明文推理 ID
+                if completed && let Some((scope, ids)) = state.pending_inline_commit.take() {
+                    let excluded_items = ids.len();
                     let result = tokio::select! {
                         biased;
                         () = context.cancellation().cancelled() => None,
                         result = tokio::time::timeout(CACHE_TIMEOUT, cache.merge(&scope, &ids, state.ttl)) => Some(result),
                     };
                     let stored = matches!(result, Some(Ok(Ok(true))));
-                    context.trace().record_evidence("provider.history_cache", json!({"operation":"merge_inline", "stored":stored, "excludedItems":1}));
+                    context.trace().record_evidence("provider.history_cache", json!({"operation":"merge_inline", "stored":stored, "excludedItems":excluded_items}));
                 }
                 if semantic_output || completed {
                     // 即使事件未直接投递客户端，已观察到正文、工具调用或成功终态也不能再次重建
