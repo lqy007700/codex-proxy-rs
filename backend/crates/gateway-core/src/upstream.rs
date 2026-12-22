@@ -4,11 +4,18 @@ use std::{fmt, num::NonZeroU32};
 
 use crate::validation::{IdentifierError, validate_text};
 
+#[derive(Clone, Copy)]
+enum RecoveryStage {
+    Initial,
+    FinalBeforeDelivery,
+    FinalAfterReplayablePrelude,
+}
+
 /// 仅在当前逻辑请求内搬运的 Provider 私有恢复数据，不进入诊断快照或持久化
 #[derive(Clone)]
 pub struct RequestRecoveryData {
     data: std::sync::Arc<dyn std::any::Any + Send + Sync>,
-    final_attempt: bool,
+    stage: RecoveryStage,
 }
 
 impl RequestRecoveryData {
@@ -16,20 +23,31 @@ impl RequestRecoveryData {
     pub fn new<T: Send + Sync + 'static>(data: T) -> Self {
         Self {
             data: std::sync::Arc::new(data),
-            final_attempt: false,
+            stage: RecoveryStage::Initial,
         }
     }
 
     /// 允许同一 Provider 在普通请求恢复后再转换一次，失败后不再重试或换号
     #[must_use]
     pub const fn into_final_attempt(mut self) -> Self {
-        self.final_attempt = true;
+        self.stage = RecoveryStage::FinalBeforeDelivery;
         self
     }
 
     #[must_use]
     pub const fn is_final_attempt(&self) -> bool {
-        self.final_attempt
+        !matches!(self.stage, RecoveryStage::Initial)
+    }
+
+    /// 仅用于上游明确拒绝输入的末次修复，仍受执行副作用与不可重放事件屏障约束
+    #[must_use]
+    pub const fn into_final_attempt_after_prelude(mut self) -> Self {
+        self.stage = RecoveryStage::FinalAfterReplayablePrelude;
+        self
+    }
+
+    pub(crate) const fn allows_committed_prelude(&self) -> bool {
+        matches!(self.stage, RecoveryStage::FinalAfterReplayablePrelude)
     }
 
     #[must_use]

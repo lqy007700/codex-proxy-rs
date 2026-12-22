@@ -1953,7 +1953,7 @@ where
                 // 常规转换仍只允许一次，末次转换不能借用其他 Provider 的恢复状态
                 let within_budget = if data.is_final_attempt() {
                     // SSE 心跳只提交传输头，不代表首批业务事件已经交付
-                    !self.delivery_committed
+                    (!self.delivery_committed || data.allows_committed_prelude())
                         && self.routing_attempts < self.plan.max_attempts().get()
                         && self
                             .request_recovery

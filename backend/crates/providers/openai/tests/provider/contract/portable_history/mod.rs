@@ -42,6 +42,83 @@ fn extended_history() -> Value {
 }
 
 #[tokio::test]
+async fn portable_history_recovers_large_mixed_history_and_preserves_new_ciphertext() {
+    let server = MockServer::start().await;
+    let calls = AtomicUsize::new(0);
+    Mock::given(method("POST"))
+        .respond_with(move |_: &wiremock::Request| {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                encrypted_failure(400)
+            } else {
+                ResponseTemplate::new(200).set_body_raw(CAPTURE_COMPLETED_SSE, "text/event-stream")
+            }
+        })
+        .expect(3)
+        .mount(&server)
+        .await;
+    let accounts = Arc::new(MemoryAccountStore::default());
+    create_account(&accounts, "acct_provider_contract").await;
+    let cache = Arc::new(HistoryCache::default());
+    let provider = with_cache(
+        provider_with_base_url(&accounts, server.uri()),
+        cache.clone(),
+    );
+    let mut input = Vec::new();
+    for i in 0..42 {
+        input.push(json!({"type":"message","role":"user","content":format!("message {i}")}));
+    }
+    for i in 0..8 {
+        input.push(json!({"type":"function_call_output","call_id":format!("orphan_{i}"),"output":format!("output {i}")}));
+    }
+    for i in 0..105 {
+        input.push(json!({"type":"custom_tool_call","id":format!("ct_{i}"),"call_id":format!("custom_{i}"),"name":"editor","input":format!("input {i}")}));
+        input.push(json!({"type":"custom_tool_call_output","call_id":format!("custom_{i}"),"output":format!("result {i}")}));
+    }
+    for i in 0..66 {
+        input.push(json!({"type":"reasoning","id":format!("rs_large_{i}"),"summary":[],"encrypted_content":format!("ciphertext_{i}")}));
+    }
+    for i in 0..5 {
+        input.push(json!({"type":"web_search_call","id":format!("ws_{i}"),"status":"completed"}));
+    }
+    assert_eq!(input.len(), 331);
+    let mut body = json!({"model":"gpt-5.4","store":false,"stream":true,"thread_id":"thread-large-mixed","input":input});
+    run_history(
+        provider.clone(),
+        history_operation(body.clone(), false, false),
+        1,
+        true,
+    )
+    .await
+    .unwrap();
+    let fresh = json!({"type":"reasoning","id":"rs_fresh","summary":[],"encrypted_content":"fresh-ciphertext"});
+    body["input"].as_array_mut().unwrap().push(fresh.clone());
+    run_history(provider, history_operation(body, false, false), 1, true)
+        .await
+        .unwrap();
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 3);
+    // 与首次实际出站比较，隔离协议编码对可选工具 ID 的正常处理
+    let mut expected = captured_request_body(&requests[0])["input"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(expected.len(), 331);
+    expected.retain(|item| item["type"] != "reasoning");
+    assert_eq!(expected.len(), 265);
+    assert_eq!(
+        captured_request_body(&requests[1])["input"],
+        json!(expected)
+    );
+    let mut next_expected = expected;
+    next_expected.push(fresh);
+    assert_eq!(
+        captured_request_body(&requests[2])["input"],
+        json!(next_expected)
+    );
+    assert_eq!(cache.writes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn portable_history_recovers_extended_history_and_keeps_later_turns() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
@@ -905,12 +982,10 @@ async fn portable_history_never_converts_unrelated_errors_or_non_self_contained_
         "disabled",
         "500",
         "409_without_code",
-        "missing_call",
         "only_reasoning",
         "item_reference",
         "implicit_reference",
         "conversation",
-        "missing_output",
         "duplicate_call",
         "invalid_item",
     ] {
@@ -934,10 +1009,6 @@ async fn portable_history_never_converts_unrelated_errors_or_non_self_contained_
         );
         let mut body = mixed_history();
         match case {
-            "missing_call" => body["input"]
-                .as_array_mut()
-                .unwrap()
-                .retain(|item| item["type"] != "function_call"),
             "only_reasoning" => body["input"]
                 .as_array_mut()
                 .unwrap()
@@ -948,7 +1019,6 @@ async fn portable_history_never_converts_unrelated_errors_or_non_self_contained_
                 .push(json!({"type":"item_reference","id":"msg_external"})),
             "implicit_reference" => body["input"].as_array_mut().unwrap().push(json!({"id":"msg_external"})),
             "conversation" => body["conversation"] = json!({"id":"conv_external"}),
-            "missing_output" => body["input"].as_array_mut().unwrap().retain(|item| item["type"] != "function_call_output"),
             "duplicate_call" => body["input"].as_array_mut().unwrap().insert(4, json!({"type":"function_call","call_id":"call_original","name":"lookup","arguments":"{}"})),
             "invalid_item" => body["input"].as_array_mut().unwrap().push(json!(42)),
             _ => (),
@@ -1351,4 +1421,184 @@ async fn portable_history_approved_recovery_keeps_new_chain_boundary_when_input_
             .is_none()
     );
     assert_eq!(cache.writes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn portable_history_final_retry_filters_only_rejected_old_items_and_caches_success() {
+    for (case, rejected, code) in [
+        (
+            "output",
+            json!({"type":"function_call_output","call_id":"old","output":"old result"}),
+            "missing_tool_call",
+        ),
+        (
+            "call",
+            json!({"type":"function_call","call_id":"old","name":"read","arguments":"{}"}),
+            "missing_tool_output",
+        ),
+        (
+            "compaction",
+            json!({"type":"compaction","encrypted_content":"old compacted state"}),
+            "invalid_encrypted_content",
+        ),
+    ] {
+        let server = MockServer::start().await;
+        let calls = AtomicUsize::new(0);
+        Mock::given(method("POST")).respond_with(move |_: &wiremock::Request| {
+            match calls.fetch_add(1, Ordering::SeqCst) {
+                0 => ResponseTemplate::new(200).set_body_raw(concat!(
+                    "event: codex.response.metadata\ndata: {\"type\":\"codex.response.metadata\"}\n\n",
+                    "event: error\ndata: {\"type\":\"error\",\"status\":400,\"error\":{\"code\":\"invalid_encrypted_content\",\"type\":\"invalid_request_error\",\"message\":\"history rejected\"}}\n\n"
+                ),"text/event-stream"),
+                1 => ResponseTemplate::new(400).set_body_json(json!({"error":{"type":"invalid_request_error","code":code,"message":"history rejected"}})),
+                _ => ResponseTemplate::new(200).set_body_raw(CAPTURE_COMPLETED_SSE,"text/event-stream"),
+            }
+        }).expect(5).mount(&server).await;
+        let accounts = Arc::new(MemoryAccountStore::default());
+        create_account(&accounts, "acct_provider_contract").await;
+        let cache = Arc::new(HistoryCache::default());
+        let provider = with_cache(
+            provider_with_base_url(&accounts, server.uri()),
+            cache.clone(),
+        );
+        let mut body = mixed_history();
+        body["thread_id"] = json!("thread-final");
+        let input = body["input"].as_array_mut().unwrap();
+        input.insert(1, rejected);
+        input.push(
+            json!({"type":"function_call_output","call_id":"current","output":"current result"}),
+        );
+        let mut expected = input.clone();
+        expected.retain(|item| item["type"] != "reasoning");
+        for turn in 0..2 {
+            if turn == 1 {
+                body["input"] = json!(expected);
+            }
+            run_history_committed(
+                provider.clone(),
+                history_operation(body.clone(), false, false),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{case}: {err:?}"));
+        }
+        // 同一份旧项在其他线程不命中排除，避免误删另一会话的记录
+        body["thread_id"] = json!("thread-other");
+        run_history_committed(provider, history_operation(body, false, false))
+            .await
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 5);
+        assert_eq!(
+            captured_request_body(&requests[4])["input"],
+            json!(expected)
+        );
+        assert_eq!(
+            captured_request_body(&requests[1])["input"],
+            json!(expected)
+        );
+        expected.remove(1);
+        for request in &requests[2..4] {
+            assert_eq!(
+                captured_request_body(request)["input"],
+                json!(expected),
+                "{case}"
+            );
+        }
+        assert_eq!(cache.writes.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn portable_history_final_retry_is_bounded_and_never_drops_current_tool_results() {
+    for (current, code, attempts) in [
+        (true, "missing_tool_call", 2),
+        (false, "unrelated", 2),
+        (false, "missing_tool_call", 3),
+    ] {
+        let server = MockServer::start().await;
+        let calls = AtomicUsize::new(0);
+        Mock::given(method("POST")).respond_with(move |_: &wiremock::Request| {
+            if calls.fetch_add(1,Ordering::SeqCst)==0 { encrypted_failure(400) } else {
+                ResponseTemplate::new(400).set_body_json(json!({"error":{"type":"invalid_request_error","code":code,"message":"history rejected"}}))
+            }
+        }).expect(attempts).mount(&server).await;
+        let accounts = Arc::new(MemoryAccountStore::default());
+        create_account(&accounts, "acct_provider_contract").await;
+        let cache = Arc::new(HistoryCache::default());
+        let provider = with_cache(
+            provider_with_base_url(&accounts, server.uri()),
+            cache.clone(),
+        );
+        let mut body = mixed_history();
+        let input = body["input"].as_array_mut().unwrap();
+        input.insert(
+            if current { input.len() } else { 1 },
+            json!({"type":"function_call_output","call_id":"orphan","output":"result"}),
+        );
+        assert!(
+            run_history_committed(provider, history_operation(body, false, false))
+                .await
+                .is_err()
+        );
+        assert_eq!(cache.writes.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn portable_history_websocket_metadata_allows_final_retry_until_tool_execution() {
+    for tool_started in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let captured = frames.clone();
+        let server = tokio::spawn(async move {
+            for attempt in 0..3 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = accept_codex_test_websocket(stream).await;
+                let frame = socket.next().await.unwrap().unwrap();
+                let body: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                captured.lock().unwrap().push(body);
+                let mut events = vec![];
+                if attempt == 0 {
+                    events.push(json!({"type":"codex.rate_limits","rate_limits":{"allowed":true}}));
+                    events.push(json!({"type":"codex.response.metadata","headers":{"x-models-etag":"fixture"}}));
+                    events.push(json!({"type":"error","status":400,"error":{"type":"invalid_request_error","code":"invalid_encrypted_content","message":"rejected"}}));
+                } else if attempt == 1 {
+                    if tool_started {
+                        events.push(json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_external","call_id":"call_external","name":"lookup","arguments":"{}"}}));
+                    }
+                    events.push(json!({"type":"error","status":400,"error":{"type":"invalid_request_error","code":"missing_tool_call","message":"rejected"}}));
+                } else {
+                    events.push(json!({"type":"response.completed","response":{"id":"resp_recovered","model":"gpt-5.4","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}));
+                }
+                for event in events {
+                    socket
+                        .send(Message::Text(event.to_string().into()))
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        let accounts = Arc::new(MemoryAccountStore::default());
+        create_account(&accounts, "acct_provider_contract").await;
+        let mut body = mixed_history();
+        body["input"].as_array_mut().unwrap().remove(3);
+        let result = timeout(
+            Duration::from_secs(5),
+            run_history_committed(
+                provider_with_base_url(&accounts, base),
+                history_operation(body, true, false),
+            ),
+        )
+        .await
+        .unwrap();
+        server.abort();
+        let frames = frames.lock().unwrap();
+        assert_eq!(frames.len(), if tool_started { 2 } else { 3 }, "{result:?}");
+        assert_eq!(result.is_ok(), !tool_started, "{result:?}");
+        assert_eq!(frames[1]["input"][2]["type"], "function_call_output");
+        if !tool_started {
+            assert_eq!(frames[2]["input"].as_array().unwrap().len(), 4);
+        }
+    }
 }

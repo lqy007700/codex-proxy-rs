@@ -24,11 +24,28 @@ struct HistoryRecovery {
     require_rebuild_eligibility: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LegacyItem {
+    OrphanOutput,
+    UnansweredCall,
+    Compaction,
+}
+
 struct ReplayEligibility {
+    // 只记录最后一条用户消息之前的历史项，当前轮工具边界不可丢弃
+    legacy: BTreeMap<usize, (LegacyItem, String)>,
     portable: Result<(), &'static str>,
     session_reset: Result<(), &'static str>,
     rebuild: Result<(), &'static str>,
+}
+
+impl ReplayEligibility {
+    fn encrypted(&self) -> Result<(), &'static str> {
+        match self.portable {
+            Err("tool_call_missing" | "tool_output_missing") => self.session_reset,
+            result => result,
+        }
+    }
 }
 
 pub(super) struct HistoryAttempt {
@@ -318,6 +335,7 @@ fn replay_eligibility(
     context: &AttemptContext,
 ) -> ReplayEligibility {
     let both_err = |reason| ReplayEligibility {
+        legacy: BTreeMap::new(),
         portable: Err(reason),
         session_reset: Err(reason),
         rebuild: Err(reason),
@@ -347,6 +365,7 @@ fn replay_eligibility(
             both_err("readable_history_missing")
         } else {
             ReplayEligibility {
+                legacy: BTreeMap::new(),
                 portable: Ok(()),
                 session_reset: Ok(()),
                 rebuild,
@@ -356,10 +375,12 @@ fn replay_eligibility(
     let Some(input) = request.body().get("input").and_then(Value::as_array) else {
         return both_err("readable_history_missing");
     };
-    let mut calls = BTreeSet::new();
+    let mut calls = BTreeMap::new();
+    let mut legacy = BTreeMap::new();
+    let mut last_user = 0;
     let mut tool_error = None;
     let mut message_seen = false;
-    for item in input {
+    for (index, item) in input.iter().enumerate() {
         let Some(object) = item.as_object() else {
             return both_err("invalid_history_item");
         };
@@ -380,25 +401,27 @@ fn replay_eligibility(
         }
         match kind {
             Some("message") | None if item.get("role").and_then(Value::as_str).is_some() => {
-                message_seen |= item.get("content").is_some_and(|content| match content {
+                let readable = item.get("content").is_some_and(|content| match content {
                     Value::String(text) => !text.trim().is_empty(),
                     Value::Array(parts) => !parts.is_empty(),
                     _ => false,
                 });
+                message_seen |= readable;
+                if readable && item["role"] == "user" {
+                    last_user = index;
+                }
             }
             Some("function_call" | "custom_tool_call" | "local_shell_call" | "computer_call") => {
-                if tool_error.is_none() {
-                    match item
-                        .get("call_id")
-                        .and_then(Value::as_str)
-                        .filter(|id| !id.is_empty())
-                    {
-                        None => tool_error = Some("tool_call_id_missing"),
-                        Some(call_id) if !calls.insert(call_id) => {
-                            tool_error = Some("tool_call_id_duplicate");
-                        }
-                        Some(_) => (),
+                match item
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                {
+                    None => tool_error = Some("tool_call_id_missing"),
+                    Some(id) if calls.insert(id, index).is_some() => {
+                        tool_error = Some("tool_call_id_duplicate")
                     }
+                    Some(_) => (),
                 }
             }
             Some(
@@ -406,21 +429,44 @@ fn replay_eligibility(
                 | "custom_tool_call_output"
                 | "local_shell_call_output"
                 | "computer_call_output",
-            ) if tool_error.is_none()
-                && !item
+            ) => {
+                if let Some(id) = item
                     .get("call_id")
                     .and_then(Value::as_str)
-                    .is_some_and(|id| calls.remove(id)) =>
-            {
-                tool_error = Some("tool_call_missing");
+                    .filter(|id| !id.is_empty())
+                {
+                    if calls.remove(id).is_none() {
+                        tool_error.get_or_insert("tool_call_missing");
+                        legacy.insert(index, LegacyItem::OrphanOutput);
+                    }
+                } else {
+                    tool_error = Some("tool_call_id_missing");
+                }
             }
-            // 恢复只移除 reasoning，不丢弃或重建新版工具、压缩和未知扩展项
+            Some("compaction")
+                if item["encrypted_content"]
+                    .as_str()
+                    .is_some_and(|v| !v.is_empty()) =>
+            {
+                legacy.insert(index, LegacyItem::Compaction);
+            }
             _ => (),
         }
     }
-    if tool_error.is_none() && !calls.is_empty() {
-        tool_error = Some("tool_output_missing");
+    for index in calls.into_values() {
+        tool_error.get_or_insert("tool_output_missing");
+        legacy.insert(index, LegacyItem::UnansweredCall);
     }
+    let legacy = legacy
+        .into_iter()
+        .filter(|(index, _)| *index < last_user)
+        .filter_map(|(index, kind)| {
+            Some((
+                index,
+                (kind, digest_json(b"codex-legacy-item-v1\0", &input[index])?),
+            ))
+        })
+        .collect();
     let session_reset = if message_seen {
         Ok(())
     } else {
@@ -431,6 +477,7 @@ fn replay_eligibility(
         None => session_reset,
     };
     ReplayEligibility {
+        legacy,
         portable,
         session_reset,
         rebuild: session_reset.and(rebuild),
@@ -480,8 +527,23 @@ impl HistoryAttempt {
         } else {
             BTreeMap::new()
         };
+        let mut eligibility = replay_eligibility(request, context);
+        // 出站插件可替换最终正文，原请求的工具检查不能证明实际发送内容适合末次重建
+        if has_outbound_middleware {
+            eligibility.rebuild = Err("outbound_middleware");
+        }
+        if !portable_enabled
+            || has_outbound_middleware
+            || eligibility.encrypted().is_err()
+            || context
+                .privacy()
+                .is_some_and(|policy| !policy.only_modifies_turn_metadata())
+        {
+            eligibility.legacy.clear();
+        }
         if !reset_enabled
             && initial_candidates.is_empty()
+            && eligibility.legacy.is_empty()
             && inline_ids.is_empty()
             && context.request_recovery().is_none()
             && request.previous_response_id().is_none()
@@ -558,15 +620,10 @@ impl HistoryAttempt {
         let session_reset_scope = session_reset_cache_scope
             .as_ref()
             .map(|key| session_reset.scope(lease.account_id(), key));
-        let mut eligibility = replay_eligibility(request, context);
-        // 出站插件可替换最终正文，原请求的工具检查不能证明实际发送内容适合末次重建
-        if has_outbound_middleware {
-            eligibility.rebuild = Err("outbound_middleware");
-        }
         if portable_enabled {
             context.trace().record_evidence(
                 "provider.history_prepared",
-                json!({"eligible":eligibility.portable.is_ok(), "reason":eligibility.portable.err(), "candidateItems":initial_candidates.len(), "requestRecovery":context.request_recovery().is_some()}),
+                json!({"eligible":eligibility.encrypted().is_ok(), "reason":eligibility.encrypted().err(), "candidateItems":initial_candidates.len(), "requestRecovery":context.request_recovery().is_some()}),
             );
         }
         let ttl = context
@@ -592,7 +649,19 @@ impl HistoryAttempt {
             if approved.account_id == lease.account_id().as_str() && approved.target != target {
                 return Err(unavailable("history_target_changed"));
             }
-            if final_attempt {
+            if final_attempt && approved.session_epoch.is_none() {
+                if !portable_enabled
+                    || approved.target != target
+                    || approved.account_id != lease.account_id().as_str()
+                    || !eligibility
+                        .legacy
+                        .values()
+                        .any(|(_, id)| approved.fingerprints.contains(id))
+                {
+                    return Err(unavailable("history_target_changed"));
+                }
+                eligibility.encrypted().map_err(unavailable)?;
+            } else if final_attempt {
                 if !reset_enabled || approved.account_id != lease.account_id().as_str() {
                     return Err(unavailable("history_target_changed"));
                 }
@@ -603,6 +672,8 @@ impl HistoryAttempt {
                 }
             } else if reset_enabled && approved.session_epoch.is_some() {
                 eligibility.session_reset.map_err(unavailable)?;
+            } else if approved.missing_reasoning_id.is_none() {
+                eligibility.encrypted().map_err(unavailable)?;
             } else {
                 eligibility.portable.map_err(unavailable)?;
             }
@@ -623,10 +694,18 @@ impl HistoryAttempt {
             let epoch = session_reset_scope
                 .as_ref()
                 .map_or(0, |scope| session_reset.current_epoch(scope));
-            if !initial_candidates.is_empty() && initial_candidates.len() <= MAX_HISTORY_EXCLUSIONS
+            let mut lookup = std::borrow::Cow::Borrowed(&initial_candidates);
+            if thread.is_some_and(|id| !id.trim().is_empty())
+                && !eligibility.legacy.is_empty()
+                && lookup.len() + eligibility.legacy.len() <= MAX_HISTORY_EXCLUSIONS
             {
+                lookup
+                    .to_mut()
+                    .extend(eligibility.legacy.values().map(|(_, id)| id.clone()));
+            }
+            if !lookup.is_empty() && lookup.len() <= MAX_HISTORY_EXCLUSIONS {
                 let mut scopes = Vec::with_capacity(2);
-                if portable_enabled && eligibility.portable.is_ok() {
+                if portable_enabled && eligibility.encrypted().is_ok() {
                     scopes.push(&cache_scope);
                 }
                 if epoch > 0
@@ -637,9 +716,14 @@ impl HistoryAttempt {
                     scopes.push(reset_cache_scope);
                 }
                 for scope in scopes {
-                    excluded.extend(
-                        cached_exclusions(context, cache, scope, &initial_candidates, ttl).await?,
-                    );
+                    let ids = if scope == &cache_scope {
+                        lookup.as_ref()
+                    } else {
+                        &initial_candidates
+                    };
+                    if !ids.is_empty() {
+                        excluded.extend(cached_exclusions(context, cache, scope, ids, ttl).await?);
+                    }
                 }
             }
             epoch
@@ -689,6 +773,35 @@ impl HistoryAttempt {
                 remove_inline_ids(request, indices.into_iter())?;
             }
         }
+        // 先按原始下标移除仍未配对且指纹一致的旧项，已补齐配对的记录不再命中
+        let mut removed_legacy = 0;
+        if !excluded.is_empty()
+            && !eligibility.legacy.is_empty()
+            && let Some(input) = request
+                .body_mut()
+                .get_mut("input")
+                .and_then(Value::as_array_mut)
+        {
+            let mut index = 0;
+            input.retain(|_| {
+                let remove = eligibility
+                    .legacy
+                    .get(&index)
+                    .is_some_and(|(_, id)| excluded.contains(id));
+                index += 1;
+                removed_legacy += usize::from(remove);
+                !remove
+            });
+            eligibility
+                .legacy
+                .retain(|_, (_, id)| !excluded.contains(id));
+            if removed_legacy > 0 {
+                context.trace().record_evidence(
+                    "provider.history_filtered",
+                    json!({"removedLegacyItems":removed_legacy}),
+                );
+            }
+        }
         let removed = if excluded.is_empty() {
             0
         } else {
@@ -698,7 +811,7 @@ impl HistoryAttempt {
             // 后续 attempt 仍从原始输入编码，必须同时重用已批准的排除集和新链边界
             clear_request_turn_state(request);
         }
-        if removed > 0 || removed_inline_ids > 0 {
+        if removed > 0 || removed_inline_ids > 0 || removed_legacy > 0 {
             let inline_recovery =
                 approved.is_some_and(|recovery| recovery.missing_reasoning_id.is_some());
             context.trace().record_evidence(
@@ -738,8 +851,9 @@ impl HistoryAttempt {
             session_reset_cache_scope,
             active_session_epoch,
             pending_inline_commit,
-            // 末次重建在上次拒绝时已作废旧代次并记录排除集，不重复提交
-            pending_history_commit: pending_history_commit && !final_attempt,
+            // 只有末次会话重建已在拒绝时记录排除集，旧项清理仍需在成功后写入
+            pending_history_commit: pending_history_commit
+                && !(final_attempt && pending_session_commit),
             pending_session_commit: pending_session_commit && !final_attempt,
             ttl,
         }))
@@ -758,6 +872,9 @@ impl HistoryAttempt {
         cache: &dyn ProviderHistoryExclusionPort,
     ) -> ProviderError {
         if self.portable_history_enabled {
+            if !replay_closed && let Some(data) = self.legacy_recovery(&error, context) {
+                return error.with_approved_request_recovery(data);
+            }
             if let Some(id) = missing_reasoning_id(&error) {
                 let blocker = if replay_closed {
                     Some("output_delivered")
@@ -814,6 +931,68 @@ impl HistoryAttempt {
         error
     }
 
+    // 仅在同账号已清理密文且再次收到明确的输入拒绝时，才允许丢弃对应类型的旧历史
+    fn legacy_recovery(
+        &self,
+        error: &ProviderError,
+        context: &AttemptContext,
+    ) -> Option<RequestRecoveryData> {
+        let previous = context.request_recovery()?;
+        let approved = previous.downcast_ref::<HistoryRecovery>()?;
+        if previous.is_final_attempt()
+            || approved.session_epoch.is_some()
+            || approved.missing_reasoning_id.is_some()
+            || approved.target != self.recovery.target
+            || approved.account_id != self.recovery.account_id
+            || !self.pending_history_commit
+            || self.eligibility.legacy.is_empty()
+            || error.same_account_retry_blocked()
+            || error.send_state() == UpstreamSendState::Ambiguous
+            || context.cancellation().is_cancelled()
+            || context.deadline().is_elapsed()
+        {
+            return None;
+        }
+        let fields = error.upstream_failure_fields()?;
+        if !matches!(fields.status, Some(400 | 422))
+            || fields.error_type.as_deref() != Some("invalid_request_error")
+        {
+            return None;
+        }
+        let message = fields.message.as_deref().unwrap_or_default();
+        let kind = match fields.code.as_deref() {
+            Some("invalid_encrypted_content") => LegacyItem::Compaction,
+            Some("missing_tool_output" | "no_tool_output") => LegacyItem::UnansweredCall,
+            Some("missing_tool_call" | "no_tool_call") => LegacyItem::OrphanOutput,
+            None | Some("invalid_request_error")
+                if message.starts_with("No tool call found for function call output") =>
+            {
+                LegacyItem::OrphanOutput
+            }
+            None | Some("invalid_request_error")
+                if message.starts_with("No tool output found for function call") =>
+            {
+                LegacyItem::UnansweredCall
+            }
+            _ => return None,
+        };
+        let mut recovery = self.recovery.clone();
+        let before = recovery.fingerprints.len();
+        recovery.fingerprints.extend(
+            self.eligibility
+                .legacy
+                .values()
+                .filter(|(candidate, _)| *candidate == kind)
+                .map(|(_, id)| id.clone()),
+        );
+        let removed = recovery.fingerprints.len() - before;
+        if removed == 0 {
+            return None;
+        }
+        context.trace().record_evidence("provider.history_recovery", json!({"eligible":true,"action":"remove_rejected_legacy_items","excludedItems":removed,"finalAttempt":true}));
+        Some(RequestRecoveryData::new(recovery).into_final_attempt_after_prelude())
+    }
+
     fn map_history_rejection(
         &self,
         error: ProviderError,
@@ -846,7 +1025,7 @@ impl HistoryAttempt {
                 "encrypted_history_requires_full_input",
             );
         }
-        if let Err(reason) = self.eligibility.portable {
+        if let Err(reason) = self.eligibility.encrypted() {
             context.trace().record_evidence(
                 "provider.history_recovery",
                 json!({"eligible":false,"reason":reason}),
@@ -917,9 +1096,13 @@ impl HistoryAttempt {
         cache: &dyn ProviderHistoryExclusionPort,
     ) -> ProviderError {
         let rebuild = rejection == ApiKeySessionResetRejection::RebuildOutcomeUnknown;
-        let final_attempt = context
-            .request_recovery()
-            .is_some_and(RequestRecoveryData::is_final_attempt);
+        // 历史项清理的末次重试没有切换会话代次，失败时不能作废现有会话
+        let final_attempt = context.request_recovery().is_some_and(|data| {
+            data.is_final_attempt()
+                && data
+                    .downcast_ref::<HistoryRecovery>()
+                    .is_some_and(|recovery| recovery.session_epoch.is_some())
+        });
         // 常规会话重置后再次收到明确会话不可用或重建结果未知时，作废该代次并允许在原账号做最后 1 次新会话尝试
         let followup_final_reset = context.request_recovery().is_some()
             && !final_attempt
