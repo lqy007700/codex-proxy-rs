@@ -595,11 +595,10 @@ impl ProviderCooldownPort for RedisCredentialCooldownRepository {
     fn record_protection_failure<'a>(
         &'a self,
         guard: &'a gateway_core::provider_ports::AccountProtectionGuard,
-        policy: &'a gateway_core::account::AccountErrorProtection,
-        matched: &'a [gateway_core::account::AccountProtectionMatch],
+        matched: &'a [gateway_core::account::AccountProtectionGroupMatch],
     ) -> futures::future::BoxFuture<'a, Result<bool, ProviderStoreError>> {
         Box::pin(async move {
-            self.protection_failure(guard, policy, matched)
+            self.protection_failure(guard, matched)
                 .await
                 .map_err(|e| crate::provider_unavailable("record protection failure", e))
         })

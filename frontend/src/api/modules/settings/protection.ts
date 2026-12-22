@@ -14,7 +14,9 @@ export interface ProtectionRule {
   conditions: ProtectionCondition[]
 }
 
-export interface AccountErrorProtection {
+export interface ProtectionGroup {
+  id: string
+  name: string
   enabled: boolean
   rules: ProtectionRule[]
   threshold: number
@@ -22,4 +24,9 @@ export interface AccountErrorProtection {
   durationSeconds: number
   probeEnabled: boolean
   probeModel: string | null
+}
+
+export interface AccountErrorProtection {
+  enabled: boolean
+  groups: ProtectionGroup[]
 }

@@ -70,19 +70,26 @@ fn runtime_settings(enabled: bool, probe_enabled: bool) -> RuntimeSettings {
             audit_retention_days: 90,
             account_error_protection: gateway_core::account::AccountErrorProtection {
                 enabled,
-                probe_enabled,
-                probe_model: Some("gpt-5.5".to_owned()),
-                rules: vec![gateway_core::account::AccountErrorRule {
-                    id: "sample".into(),
-                    name: "示例".into(),
-                    conditions: vec![gateway_core::account::AccountErrorCondition {
-                        field: gateway_core::account::AccountErrorField::Code,
-                        operator: gateway_core::account::AccountErrorOperator::Equals,
-                        values: vec![Some("custom_failure".into())],
-                        ignore_case: false,
+                groups: vec![gateway_core::account::AccountErrorProtectionGroup {
+                    id: "default".into(),
+                    name: "默认策略组".into(),
+                    enabled: true,
+                    probe_enabled,
+                    probe_model: Some("gpt-5.5".to_owned()),
+                    threshold: 12,
+                    window_seconds: 600,
+                    duration_seconds: 7200,
+                    rules: vec![gateway_core::account::AccountErrorRule {
+                        id: "sample".into(),
+                        name: "示例".into(),
+                        conditions: vec![gateway_core::account::AccountErrorCondition {
+                            field: gateway_core::account::AccountErrorField::Code,
+                            operator: gateway_core::account::AccountErrorOperator::Equals,
+                            values: vec![Some("custom_failure".into())],
+                            ignore_case: false,
+                        }],
                     }],
                 }],
-                ..Default::default()
             },
             account_warmup_enabled: false,
             account_warmup_cron: String::new(),
@@ -361,6 +368,8 @@ fn freeze_until(until: DateTime<Utc>) -> BTreeMap<String, AccountFreeze> {
             duration_seconds: None,
             probe_model: None,
             protection_rules: Vec::new(),
+            group_id: None,
+            group_name: None,
             credential_revision: revision(1),
             until,
             generation: "freeze-generation".to_owned(),
@@ -514,4 +523,71 @@ async fn disabled_accounts_are_skipped() {
     assert!(runtime.cleared().is_empty());
     assert!(runtime.extended().is_empty());
     assert!(store.update_commands().is_empty());
+}
+
+#[tokio::test]
+async fn disabled_or_removed_group_releases_due_freeze_without_probing() {
+    let mut freezes = freeze_due();
+    freezes.get_mut("acct_test").unwrap().group_id = Some("group-a".into());
+    freezes.get_mut("acct_test").unwrap().group_name = Some("策略组 A".into());
+
+    // 对应组已停用，保留另一个启用组以满足策略校验
+    let mut settings = runtime_settings(true, true);
+    settings.values.account_error_protection.groups[0].id = "group-a".into();
+    settings.values.account_error_protection.groups[0].enabled = false;
+    let mut other = settings.values.account_error_protection.groups[0].clone();
+    other.id = "group-b".into();
+    other.enabled = true;
+    settings.values.account_error_protection.groups.push(other);
+    let runtime = FreezeRuntimeStore::new(freezes.clone());
+    let (task, _store) =
+        recovery_task(settings, Arc::clone(&runtime), Arc::new(SuccessfulProbe)).await;
+    run_cycle(task.as_ref()).await;
+    assert_eq!(runtime.cleared(), vec!["acct_test".to_owned()]);
+    assert!(runtime.extended().is_empty());
+
+    // 对应组已删除
+    let mut settings = runtime_settings(true, true);
+    settings.values.account_error_protection.groups[0].id = "other-group".into();
+    let runtime = FreezeRuntimeStore::new(freezes.clone());
+    let (task, _store) =
+        recovery_task(settings, Arc::clone(&runtime), Arc::new(SuccessfulProbe)).await;
+    run_cycle(task.as_ref()).await;
+    assert_eq!(runtime.cleared(), vec!["acct_test".to_owned()]);
+    assert!(runtime.extended().is_empty());
+
+    // 对应组关闭了探测
+    let mut settings = runtime_settings(true, true);
+    settings.values.account_error_protection.groups[0].id = "group-a".into();
+    settings.values.account_error_protection.groups[0].probe_enabled = false;
+    let runtime = FreezeRuntimeStore::new(freezes);
+    let (task, _store) =
+        recovery_task(settings, Arc::clone(&runtime), Arc::new(SuccessfulProbe)).await;
+    run_cycle(task.as_ref()).await;
+    assert_eq!(runtime.cleared(), vec!["acct_test".to_owned()]);
+    assert!(runtime.extended().is_empty());
+}
+
+#[tokio::test]
+async fn active_matching_group_uses_snapshot_for_probe_and_postpone() {
+    let mut freezes = freeze_due();
+    let freeze = freezes.get_mut("acct_test").unwrap();
+    freeze.group_id = Some("group-a".into());
+    freeze.duration_seconds = Some(300);
+    freeze.probe_model = Some("snapshot-model".into());
+
+    let mut settings = runtime_settings(true, true);
+    settings.values.account_error_protection.groups[0].id = "group-a".into();
+    let runtime = FreezeRuntimeStore::new(freezes);
+    let (task, _store) =
+        recovery_task(settings, Arc::clone(&runtime), Arc::new(FailingProbe)).await;
+    run_cycle(task.as_ref()).await;
+    assert!(runtime.cleared().is_empty());
+    let extended = runtime.extended();
+    assert_eq!(extended.len(), 1);
+    let remaining = extended[0].1.timestamp_millis() - Utc::now().timestamp_millis();
+    assert!(
+        remaining > 290_000 && remaining <= 300_000,
+        "postponed freeze should use snapshot duration, got {remaining}ms"
+    );
 }

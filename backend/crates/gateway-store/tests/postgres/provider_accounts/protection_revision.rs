@@ -42,10 +42,33 @@ async fn credential_commits_fence_protection_without_clearing_rate_limits() {
         .insert_provider_account(account(id.as_str(), "user-protection-commit"))
         .await
         .unwrap();
-    let policy:AccountErrorProtection=serde_json::from_value(json!({"enabled":true,"rules":[{"id":"arbitrary","name":"配置规则","conditions":[{"field":"code","operator":"equals","values":["custom_failure"],"ignoreCase":false}]}],"threshold":1,"windowSeconds":60,"durationSeconds":60,"probeEnabled":true,"probeModel":null})).unwrap();
+    let policy: AccountErrorProtection = serde_json::from_value(json!({
+        "enabled": true,
+        "groups": [{
+            "id": "group-a",
+            "name": "策略组 A",
+            "enabled": true,
+            "rules": [{"id":"arbitrary","name":"配置规则","conditions":[{"field":"code","operator":"equals","values":["custom_failure"],"ignoreCase":false}]}],
+            "threshold": 1,
+            "windowSeconds": 60,
+            "durationSeconds": 60,
+            "probeEnabled": true,
+            "probeModel": null
+        }]
+    }))
+    .unwrap();
+    let group_matches = policy.matching_groups(gateway_core::account::AccountErrorFacts {
+        provider: "openai",
+        status: None,
+        code: Some("custom_failure"),
+        error_type: None,
+        message: None,
+    });
     let matches = [AccountProtectionMatch {
         id: "arbitrary".into(),
         name: "配置规则".into(),
+        group_id: Some("group-a".into()),
+        group_name: Some("策略组 A".into()),
     }];
     let policy_revision = ConfigRevision::new(1).unwrap();
     cooldowns
@@ -78,7 +101,7 @@ async fn credential_commits_fence_protection_without_clearing_rate_limits() {
             .unwrap();
         assert!(
             cooldowns
-                .record_protection_failure(&guard, &policy, &matches)
+                .record_protection_failure(&guard, &group_matches)
                 .await
                 .unwrap()
         );
@@ -172,7 +195,7 @@ async fn credential_commits_fence_protection_without_clearing_rate_limits() {
         }
         assert!(
             !cooldowns
-                .record_protection_failure(&delayed, &policy, &matches)
+                .record_protection_failure(&delayed, &group_matches)
                 .await
                 .unwrap()
         );

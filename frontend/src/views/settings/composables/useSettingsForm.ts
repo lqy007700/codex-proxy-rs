@@ -11,7 +11,7 @@ import { useAsyncAction } from '@/composables/useAsyncAction'
 import { normalizeRequestLocation, requestLocationError } from '@/utils/location'
 import { notification as ZNotification } from '@/utils/notification'
 import { errorMessage } from '@/utils/operation'
-import { protectionSettingsError, trimProtectionText } from '../components/error-protection/form'
+import { protectionSettingsError, toProtectionDraft, toProtectionPayload } from '../components/error-protection/form'
 import { parseWebsocketPool, routingFields, routingHeaderError, websocketPoolDraft, websocketPoolFields } from '../openaiOverrides'
 
 type RotationStrategy = (typeof rotationOptions)[number]['value']
@@ -75,12 +75,7 @@ export function useSettingsForm() {
 
     accountErrorProtection: {
       enabled: false,
-      rules: [],
-      threshold: 12,
-      windowSeconds: 600,
-      durationSeconds: 7200,
-      probeEnabled: true,
-      probeModel: '',
+      groups: [],
     } as ProtectionDraft,
     accountWarmupEnabled: false,
     accountWarmupCron: [] as string[],
@@ -191,10 +186,7 @@ export function useSettingsForm() {
     form.usageRetentionDays = data.usageRetentionDays
     form.opsEventRetentionDays = data.opsEventRetentionDays
     form.auditRetentionDays = data.auditRetentionDays
-    form.accountErrorProtection = {
-      ...cloneDeep(data.accountErrorProtection),
-      probeModel: data.accountErrorProtection.probeModel ?? '',
-    }
+    form.accountErrorProtection = toProtectionDraft(data.accountErrorProtection)
     form.accountWarmupEnabled = data.accountWarmupEnabled
     form.accountWarmupCron = data.accountWarmupCron
       ? data.accountWarmupCron.split(';')
@@ -477,13 +469,7 @@ export function useSettingsForm() {
         usageRetentionDays,
         opsEventRetentionDays: form.opsEventRetentionDays,
         auditRetentionDays: form.auditRetentionDays,
-        accountErrorProtection: {
-          ...cloneDeep(form.accountErrorProtection),
-          threshold: form.accountErrorProtection.threshold!,
-          windowSeconds: form.accountErrorProtection.windowSeconds!,
-          durationSeconds: form.accountErrorProtection.durationSeconds!,
-          probeModel: trimProtectionText(form.accountErrorProtection.probeModel) || null,
-        },
+        accountErrorProtection: toProtectionPayload(form.accountErrorProtection),
         accountWarmupEnabled: form.accountWarmupEnabled,
         accountWarmupCron: cron,
         accountWarmupModel: warmupModel || null,

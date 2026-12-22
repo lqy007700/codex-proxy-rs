@@ -1227,9 +1227,9 @@ Codex 的 `model_catalog_json` 配置。账号设置保存不等待上游模型�
 连接测试仅验证所选模型在 Provider 测试路径上的请求，其他端点需通过对应请求确认；目录观察时间不改变路由或账号能力判断
 
 账号限流详情在 `quota` 中返回：`rateLimitReason` 为 `upstream_rate_limit`（上游临时限流）、
-`error_protection`（匹配规则触发错误保护）或 `null`。`recoveryProbeRequired` 表示解除冻结是否需要成功探测；
+`error_protection`（匹配策略组触发错误保护）或 `null`。`recoveryProbeRequired` 表示解除冻结是否需要成功探测；
 此时 `rateLimitedUntil` 是最早探测时间，到期后仍保持 `rate_limited`，直到探测成功或手动恢复。
-未要求探测时，该字段表示冷却结束时间。错误保护显示“错误保护”并提供命中规则摘要，上游临时限流显示“限流中”
+未要求探测时，该字段表示冷却结束时间。错误保护显示“错误保护”并提供命中策略组与规则摘要（`protectionRules` 每项包含 `id`、`name` 及可选的 `groupId`、`groupName`），上游临时限流显示“限流中”
 
 `quota.credits` 返回上游点数余额，未提供点数信息时为 `null`。对象包含 `hasCredits`、`unlimited` 和
 `balance`，余额为保留上游精度的十进制字符串，未提供余额时为 `null`，明确的零余额为 `"0"`。
@@ -2631,9 +2631,17 @@ User-Agent 使用 `grok-shell/<版本> (<系统>; <架构>)`，其中 `arm64` �
 
 ### 账号错误保护
 
-账号错误保护（`accountErrorProtection`）默认关闭。启用后，账号级规则按上游错误的 Provider、状态码、错误码、错误类型和错误信息匹配；一条规则内的条件必须全部满足，单个条件可匹配多个候选值。规则命中失败按滑动窗口累计，达到阈值后把账号置为带冷却时间的 `rate_limited` 状态，并可在冷却结束后执行恢复探测。普通请求成功会清除窗口计数，探测失败会按冷却时长顺延，过期探测结果不会覆盖更新的冻结或管理员操作。
+账号错误保护（`accountErrorProtection`）默认关闭，位于“系统设置 → 错误保护”。结构包含顶层开关 `enabled` 与策略组列表 `groups`，启用总开关时至少需要启用一个策略组。
 
-`accountErrorProtection.enabled` 默认 `false`，`rules` 默认空数组；`threshold` 取值 2～1,000，默认 12；`windowSeconds` 取值 60～3,600，默认 600；`durationSeconds` 取值 300～604,800，默认 7,200。`probeEnabled` 控制是否需要探测成功后恢复，`probeModel` 为空时选择账号可用的首个模型。最多 32 条规则，每条最多 8 个条件、每个条件最多 16 个候选值，规则文本与探测模型合计不超过 64 KiB UTF-8。旧版容量冻结配置不会转换，已有冷却时间和保存的账号并发上限保持不变
+每个策略组独立配置 `id`、`name`、`enabled`、`rules`、`threshold`、`windowSeconds`、`durationSeconds`、`probeEnabled` 与 `probeModel`：
+
+- `rules`：每组 1～32 条规则，所有组总计最多 64 条；单条规则包含 1～8 个条件（且至少一个非 `provider` 条件），每个条件支持 1～16 个候选值；所有策略组、规则、候选值与探测模型文本合计不超过 64 KiB UTF-8
+- `threshold`：组内规则命中的失败阈值，取值 1～1,000，默认 12；同一次失败在同组内只累计一次，跨组命中时各启用组独立累计
+- `windowSeconds`：计数有效期，取值 60～3,600 秒，默认 600；每次匹配失败续期，普通请求成功清零未冻结计数
+- `durationSeconds`：冷却时长，取值 300～604,800 秒，默认 7,200；同一次失败同时触发多个策略组时，取冷却时长更长者生效，相同时优先需要恢复探测的组，仍相同时按配置顺序优先
+- `probeEnabled` 与 `probeModel`：控制冷却到期后是否需要探测成功再恢复，探测模型为空时选用账号首个可用模型；探测失败按冻结快照中的冷却时长顺延，停用总开关、对应策略组或关闭该组探测后，到期冻结直接恢复调度
+
+最多配置 16 个策略组，读取旧版单策略 JSON 时会自动按兼容规则转换（空规则转为 `groups: []`，非空规则转为单个启用策略组）；保存始终写入 `groups` 结构
 
 ### 邮件告警
 

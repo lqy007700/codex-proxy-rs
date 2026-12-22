@@ -40,6 +40,8 @@ export interface AccountQuotaCredits {
 export interface AccountProtectionRule {
   id: string
   name: string
+  groupId?: string
+  groupName?: string
 }
 
 export interface AccountQuota {

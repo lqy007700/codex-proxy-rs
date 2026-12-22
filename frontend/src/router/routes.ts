@@ -76,6 +76,11 @@ export const routes: RouteRecordRaw[] = [
             component: () => import('@/views/settings/index.vue'),
           },
           {
+            path: 'protection',
+            name: 'settings-protection',
+            component: () => import('@/views/settings/index.vue'),
+          },
+          {
             path: 'upstream',
             name: 'settings-upstream',
             component: () => import('@/views/settings/index.vue'),

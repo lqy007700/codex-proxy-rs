@@ -12,7 +12,7 @@ import SettingsAlertsSection from './components/alerts/SettingsAlertsSection.vue
 import SettingsBackupSection from './components/backup/SettingsBackupSection.vue'
 import ClientProfileCard from './components/ClientProfileCard.vue'
 import ConcurrencyPolicyCard from './components/ConcurrencyPolicyCard.vue'
-import AccountErrorProtectionCard from './components/error-protection/AccountErrorProtectionCard.vue'
+import SettingsErrorProtectionSection from './components/error-protection/SettingsErrorProtectionSection.vue'
 import GuardianReviewCard from './components/GuardianReviewCard.vue'
 import ModelAliasesCard from './components/ModelAliasesCard.vue'
 import OpenAiRoutingCard from './components/OpenAiRoutingCard.vue'
@@ -35,6 +35,7 @@ const route = useRoute()
 const router = useRouter()
 const sectionOptions = [
   { label: '运行设置', value: 'runtime' },
+  { label: '错误保护', value: 'protection' },
   { label: '上游配置', value: 'upstream' },
   { label: '模型定价', value: 'pricing' },
   { label: '安全与访问', value: 'access' },
@@ -43,6 +44,7 @@ const sectionOptions = [
 ]
 const section = computed(() => {
   switch (route.name) {
+    case 'settings-protection': return 'protection'
     case 'settings-upstream': return 'upstream'
     case 'settings-access': return 'access'
     case 'settings-pricing': return 'pricing'
@@ -215,7 +217,6 @@ watch(section, (value) => {
             v-model:overload-delays="form.overloadDelays"
             v-model:openai-guardian-reserved-concurrency="openaiGuardianReservedConcurrencyValue"
           />
-          <AccountErrorProtectionCard v-model="form.accountErrorProtection" :disabled="disabled" :show-errors="protectionErrorsVisible" />
           <AccountWarmupCard
             v-model:enabled="form.accountWarmupEnabled"
             v-model:cron="form.accountWarmupCron"
@@ -227,6 +228,14 @@ watch(section, (value) => {
           />
           <RequestHistoryCard v-model="usageRetentionDaysValue" />
         </template>
+
+        <SettingsErrorProtectionSection
+          v-if="visited.has('protection')"
+          v-show="section === 'protection'"
+          v-model="form.accountErrorProtection"
+          :disabled="disabled"
+          :show-errors="protectionErrorsVisible"
+        />
 
         <div v-if="visited.has('upstream')" v-show="section === 'upstream'" class="grid min-w-0 gap-5">
           <TokenRefreshCard v-model:refresh-margin-seconds="refreshMarginSecondsValue" v-model:refresh-concurrency="refreshConcurrencyValue" />

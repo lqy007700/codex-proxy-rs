@@ -257,6 +257,8 @@ async fn account_cooldown_returns_an_instant_and_server_formatted_recovery() {
                 item.protection_rules = vec![gateway_core::account::AccountProtectionMatch {
                     id: "removed-rule".to_owned(),
                     name: "触发时的规则名称".to_owned(),
+                    group_id: None,
+                    group_name: None,
                 }];
             }
             *fixture.account.lock().unwrap() = Some(item);

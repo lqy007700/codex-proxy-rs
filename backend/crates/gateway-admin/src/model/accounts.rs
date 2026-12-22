@@ -110,6 +110,8 @@ pub struct AccountFreeze {
     pub duration_seconds: Option<u64>,
     pub probe_model: Option<String>,
     pub protection_rules: Vec<gateway_core::account::AccountProtectionMatch>,
+    pub group_id: Option<String>,
+    pub group_name: Option<String>,
 }
 
 /// 可选的账号分组成员筛选条件

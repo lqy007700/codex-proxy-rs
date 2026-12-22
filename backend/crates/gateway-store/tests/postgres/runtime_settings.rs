@@ -11,7 +11,21 @@ use gateway_store::postgres::{
 use super::TestDatabase;
 
 fn enabled_protection() -> gateway_core::account::AccountErrorProtection {
-    serde_json::from_value(serde_json::json!({"enabled":true,"rules":[{"id":"custom","name":"自定义错误","conditions":[{"field":"code","operator":"equals","values":["custom_rejection"],"ignoreCase":false}]}],"threshold":12,"windowSeconds":600,"durationSeconds":7200,"probeEnabled":true,"probeModel":null})).unwrap()
+    serde_json::from_value(serde_json::json!({
+        "enabled": true,
+        "groups": [{
+            "id": "group-default",
+            "name": "默认策略组",
+            "enabled": true,
+            "rules": [{"id":"custom","name":"自定义错误","conditions":[{"field":"code","operator":"equals","values":["custom_rejection"],"ignoreCase":false}]}],
+            "threshold": 12,
+            "windowSeconds": 600,
+            "durationSeconds": 7200,
+            "probeEnabled": true,
+            "probeModel": null
+        }]
+    }))
+    .unwrap()
 }
 
 pub(super) fn settings_with_margin(refresh_margin_seconds: u64) -> RuntimeSettingsUpdate {
@@ -435,68 +449,39 @@ fn runtime_settings_reject_invalid_model_mapping() {
 
 #[test]
 fn runtime_settings_reject_out_of_range_error_protection() {
-    for update in [
+    let invalid_policies = [
         {
-            let runtime_settings_base = settings_with_margin(3_600);
-            RuntimeSettingsUpdate {
-                values: gateway_admin::model::settings::RuntimeSettingsValues {
-                    openai_request_settings: None,
-                    openai_websocket_pool: None,
-                    account_error_protection: gateway_core::account::AccountErrorProtection {
-                        threshold: 1,
-                        ..enabled_protection()
-                    },
-                    ..runtime_settings_base.values
-                },
-                ..runtime_settings_base
-            }
+            let mut p = enabled_protection();
+            p.groups[0].threshold = 0;
+            p
         },
         {
-            let runtime_settings_base = settings_with_margin(3_600);
-            RuntimeSettingsUpdate {
-                values: gateway_admin::model::settings::RuntimeSettingsValues {
-                    openai_request_settings: None,
-                    openai_websocket_pool: None,
-                    account_error_protection: gateway_core::account::AccountErrorProtection {
-                        window_seconds: 59,
-                        ..enabled_protection()
-                    },
-                    ..runtime_settings_base.values
-                },
-                ..runtime_settings_base
-            }
+            let mut p = enabled_protection();
+            p.groups[0].window_seconds = 59;
+            p
         },
         {
-            let runtime_settings_base = settings_with_margin(3_600);
-            RuntimeSettingsUpdate {
-                values: gateway_admin::model::settings::RuntimeSettingsValues {
-                    openai_request_settings: None,
-                    openai_websocket_pool: None,
-                    account_error_protection: gateway_core::account::AccountErrorProtection {
-                        duration_seconds: 299,
-                        ..enabled_protection()
-                    },
-                    ..runtime_settings_base.values
-                },
-                ..runtime_settings_base
-            }
+            let mut p = enabled_protection();
+            p.groups[0].duration_seconds = 299;
+            p
         },
         {
-            let runtime_settings_base = settings_with_margin(3_600);
-            RuntimeSettingsUpdate {
-                values: gateway_admin::model::settings::RuntimeSettingsValues {
-                    openai_request_settings: None,
-                    openai_websocket_pool: None,
-                    account_error_protection: gateway_core::account::AccountErrorProtection {
-                        probe_model: Some(" pad ".to_owned()),
-                        ..enabled_protection()
-                    },
-                    ..runtime_settings_base.values
-                },
-                ..runtime_settings_base
-            }
+            let mut p = enabled_protection();
+            p.groups[0].probe_model = Some(" pad ".to_owned());
+            p
         },
-    ] {
+    ];
+    for policy in invalid_policies {
+        let runtime_settings_base = settings_with_margin(3_600);
+        let update = RuntimeSettingsUpdate {
+            values: gateway_admin::model::settings::RuntimeSettingsValues {
+                openai_request_settings: None,
+                openai_websocket_pool: None,
+                account_error_protection: policy,
+                ..runtime_settings_base.values
+            },
+            ..runtime_settings_base
+        };
         assert!(update.validate().is_err());
     }
 }
@@ -814,10 +799,10 @@ async fn request_location_defaults_and_updates_reach_the_runtime_snapshot() {
     let mut update = settings_with_margin(3600);
     update.values.request_location = serde_json::from_value(serde_json::json!({"country":"JP", "region":" Tokyo ", "city":" Tokyo ", "timezone":"Asia/Tokyo"})).unwrap();
     update.values.request_location_enabled = true;
-    update.values.account_error_protection.threshold = 17;
-    update.values.account_error_protection.window_seconds = 900;
-    update.values.account_error_protection.duration_seconds = 3_600;
-    update.values.account_error_protection.probe_model = Some("gpt-5.5".to_owned());
+    update.values.account_error_protection.groups[0].threshold = 17;
+    update.values.account_error_protection.groups[0].window_seconds = 900;
+    update.values.account_error_protection.groups[0].duration_seconds = 3_600;
+    update.values.account_error_protection.groups[0].probe_model = Some("gpt-5.5".to_owned());
     let expected = update.values.request_location.clone().normalized().unwrap();
     let mut disabled = update.clone();
     disabled.values.request_location = expected.clone();
@@ -862,17 +847,12 @@ async fn request_location_defaults_and_updates_reach_the_runtime_snapshot() {
     // 位置开关与自动冻结共用设置写入，切换位置不能覆盖冻结参数
     for saved in [&settings, &disabled_settings] {
         assert!(saved.values.account_error_protection.enabled);
-        assert_eq!(saved.values.account_error_protection.threshold, 17);
-        assert_eq!(saved.values.account_error_protection.window_seconds, 900);
-        assert_eq!(
-            saved.values.account_error_protection.duration_seconds,
-            3_600
-        );
-        assert!(saved.values.account_error_protection.probe_enabled);
-        assert_eq!(
-            saved.values.account_error_protection.probe_model.as_deref(),
-            Some("gpt-5.5")
-        );
+        let group = &saved.values.account_error_protection.groups[0];
+        assert_eq!(group.threshold, 17);
+        assert_eq!(group.window_seconds, 900);
+        assert_eq!(group.duration_seconds, 3_600);
+        assert!(group.probe_enabled);
+        assert_eq!(group.probe_model.as_deref(), Some("gpt-5.5"));
     }
     assert!(disabled_snapshot.config_revision > snapshot.config_revision);
     for invalid in [
@@ -1521,7 +1501,7 @@ async fn protection_revision_tracks_only_policy_changes_and_survives_return_to_p
     let repository = PgRuntimeSettingsRepository::new(database.pool.clone());
     let initial = repository.load_runtime_settings().await.unwrap();
     assert!(!initial.values.account_error_protection.enabled);
-    assert!(initial.values.account_error_protection.rules.is_empty());
+    assert!(initial.values.account_error_protection.groups.is_empty());
     let a = settings_with_margin(300);
     repository.update_runtime_settings(a.clone()).await.unwrap();
     let first = repository.load_runtime_settings().await.unwrap();
@@ -1539,7 +1519,7 @@ async fn protection_revision_tracks_only_policy_changes_and_survives_return_to_p
     );
     assert!(same.config_revision > first.config_revision);
     let mut b = a.clone();
-    b.values.account_error_protection.rules[0].conditions[0].values =
+    b.values.account_error_protection.groups[0].rules[0].conditions[0].values =
         vec![Some("different_code".into())];
     repository.update_runtime_settings(b).await.unwrap();
     repository.update_runtime_settings(a).await.unwrap();

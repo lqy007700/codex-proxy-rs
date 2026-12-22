@@ -233,16 +233,25 @@ async fn error_protection_rules_round_trip_and_invalid_policy_does_not_replace_t
     let mut body = update_body();
     let policy = json!({
         "enabled": true,
-        "rules": [{
-            "id": "custom-rejection", "name": "自定义上游拒绝",
-            "conditions": [
-                {"field": "provider", "operator": "equals", "values": ["openai", "xai"], "ignoreCase": false},
-                {"field": "code", "operator": "equals", "values": ["custom_vendor_rejection", null], "ignoreCase": true},
-                {"field": "message", "operator": "contains", "values": ["please pause"], "ignoreCase": false}
-            ]
-        }],
-        "threshold": 3, "windowSeconds": 120, "durationSeconds": 300,
-        "probeEnabled": false, "probeModel": null
+        "groups": [{
+            "id": "group-default",
+            "name": "默认策略组",
+            "enabled": true,
+            "rules": [{
+                "id": "custom-rejection",
+                "name": "自定义上游拒绝",
+                "conditions": [
+                    {"field": "provider", "operator": "equals", "values": ["openai", "xai"], "ignoreCase": false},
+                    {"field": "code", "operator": "equals", "values": ["custom_vendor_rejection", null], "ignoreCase": true},
+                    {"field": "message", "operator": "contains", "values": ["please pause"], "ignoreCase": false}
+                ]
+            }],
+            "threshold": 3,
+            "windowSeconds": 120,
+            "durationSeconds": 300,
+            "probeEnabled": false,
+            "probeModel": null
+        }]
     });
     body["accountErrorProtection"] = policy.clone();
     let response = app(fixture.state())
@@ -260,16 +269,19 @@ async fn error_protection_rules_round_trip_and_invalid_policy_does_not_replace_t
 
     let mut invalid_policies = Vec::new();
     let mut empty = policy.clone();
-    empty["rules"] = json!([]);
+    empty["groups"][0]["rules"] = json!([]);
     invalid_policies.push(empty);
     let mut provider_only = policy.clone();
-    provider_only["rules"][0]["conditions"] = json!([
+    provider_only["groups"][0]["rules"][0]["conditions"] = json!([
         {"field": "provider", "operator": "equals", "values": ["openai"], "ignoreCase": false}
     ]);
     invalid_policies.push(provider_only);
     let mut empty_contains = policy.clone();
-    empty_contains["rules"][0]["conditions"][2]["values"] = json!(["  "]);
+    empty_contains["groups"][0]["rules"][0]["conditions"][2]["values"] = json!(["  "]);
     invalid_policies.push(empty_contains);
+    let mut no_enabled_group = policy.clone();
+    no_enabled_group["groups"][0]["enabled"] = json!(false);
+    invalid_policies.push(no_enabled_group);
     for invalid in invalid_policies {
         body["accountErrorProtection"] = invalid;
         let response = app(fixture.state())

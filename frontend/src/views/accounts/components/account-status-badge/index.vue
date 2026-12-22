@@ -110,13 +110,20 @@ const presentation = computed(() =>
           {{ presentation.description }}
         </p>
 
-        <div v-if="presentation.protectionRules.length" class="grid gap-1.5">
-          <span class="text-z-xs font-emphasis text-z-text-tertiary">{{ '触发时命中的规则' }}</span>
-          <ul class="m-0 list-none space-y-1 p-0 text-z-text">
-            <li v-for="rule in presentation.protectionRules" :key="rule.id" class="wrap-anywhere">
-              {{ rule.name }}
-            </li>
-          </ul>
+        <div v-if="presentation.protectionRuleGroups.length" class="grid gap-1.5">
+          <span class="text-z-xs font-emphasis text-z-text-tertiary">触发时命中的规则</span>
+          <div class="grid gap-2">
+            <div v-for="group in presentation.protectionRuleGroups" :key="group.key" class="grid gap-1">
+              <span v-if="group.groupName" class="inline-flex w-fit max-w-full items-center rounded-z bg-z-fill-quaternary px-2 py-0.5 text-z-xs font-emphasis text-z-text-secondary wrap-anywhere">
+                {{ group.groupName }}
+              </span>
+              <ul class="m-0 list-none space-y-1 p-0 text-z-text">
+                <li v-for="rule in group.rules" :key="`${group.key}:${rule.id}`" class="wrap-anywhere">
+                  {{ rule.name }}
+                </li>
+              </ul>
+            </div>
+          </div>
         </div>
 
         <div

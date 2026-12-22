@@ -6,7 +6,8 @@ use chrono::{DateTime, Utc};
 use gateway_admin::model::accounts::AccountFreeze;
 use gateway_core::{
     account::{
-        AccountErrorProtection, AccountProtectionMatch, CredentialRevision, ProviderAccountId,
+        AccountErrorProtection, AccountProtectionGroupMatch, AccountProtectionMatch,
+        CredentialRevision, ProviderAccountId,
     },
     provider_ports::{AccountProtectionGuard, ProviderCooldownKind},
     routing::ConfigRevision,
@@ -17,10 +18,14 @@ use std::sync::LazyLock;
 
 const PUBLISH: &str = r#"
 local old = redis.call('HGET', KEYS[1], 'fingerprint')
+local old_enabled = redis.call('HGET', KEYS[1], 'enabled')
 local revision = tonumber(redis.call('HGET', KEYS[1], 'revision') or '0')
 if revision > tonumber(ARGV[2]) then return 0 end
 if old ~= ARGV[1] or revision ~= tonumber(ARGV[2]) then
   redis.call('HSET', KEYS[1], 'fingerprint', ARGV[1], 'generation', ARGV[3])
+end
+if not redis.call('HGET', KEYS[1], 'epoch') or (old_enabled ~= '1' and ARGV[4] == '1') then
+  redis.call('HSET', KEYS[1], 'epoch', ARGV[3])
 end
 redis.call('HSET', KEYS[1], 'revision', ARGV[2], 'enabled', ARGV[4])
 return 1
@@ -67,9 +72,13 @@ end
 local current = tonumber(redis.call('HGET', KEYS[2], 'revision') or '0')
 if current > tonumber(ARGV[1]) then return {} end
 local generation = redis.call('HGET', KEYS[1], 'generation')
-if current ~= tonumber(ARGV[1]) or redis.call('HGET', KEYS[2], 'policy') ~= generation then
+local epoch = redis.call('HGET', KEYS[1], 'epoch') or generation
+if current ~= tonumber(ARGV[1]) or redis.call('HGET', KEYS[2], 'epoch') ~= epoch then
   redis.call('DEL', KEYS[2])
-  redis.call('HSET', KEYS[2], 'revision', ARGV[1], 'policy', generation, 'reset', ARGV[4], 'version', 0)
+  redis.call('HSET', KEYS[2], 'revision', ARGV[1], 'policy', generation, 'epoch', epoch, 'reset', ARGV[4], 'version', 0)
+elseif redis.call('HGET', KEYS[2], 'policy') ~= generation then
+  -- 仅策略配置变更且总开关未重启时只推进 policy 栅栏，保留未变更策略组的计数窗口
+  redis.call('HSET', KEYS[2], 'policy', generation)
 end
 redis.call('EXPIRE', KEYS[2], 691200)
 return {generation, redis.call('HGET', KEYS[2], 'reset'), redis.call('HGET', KEYS[2], 'version')}
@@ -84,19 +93,42 @@ if redis.call('HGET', KEYS[1], 'generation') ~= ARGV[2]
   or redis.call('HGET', KEYS[2], 'policy') ~= ARGV[2]
   or redis.call('HGET', KEYS[2], 'reset') ~= ARGV[3]
   or redis.call('EXISTS', KEYS[3]) == 1 then return 0 end
+local ok, groups = pcall(cjson.decode, ARGV[4])
+if not ok or type(groups) ~= 'table' or #groups == 0 then return 0 end
 local clock = redis.call('TIME')
 local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
-local count = tonumber(redis.call('HGET', KEYS[2], 'count') or '0')
-if tonumber(redis.call('HGET', KEYS[2], 'count_until') or '0') <= now then count = 0 end
-count = count + 1
-redis.call('HSET', KEYS[2], 'count', count, 'count_until', now + tonumber(ARGV[4]) * 1000)
+local winner = nil
+for _, g in ipairs(groups) do
+  local ck = 'gc:' .. g.id
+  local uk = 'gu:' .. g.id
+  local fk = 'gf:' .. g.id
+  local count = tonumber(redis.call('HGET', KEYS[2], ck) or '0')
+  if redis.call('HGET', KEYS[2], fk) ~= g.fp or tonumber(redis.call('HGET', KEYS[2], uk) or '0') <= now then
+    count = 0
+  end
+  count = count + 1
+  redis.call('HSET', KEYS[2], ck, count, uk, now + g.window * 1000, fk, g.fp)
+  if count >= g.threshold then
+    if not winner
+      or g.duration > winner.duration
+      or (g.duration == winner.duration and g.probe and not winner.probe) then
+      winner = g
+    end
+  end
+end
 redis.call('HINCRBY', KEYS[2], 'version', 1)
-if count < tonumber(ARGV[5]) then return 0 end
-local until_ms = now + tonumber(ARGV[6]) * 1000
-redis.call('HSET', KEYS[3], 'revision', ARGV[1], 'until_ms', until_ms, 'kind', ARGV[7], 'generation', ARGV[8], 'duration', ARGV[6], 'model', ARGV[9], 'rules', ARGV[10])
-redis.call('HSET', KEYS[2], 'reset', ARGV[8], 'count', 0)
-redis.call('ZADD', KEYS[4], until_ms, ARGV[11])
-if ARGV[7] ~= 'error_protection_probe' then redis.call('PEXPIRE', KEYS[3], tonumber(ARGV[6]) * 1000 + 60000) end
+if not winner then return 0 end
+local until_ms = now + winner.duration * 1000
+local kind = winner.probe and 'error_protection_probe' or 'error_protection'
+local model = winner.model or ''
+if model == cjson.null then model = '' end
+redis.call('HSET', KEYS[3], 'revision', ARGV[1], 'until_ms', until_ms, 'kind', kind, 'generation', ARGV[5], 'duration', winner.duration, 'model', model, 'rules', cjson.encode(winner.rules), 'group_id', winner.id, 'group_name', winner.name)
+local epoch = redis.call('HGET', KEYS[2], 'epoch') or ARGV[2]
+redis.call('DEL', KEYS[2])
+redis.call('HSET', KEYS[2], 'revision', ARGV[1], 'policy', ARGV[2], 'epoch', epoch, 'reset', ARGV[5], 'version', 0)
+redis.call('EXPIRE', KEYS[2], 691200)
+redis.call('ZADD', KEYS[4], until_ms, ARGV[6])
+if not winner.probe then redis.call('PEXPIRE', KEYS[3], winner.duration * 1000 + 60000) end
 return 1
 "#;
 
@@ -107,8 +139,11 @@ if redis.call('HGET', KEYS[1], 'generation') ~= ARGV[2]
   or redis.call('HGET', KEYS[2], 'reset') ~= ARGV[3]
   or redis.call('HGET', KEYS[2], 'version') ~= ARGV[4]
   or redis.call('EXISTS', KEYS[3]) == 1 then return 0 end
-redis.call('HDEL', KEYS[2], 'count', 'count_until')
-redis.call('HINCRBY', KEYS[2], 'version', 1)
+local next_version = tonumber(ARGV[4]) + 1
+local epoch = redis.call('HGET', KEYS[2], 'epoch') or ARGV[2]
+redis.call('DEL', KEYS[2])
+redis.call('HSET', KEYS[2], 'revision', ARGV[1], 'policy', ARGV[2], 'epoch', epoch, 'reset', ARGV[3], 'version', next_version)
+redis.call('EXPIRE', KEYS[2], 691200)
 return 1
 "#;
 
@@ -148,8 +183,8 @@ const CLEAR: &str = r#"
 local current = math.max(tonumber(redis.call('HGET', KEYS[1], 'revision') or '0'), tonumber(redis.call('HGET', KEYS[2], 'revision') or '0'))
 if current > tonumber(ARGV[1]) then return 0 end
 local removed = redis.call('DEL', KEYS[1])
+redis.call('DEL', KEYS[2])
 redis.call('HSET', KEYS[2], 'revision', ARGV[1], 'reset', ARGV[2], 'version', 0)
-redis.call('HDEL', KEYS[2], 'count', 'count_until')
 redis.call('EXPIRE', KEYS[2], 691200)
 redis.call('ZREM', KEYS[3], ARGV[3])
 return removed
@@ -160,8 +195,8 @@ local current = tonumber(redis.call('HGET', KEYS[2], 'revision') or '0')
 local frozen = tonumber(redis.call('HGET', KEYS[1], 'revision') or '0')
 if current >= tonumber(ARGV[1]) or frozen >= tonumber(ARGV[1]) then return 0 end
 redis.call('DEL', KEYS[1]); redis.call('ZREM', KEYS[3], ARGV[3])
+redis.call('DEL', KEYS[2])
 redis.call('HSET', KEYS[2], 'revision', ARGV[1], 'reset', ARGV[2], 'version', 0)
-redis.call('HDEL', KEYS[2], 'count', 'count_until')
 redis.call('EXPIRE', KEYS[2], 691200)
 return 1
 "#;
@@ -170,8 +205,12 @@ const FINISH: &str = r#"
 if redis.call('HGET', KEYS[1], 'revision') ~= ARGV[1] or redis.call('HGET', KEYS[1], 'generation') ~= ARGV[2] then return 0 end
 if ARGV[3] == '' then
   redis.call('DEL', KEYS[1]); redis.call('ZREM', KEYS[3], ARGV[5])
-  redis.call('HSET', KEYS[2], 'reset', ARGV[4], 'version', 0)
-  redis.call('HDEL', KEYS[2], 'count', 'count_until')
+  local policy = redis.call('HGET', KEYS[2], 'policy')
+  local epoch = redis.call('HGET', KEYS[2], 'epoch')
+  redis.call('DEL', KEYS[2])
+  redis.call('HSET', KEYS[2], 'revision', ARGV[1], 'reset', ARGV[4], 'version', 0)
+  if policy then redis.call('HSET', KEYS[2], 'policy', policy) end
+  if epoch then redis.call('HSET', KEYS[2], 'epoch', epoch) end
   redis.call('EXPIRE', KEYS[2], 691200)
 else
   local until_ms = math.max(tonumber(redis.call('HGET', KEYS[1], 'until_ms')),tonumber(ARGV[3]))
@@ -269,14 +308,39 @@ impl RedisCredentialCooldownRepository {
     pub(super) async fn protection_failure(
         &self,
         guard: &AccountProtectionGuard,
-        policy: &AccountErrorProtection,
-        matched: &[AccountProtectionMatch],
+        matched: &[AccountProtectionGroupMatch],
     ) -> StoreResult<bool> {
-        if !policy.enabled || matched.is_empty() {
+        if matched.is_empty() {
             return Ok(false);
         }
-        let rules = serde_json::to_string(matched)
-            .map_err(|_| super::credential_cooldown::invalid("protection rules"))?;
+        #[derive(serde::Serialize)]
+        struct FailureGroupPayload<'a> {
+            id: &'a str,
+            name: &'a str,
+            fp: &'a str,
+            threshold: u32,
+            window: u64,
+            duration: u64,
+            probe: bool,
+            model: &'a str,
+            rules: &'a [AccountProtectionMatch],
+        }
+        let payload: Vec<FailureGroupPayload<'_>> = matched
+            .iter()
+            .map(|group| FailureGroupPayload {
+                id: &group.group_id,
+                name: &group.group_name,
+                fp: &group.fingerprint,
+                threshold: group.threshold,
+                window: group.window_seconds,
+                duration: group.duration_seconds,
+                probe: group.probe_enabled,
+                model: group.probe_model.as_deref().unwrap_or_default(),
+                rules: &group.rules,
+            })
+            .collect();
+        let groups = serde_json::to_string(&payload)
+            .map_err(|_| super::credential_cooldown::invalid("protection groups"))?;
         let changed: i64 = Script::new(FAILURE)
             .key(self.policy_key())
             .key(self.protection_state_key(guard.account_id.as_str())?)
@@ -285,17 +349,8 @@ impl RedisCredentialCooldownRepository {
             .arg(guard.credential_revision.get())
             .arg(&guard.policy_generation)
             .arg(&guard.reset_generation)
-            .arg(policy.window_seconds)
-            .arg(policy.threshold)
-            .arg(policy.duration_seconds)
-            .arg(if policy.probe_enabled {
-                "error_protection_probe"
-            } else {
-                "error_protection"
-            })
+            .arg(groups)
             .arg(uuid::Uuid::new_v4().to_string())
-            .arg(policy.probe_model.as_deref().unwrap_or_default())
-            .arg(rules)
             .arg(guard.account_id.as_str())
             .invoke_async(&mut self.connection.clone())
             .await
@@ -418,6 +473,8 @@ impl RedisCredentialCooldownRepository {
                     .transpose()
                     .map_err(|_| invalid())?
                     .unwrap_or_default(),
+                group_id: values.get("group_id").filter(|v| !v.is_empty()).cloned(),
+                group_name: values.get("group_name").filter(|v| !v.is_empty()).cloned(),
             })
         };
         Ok((cooldown, freeze))

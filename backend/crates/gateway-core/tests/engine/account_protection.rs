@@ -4,7 +4,8 @@ use futures::{StreamExt, future::BoxFuture, stream};
 use gateway_core::{
     account::{
         AccountErrorCondition, AccountErrorField, AccountErrorOperator, AccountErrorProtection,
-        AccountErrorRule, AccountProtectionMatch, CredentialRevision, ProviderAccountId,
+        AccountErrorProtectionGroup, AccountErrorRule, AccountProtectionGroupMatch,
+        CredentialRevision, ProviderAccountId,
     },
     engine::provider::{ProviderCallMetadata, ProviderStream},
     error::{ProviderError, ProviderErrorKind},
@@ -29,7 +30,7 @@ pub(crate) struct Feedback {
     pub(crate) publish_fails: AtomicBool,
     pub(super) begin: AtomicUsize,
     pub(super) successes: AtomicUsize,
-    pub(super) failures: Mutex<Vec<(AccountProtectionGuard, Vec<AccountProtectionMatch>)>>,
+    pub(super) failures: Mutex<Vec<(AccountProtectionGuard, Vec<AccountProtectionGroupMatch>)>>,
     stalled_begin: bool,
     stalled_feedback: bool,
     stale: bool,
@@ -78,8 +79,7 @@ impl ProviderCooldownPort for Feedback {
     fn record_protection_failure<'a>(
         &'a self,
         guard: &'a AccountProtectionGuard,
-        _: &'a AccountErrorProtection,
-        matched: &'a [AccountProtectionMatch],
+        matched: &'a [AccountProtectionGroupMatch],
     ) -> BoxFuture<'a, Result<bool, ProviderStoreError>> {
         Box::pin(async move {
             if self.stalled_feedback {
@@ -183,17 +183,26 @@ impl ProviderCooldownPort for Feedback {
 pub(super) fn policy() -> Arc<AccountErrorProtection> {
     Arc::new(AccountErrorProtection {
         enabled: true,
-        rules: vec![AccountErrorRule {
-            id: "prompt".into(),
-            name: "自定义错误".into(),
-            conditions: vec![AccountErrorCondition {
-                field: AccountErrorField::Code,
-                operator: AccountErrorOperator::Equals,
-                values: vec![Some("invalid_prompt".into())],
-                ignore_case: false,
+        groups: vec![AccountErrorProtectionGroup {
+            id: "default".into(),
+            name: "默认策略组".into(),
+            enabled: true,
+            rules: vec![AccountErrorRule {
+                id: "prompt".into(),
+                name: "自定义错误".into(),
+                conditions: vec![AccountErrorCondition {
+                    field: AccountErrorField::Code,
+                    operator: AccountErrorOperator::Equals,
+                    values: vec![Some("invalid_prompt".into())],
+                    ignore_case: false,
+                }],
             }],
+            threshold: 12,
+            window_seconds: 600,
+            duration_seconds: 7200,
+            probe_enabled: true,
+            probe_model: None,
         }],
-        ..AccountErrorProtection::default()
     })
 }
 
@@ -223,9 +232,9 @@ fn custom_rule_records_one_failure_without_changing_error_or_replay() {
     futures::executor::block_on(async {
         let store = Arc::new(Feedback::default());
         let mut policy = policy().as_ref().clone();
-        let mut other = policy.rules[0].clone();
+        let mut other = policy.groups[0].rules[0].clone();
         other.id = "second".into();
-        policy.rules.push(other);
+        policy.groups[0].rules.push(other);
         let mut stream = ProviderStream::new(
             metadata(),
             stream::iter([Err(failure("invalid_prompt"))]),
@@ -241,7 +250,9 @@ fn custom_rule_records_one_failure_without_changing_error_or_replay() {
         assert!(stream.next().await.is_none());
         let records = store.failures.lock().unwrap();
         assert_eq!(records.len(), 1);
-        assert_eq!(records[0].1.len(), 2);
+        assert_eq!(records[0].1.len(), 1);
+        assert_eq!(records[0].1[0].group_id, "default");
+        assert_eq!(records[0].1[0].rules.len(), 2);
         assert_eq!(
             records[0].0.credential_revision,
             CredentialRevision::new(7).unwrap()

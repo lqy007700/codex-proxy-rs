@@ -640,7 +640,37 @@ async fn stale_probe_cannot_recreate_manual_recovery_or_clear_or_extend_new_free
 }
 
 fn protection_policy(threshold: u32) -> gateway_core::account::AccountErrorProtection {
-    serde_json::from_value(serde_json::json!({"enabled":true,"threshold":threshold,"windowSeconds":60,"durationSeconds":300,"probeEnabled":true,"probeModel":"probe-snapshot","rules":[{"id":"custom","name":"自定义拒绝","conditions":[{"field":"code","operator":"equals","values":["arbitrary_rejection"],"ignoreCase":false}]}]})).unwrap()
+    serde_json::from_value(serde_json::json!({
+        "enabled": true,
+        "groups": [{
+            "id": "group-a",
+            "name": "策略组 A",
+            "enabled": true,
+            "threshold": threshold,
+            "windowSeconds": 60,
+            "durationSeconds": 300,
+            "probeEnabled": true,
+            "probeModel": "probe-snapshot",
+            "rules": [{
+                "id": "custom",
+                "name": "自定义拒绝",
+                "conditions": [{"field": "code", "operator": "equals", "values": ["arbitrary_rejection"], "ignoreCase": false}]
+            }]
+        }]
+    }))
+    .unwrap()
+}
+
+fn matched_groups(
+    policy: &gateway_core::account::AccountErrorProtection,
+) -> Vec<gateway_core::account::AccountProtectionGroupMatch> {
+    policy.matching_groups(gateway_core::account::AccountErrorFacts {
+        provider: "openai",
+        status: None,
+        code: Some("arbitrary_rejection"),
+        error_type: None,
+        message: None,
+    })
 }
 
 async fn protection_guard(
@@ -666,6 +696,8 @@ fn matched() -> Vec<gateway_core::account::AccountProtectionMatch> {
     vec![gateway_core::account::AccountProtectionMatch {
         id: "custom".into(),
         name: "自定义拒绝".into(),
+        group_id: Some("group-a".into()),
+        group_name: Some("策略组 A".into()),
     }]
 }
 
@@ -686,10 +718,11 @@ async fn protection_threshold_is_atomic_and_recovery_preserves_later_rate_limit(
     let id = ProviderAccountId::new("acct_custom").unwrap();
     let a = protection_guard(&repository, &id, 1, &policy, 1).await;
     let b = protection_guard(&repository, &id, 1, &policy, 1).await;
+    let groups = matched_groups(&policy);
     let matches = matched();
     let (one, two) = tokio::join!(
-        repository.record_protection_failure(&a, &policy, &matches),
-        repository.record_protection_failure(&b, &policy, &matches)
+        repository.record_protection_failure(&a, &groups),
+        repository.record_protection_failure(&b, &groups)
     );
     assert_ne!(one.unwrap(), two.unwrap());
     let runtime = runtime_store(&repository, connection, &namespace);
@@ -700,11 +733,13 @@ async fn protection_threshold_is_atomic_and_recovery_preserves_later_rate_limit(
         .remove(id.as_str())
         .unwrap();
     assert_eq!(snapshot.protection_rules, matches);
+    assert_eq!(snapshot.group_id.as_deref(), Some("group-a"));
+    assert_eq!(snapshot.group_name.as_deref(), Some("策略组 A"));
     assert_eq!(snapshot.duration_seconds, Some(300));
     assert_eq!(snapshot.probe_model.as_deref(), Some("probe-snapshot"));
     assert!(
         !repository
-            .record_protection_failure(&a, &policy, &matches)
+            .record_protection_failure(&a, &groups)
             .await
             .unwrap()
     );
@@ -761,13 +796,14 @@ async fn scheduling_cooldown_does_not_depend_on_protection_display_details() {
         .unwrap();
     let id = ProviderAccountId::new("acct_display_details").unwrap();
     let guard = protection_guard(&repository, &id, 1, &policy, 1).await;
+    let groups = matched_groups(&policy);
     repository
-        .record_protection_failure(&guard, &policy, &matched())
+        .record_protection_failure(&guard, &groups)
         .await
         .unwrap();
     assert!(
         repository
-            .record_protection_failure(&guard, &policy, &matched())
+            .record_protection_failure(&guard, &groups)
             .await
             .unwrap()
     );
@@ -805,9 +841,10 @@ async fn protection_feedback_is_fenced_by_success_manual_recovery_and_policy_rev
     let id = ProviderAccountId::new("acct_fenced").unwrap();
     let before_failure = protection_guard(&repository, &id, 1, &policy, 1).await;
     let failure = protection_guard(&repository, &id, 1, &policy, 1).await;
+    let groups = matched_groups(&policy);
     assert!(
         !repository
-            .record_protection_failure(&failure, &policy, &matched())
+            .record_protection_failure(&failure, &groups)
             .await
             .unwrap()
     );
@@ -826,7 +863,7 @@ async fn protection_feedback_is_fenced_by_success_manual_recovery_and_policy_rev
     );
     assert!(
         !repository
-            .record_protection_failure(&failure, &policy, &matched())
+            .record_protection_failure(&failure, &groups)
             .await
             .unwrap()
     );
@@ -837,7 +874,7 @@ async fn protection_feedback_is_fenced_by_success_manual_recovery_and_policy_rev
         .unwrap();
     assert!(
         !repository
-            .record_protection_failure(&before_manual, &policy, &matched())
+            .record_protection_failure(&before_manual, &groups)
             .await
             .unwrap()
     );
@@ -849,7 +886,7 @@ async fn protection_feedback_is_fenced_by_success_manual_recovery_and_policy_rev
         .unwrap();
     assert!(
         !repository
-            .record_protection_failure(&old_a, &policy, &matched())
+            .record_protection_failure(&old_a, &groups)
             .await
             .unwrap()
     );
@@ -862,7 +899,7 @@ async fn protection_feedback_is_fenced_by_success_manual_recovery_and_policy_rev
         .unwrap();
     assert!(
         !repository
-            .record_protection_failure(&old_a, &policy, &matched())
+            .record_protection_failure(&old_a, &groups)
             .await
             .unwrap()
     );
@@ -878,17 +915,53 @@ async fn protection_feedback_is_fenced_by_success_manual_recovery_and_policy_rev
             .unwrap()
             .is_none()
     );
+    // 组内容未变且总开关未重启时保留该组已有计数，只需再失败一次即触发冻结
     let new_a = protection_guard(&repository, &id, 1, &policy, 3).await;
     assert!(
-        !repository
-            .record_protection_failure(&new_a, &policy, &matched())
+        repository
+            .record_protection_failure(&new_a, &groups)
             .await
             .unwrap()
     );
-    let second = protection_guard(&repository, &id, 1, &policy, 3).await;
+    // 手动恢复后，关闭再重新启用总开关应清零未冻结计数
+    repository
+        .clear(&id, CredentialRevision::new(1).unwrap())
+        .await
+        .unwrap();
+    let before_disable = protection_guard(&repository, &id, 1, &policy, 3).await;
+    assert!(
+        !repository
+            .record_protection_failure(&before_disable, &groups)
+            .await
+            .unwrap()
+    );
+    let mut disabled_policy = policy.clone();
+    disabled_policy.enabled = false;
+    repository
+        .publish_protection_policy(
+            &disabled_policy,
+            gateway_core::routing::ConfigRevision::new(4).unwrap(),
+        )
+        .await
+        .unwrap();
+    repository
+        .publish_protection_policy(
+            &policy,
+            gateway_core::routing::ConfigRevision::new(5).unwrap(),
+        )
+        .await
+        .unwrap();
+    let after_reenable = protection_guard(&repository, &id, 1, &policy, 5).await;
+    assert!(
+        !repository
+            .record_protection_failure(&after_reenable, &groups)
+            .await
+            .unwrap()
+    );
+    let second = protection_guard(&repository, &id, 1, &policy, 5).await;
     assert!(
         repository
-            .record_protection_failure(&second, &policy, &matched())
+            .record_protection_failure(&second, &groups)
             .await
             .unwrap()
     );
@@ -910,15 +983,16 @@ async fn credential_rotation_and_redis_state_loss_reject_old_protection_feedback
     let id = ProviderAccountId::new("acct_rotated").unwrap();
     let old = protection_guard(&repository, &id, 1, &policy, 1).await;
     let new = protection_guard(&repository, &id, 2, &policy, 1).await;
+    let groups = matched_groups(&policy);
     assert!(
         !repository
-            .record_protection_failure(&old, &policy, &matched())
+            .record_protection_failure(&old, &groups)
             .await
             .unwrap()
     );
     assert!(
         !repository
-            .record_protection_failure(&new, &policy, &matched())
+            .record_protection_failure(&new, &groups)
             .await
             .unwrap()
     );
@@ -934,7 +1008,7 @@ async fn credential_rotation_and_redis_state_loss_reject_old_protection_feedback
         .unwrap();
     assert!(
         !repository
-            .record_protection_failure(&new, &policy, &matched())
+            .record_protection_failure(&new, &groups)
             .await
             .unwrap()
     );
@@ -942,9 +1016,247 @@ async fn credential_rotation_and_redis_state_loss_reject_old_protection_feedback
     assert_ne!(recovered.reset_generation, new.reset_generation);
     assert!(
         !repository
-            .record_protection_failure(&recovered, &policy, &matched())
+            .record_protection_failure(&recovered, &groups)
             .await
             .unwrap()
     );
     assert!(repository.read(&id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn group_counters_are_isolated_and_editing_one_group_preserves_other_group() {
+    use gateway_admin::ports::store::AccountRuntimeStore;
+    let Some((repository, connection, namespace)) = repository().await else {
+        return;
+    };
+    let make_group =
+        |id: &str, name: &str, threshold: u32, duration: u64, probe: bool, codes: &[&str]| {
+            gateway_core::account::AccountErrorProtectionGroup {
+                id: id.into(),
+                name: name.into(),
+                enabled: true,
+                threshold,
+                window_seconds: 120,
+                duration_seconds: duration,
+                probe_enabled: probe,
+                probe_model: None,
+                rules: codes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, code)| gateway_core::account::AccountErrorRule {
+                        id: format!("r{i}"),
+                        name: format!("规则 {i}"),
+                        conditions: vec![gateway_core::account::AccountErrorCondition {
+                            field: gateway_core::account::AccountErrorField::Code,
+                            operator: gateway_core::account::AccountErrorOperator::Equals,
+                            values: vec![Some((*code).into())],
+                            ignore_case: false,
+                        }],
+                    })
+                    .collect(),
+            }
+        };
+    let mut policy = gateway_core::account::AccountErrorProtection {
+        enabled: true,
+        groups: vec![
+            make_group("ga", "组 A", 2, 300, true, &["err_a", "err_a"]),
+            make_group("gb", "组 B", 2, 600, false, &["err_b"]),
+        ],
+    };
+    repository
+        .publish_protection_policy(
+            &policy,
+            gateway_core::routing::ConfigRevision::new(1).unwrap(),
+        )
+        .await
+        .unwrap();
+    let id = ProviderAccountId::new("acct_group_isolation").unwrap();
+    let guard = protection_guard(&repository, &id, 1, &policy, 1).await;
+
+    // 同一组命中多条规则只计一次
+    let hit_a = policy.matching_groups(gateway_core::account::AccountErrorFacts {
+        provider: "openai",
+        status: None,
+        code: Some("err_a"),
+        error_type: None,
+        message: None,
+    });
+    assert_eq!(hit_a.len(), 1);
+    assert_eq!(hit_a[0].rules.len(), 2);
+    assert!(
+        !repository
+            .record_protection_failure(&guard, &hit_a)
+            .await
+            .unwrap()
+    );
+
+    // 组 B 独立计数 1 次
+    let hit_b = policy.matching_groups(gateway_core::account::AccountErrorFacts {
+        provider: "openai",
+        status: None,
+        code: Some("err_b"),
+        error_type: None,
+        message: None,
+    });
+    assert!(
+        !repository
+            .record_protection_failure(&guard, &hit_b)
+            .await
+            .unwrap()
+    );
+
+    // 修改组 A 参数并发布新版本，不应清零组 B 计数
+    policy.groups[0].duration_seconds = 900;
+    repository
+        .publish_protection_policy(
+            &policy,
+            gateway_core::routing::ConfigRevision::new(2).unwrap(),
+        )
+        .await
+        .unwrap();
+    let guard2 = protection_guard(&repository, &id, 1, &policy, 2).await;
+
+    // 组 A 因指纹变化计数重置，再失败 1 次不冻结
+    let hit_a2 = policy.matching_groups(gateway_core::account::AccountErrorFacts {
+        provider: "openai",
+        status: None,
+        code: Some("err_a"),
+        error_type: None,
+        message: None,
+    });
+    assert!(
+        !repository
+            .record_protection_failure(&guard2, &hit_a2)
+            .await
+            .unwrap()
+    );
+
+    // 组 B 计数被保留，再失败 1 次直接达到阈值 2 并触发冻结
+    let hit_b2 = policy.matching_groups(gateway_core::account::AccountErrorFacts {
+        provider: "openai",
+        status: None,
+        code: Some("err_b"),
+        error_type: None,
+        message: None,
+    });
+    assert!(
+        repository
+            .record_protection_failure(&guard2, &hit_b2)
+            .await
+            .unwrap()
+    );
+    let runtime = runtime_store(&repository, connection, &namespace);
+    let freeze = runtime
+        .active_freezes()
+        .await
+        .unwrap()
+        .remove(id.as_str())
+        .unwrap();
+    assert_eq!(freeze.group_id.as_deref(), Some("gb"));
+    assert_eq!(freeze.group_name.as_deref(), Some("组 B"));
+    assert_eq!(freeze.duration_seconds, Some(600));
+    assert!(!freeze.requires_probe);
+}
+
+#[tokio::test]
+async fn simultaneous_threshold_hits_pick_longest_duration_then_probe_enabled() {
+    use gateway_admin::ports::store::AccountRuntimeStore;
+    let Some((repository, connection, namespace)) = repository().await else {
+        return;
+    };
+    let make_group = |id: &str, name: &str, duration: u64, probe: bool| {
+        gateway_core::account::AccountErrorProtectionGroup {
+            id: id.into(),
+            name: name.into(),
+            enabled: true,
+            threshold: 1,
+            window_seconds: 120,
+            duration_seconds: duration,
+            probe_enabled: probe,
+            probe_model: None,
+            rules: vec![gateway_core::account::AccountErrorRule {
+                id: "r1".into(),
+                name: "规则".into(),
+                conditions: vec![gateway_core::account::AccountErrorCondition {
+                    field: gateway_core::account::AccountErrorField::Code,
+                    operator: gateway_core::account::AccountErrorOperator::Equals,
+                    values: vec![Some("shared".into())],
+                    ignore_case: false,
+                }],
+            }],
+        }
+    };
+    let shared_facts = gateway_core::account::AccountErrorFacts {
+        provider: "openai",
+        status: None,
+        code: Some("shared"),
+        error_type: None,
+        message: None,
+    };
+    let runtime = runtime_store(&repository, connection, &namespace);
+
+    // 更长 duration 胜出（即使不开启探测）
+    let policy_duration = gateway_core::account::AccountErrorProtection {
+        enabled: true,
+        groups: vec![
+            make_group("short", "短组", 300, true),
+            make_group("long", "长组", 900, false),
+        ],
+    };
+    repository
+        .publish_protection_policy(
+            &policy_duration,
+            gateway_core::routing::ConfigRevision::new(1).unwrap(),
+        )
+        .await
+        .unwrap();
+    let id1 = ProviderAccountId::new("acct_tie_duration").unwrap();
+    let g1 = protection_guard(&repository, &id1, 1, &policy_duration, 1).await;
+    assert!(
+        repository
+            .record_protection_failure(&g1, &policy_duration.matching_groups(shared_facts))
+            .await
+            .unwrap()
+    );
+    let f1 = runtime
+        .active_freezes()
+        .await
+        .unwrap()
+        .remove(id1.as_str())
+        .unwrap();
+    assert_eq!(f1.group_id.as_deref(), Some("long"));
+    assert_eq!(f1.duration_seconds, Some(900));
+    assert!(!f1.requires_probe);
+
+    // 相同 duration 时 probe_enabled == true 胜出
+    let policy_probe = gateway_core::account::AccountErrorProtection {
+        enabled: true,
+        groups: vec![
+            make_group("no-probe", "无探测", 600, false),
+            make_group("with-probe", "有探测", 600, true),
+        ],
+    };
+    repository
+        .publish_protection_policy(
+            &policy_probe,
+            gateway_core::routing::ConfigRevision::new(2).unwrap(),
+        )
+        .await
+        .unwrap();
+    let id2 = ProviderAccountId::new("acct_tie_probe").unwrap();
+    let g2 = protection_guard(&repository, &id2, 1, &policy_probe, 2).await;
+    assert!(
+        repository
+            .record_protection_failure(&g2, &policy_probe.matching_groups(shared_facts))
+            .await
+            .unwrap()
+    );
+    let f2 = runtime
+        .active_freezes()
+        .await
+        .unwrap()
+        .remove(id2.as_str())
+        .unwrap();
+    assert_eq!(f2.group_id.as_deref(), Some("with-probe"));
+    assert!(f2.requires_probe);
 }

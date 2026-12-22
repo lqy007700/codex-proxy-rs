@@ -5,7 +5,9 @@ use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Utc};
 use futures::StreamExt as _;
-use gateway_core::account::{AccountErrorProtection, ProviderAccountId};
+use gateway_core::account::{
+    AccountErrorProtection, AccountErrorProtectionGroup, ProviderAccountId,
+};
 use gateway_core::engine::probe::AccountProbeTarget;
 use gateway_core::routing::UpstreamModelId;
 use gateway_core::task::{
@@ -107,7 +109,7 @@ impl FreezeRecoveryTask {
             .ok()
     }
 
-    /// 到达探测时间后才恢复；关闭自动冻结或探测时，已有冻结仍等待原冷却结束
+    /// 到达探测时间后才恢复；停用总开关或对应策略组及其探测时，已有到期冻结直接解除
     async fn recover_due_freeze(
         &self,
         account_id: String,
@@ -117,7 +119,7 @@ impl FreezeRecoveryTask {
         if freeze.until > Utc::now() {
             return;
         }
-        if policy.enabled && policy.probe_enabled && freeze.requires_probe {
+        if should_probe(policy, &freeze) {
             self.probe_and_recover(&account_id, &freeze, policy).await;
         } else if let Err(error) = self
             .deps
@@ -155,7 +157,7 @@ impl FreezeRecoveryTask {
         };
         let Some(model) = self.resolve_probe_model(&account, freeze, policy).await else {
             // 没有可用探测模型时按失败处理，顺延冻结等待下一轮
-            self.postpone(&account, freeze, policy).await;
+            self.postpone(&account, freeze).await;
             return;
         };
         let probe_succeeded = match self
@@ -182,22 +184,17 @@ impl FreezeRecoveryTask {
                 Err(error) => warn!(account_id, error = %error, "解除冻结失败"),
             }
         } else {
-            self.postpone(&account, freeze, policy).await;
+            self.postpone(&account, freeze).await;
         }
     }
 
     /// 探测失败只顺延本次仍存在的冻结，旧探测不能重新冻结已手动恢复的账号
-    async fn postpone(
-        &self,
-        account: &ProviderAccountId,
-        freeze: &AccountFreeze,
-        policy: &AccountErrorProtection,
-    ) {
-        // 探测期间关闭保护或探测时，不再把已经到期的冻结向后延长
+    async fn postpone(&self, account: &ProviderAccountId, freeze: &AccountFreeze) {
+        // 探测期间关闭保护或对应策略组探测时，不再把已经到期的冻结向后延长
         let Some(current) = self.freeze_policy().await else {
             return;
         };
-        if !current.enabled || !current.probe_enabled {
+        if !should_probe(&current, freeze) {
             let _ = self
                 .deps
                 .runtime
@@ -205,9 +202,12 @@ impl FreezeRecoveryTask {
                 .await;
             return;
         }
-        let Some(until) = SystemTime::now().checked_add(Duration::from_secs(
-            freeze.duration_seconds.unwrap_or(policy.duration_seconds),
-        )) else {
+        let postpone_seconds = freeze
+            .duration_seconds
+            .or_else(|| matched_group(&current, freeze).map(|group| group.duration_seconds))
+            .unwrap_or(7200);
+        let Some(until) = SystemTime::now().checked_add(Duration::from_secs(postpone_seconds))
+        else {
             return;
         };
         let until = DateTime::<Utc>::from(until);
@@ -220,10 +220,7 @@ impl FreezeRecoveryTask {
             Ok(true) => {
                 tracing::info!(
                     account_id = account.as_str(),
-                    postpone_seconds = Duration::from_secs(
-                        freeze.duration_seconds.unwrap_or(policy.duration_seconds)
-                    )
-                    .as_secs(),
+                    postpone_seconds,
                     "冻结恢复探测失败：账号冻结顺延",
                 );
             }
@@ -247,12 +244,44 @@ impl FreezeRecoveryTask {
         if let Some(model) = if freeze.duration_seconds.is_some() {
             freeze.probe_model.as_deref()
         } else {
-            policy.probe_model.as_deref()
+            let group = if freeze.group_id.is_some() {
+                matched_group(policy, freeze)
+            } else {
+                policy
+                    .groups
+                    .iter()
+                    .find(|group| group.enabled && group.probe_enabled)
+            };
+            group.and_then(|group| group.probe_model.as_deref())
         } {
             return UpstreamModelId::new(model.to_owned()).ok();
         }
         let models = self.deps.accounts.models(account, false).await.ok()?;
         models.models.into_iter().next().map(|model| model.id)
+    }
+}
+
+fn matched_group<'a>(
+    policy: &'a AccountErrorProtection,
+    freeze: &AccountFreeze,
+) -> Option<&'a AccountErrorProtectionGroup> {
+    let group_id = freeze.group_id.as_deref()?;
+    policy.groups.iter().find(|group| group.id == group_id)
+}
+
+fn should_probe(policy: &AccountErrorProtection, freeze: &AccountFreeze) -> bool {
+    if !policy.enabled || !freeze.requires_probe {
+        return false;
+    }
+    match freeze.group_id.as_deref() {
+        Some(group_id) => policy
+            .groups
+            .iter()
+            .any(|group| group.id == group_id && group.enabled && group.probe_enabled),
+        None => policy
+            .groups
+            .iter()
+            .any(|group| group.enabled && group.probe_enabled),
     }
 }
 

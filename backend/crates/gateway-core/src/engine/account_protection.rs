@@ -96,7 +96,7 @@ impl AttemptProtection {
                     let Some(fields) = error.upstream_failure_fields() else {
                         return result;
                     };
-                    let matched = self.policy.matching_rules(AccountErrorFacts {
+                    let matched = self.policy.matching_groups(AccountErrorFacts {
                         provider: self.provider.as_str(),
                         status: fields.status,
                         code: fields.code.as_deref(),
@@ -106,12 +106,7 @@ impl AttemptProtection {
                     if matched.is_empty() {
                         return result;
                     }
-                    bounded(self.store.record_protection_failure(
-                        &self.guard,
-                        self.policy.policy(),
-                        &matched,
-                    ))
-                    .await
+                    bounded(self.store.record_protection_failure(&self.guard, &matched)).await
                 }
                 None | Some(Ok(_)) if self.completed => {
                     bounded(self.store.record_protection_success(&self.guard)).await

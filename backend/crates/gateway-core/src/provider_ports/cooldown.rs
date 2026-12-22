@@ -191,12 +191,11 @@ pub trait ProviderCooldownPort: Send + Sync {
         Box::pin(async { Ok(false) })
     }
 
-    /// 同一原子操作内递增窗口计数并冻结，活动冻结不被迟到反馈顺延
+    /// 同一原子操作内按组递增窗口计数并冻结，活动冻结不被迟到反馈顺延
     fn record_protection_failure<'a>(
         &'a self,
         _guard: &'a AccountProtectionGuard,
-        _policy: &'a crate::account::AccountErrorProtection,
-        _matched: &'a [crate::account::AccountProtectionMatch],
+        _matched: &'a [crate::account::AccountProtectionGroupMatch],
     ) -> BoxFuture<'a, Result<bool, ProviderStoreError>> {
         Box::pin(async { Ok(false) })
     }

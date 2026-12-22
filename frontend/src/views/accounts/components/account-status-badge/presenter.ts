@@ -24,6 +24,12 @@ interface AccountStatusStyle {
   icon: string
 }
 
+export interface AccountProtectionRuleGroup {
+  key: string
+  groupName: string | null
+  rules: AccountProtectionRule[]
+}
+
 interface AccountStatusPresentation {
   mode: AccountStatusDisplayMode
   statusStyle: AccountStatusStyle
@@ -38,6 +44,7 @@ interface AccountStatusPresentation {
   rateLimitRecovery: string | null
   recoveryTimeLabel: string
   protectionRules: AccountProtectionRule[]
+  protectionRuleGroups: AccountProtectionRuleGroup[]
   triggerLabel: string
 }
 
@@ -200,6 +207,26 @@ export function resolveAccountStatusPresentation(
     protectionRules: isProtected
       ? input.protectionRules
       : [],
+    protectionRuleGroups: isProtected
+      ? groupProtectionRules(input.protectionRules)
+      : [],
     triggerLabel,
   }
+}
+
+function groupProtectionRules(rules: AccountProtectionRule[]): AccountProtectionRuleGroup[] {
+  const groups: AccountProtectionRuleGroup[] = []
+  const byKey = new Map<string, AccountProtectionRuleGroup>()
+  for (const rule of rules) {
+    const groupName = rule.groupName?.trim() || null
+    const key = rule.groupId || groupName || ''
+    let group = byKey.get(key)
+    if (!group) {
+      group = { key, groupName, rules: [] }
+      byKey.set(key, group)
+      groups.push(group)
+    }
+    group.rules.push(rule)
+  }
+  return groups
 }
