@@ -31,8 +31,8 @@ pub(crate) mod routing_affinity;
 pub(crate) mod session;
 pub mod subscription;
 pub(crate) use downstream::{
-    has_plaintext_reasoning_shape, normalize_selected_codex_downstream_body,
-    normalize_selected_responses_input_ids,
+    has_plaintext_reasoning_shape, normalize_responses_api_search_effort,
+    normalize_selected_codex_downstream_body, normalize_selected_responses_input_ids,
 };
 pub(crate) use endpoints::parse_upstream_base_url;
 pub mod tls;

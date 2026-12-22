@@ -957,7 +957,7 @@ const OFFICIAL_FIXTURE: &[u8] =
     include_bytes!("../../transport/fixtures/official_models_snapshot.json");
 
 #[tokio::test]
-async fn minimal_reasoning_with_web_search_is_normalized_only_for_codex_oauth() {
+async fn minimal_reasoning_with_web_search_is_normalized_only_for_responses_api_key() {
     let cases = [
         (
             json!({"effort":"minimal","summary":"detailed"}),
@@ -988,7 +988,7 @@ async fn minimal_reasoning_with_web_search_is_normalized_only_for_codex_oauth() 
                 let sent =
                     capture_downstream_request(original.clone(), api_key, websocket, false).await;
                 let mut expected = original["reasoning"].clone();
-                if matches && !api_key {
+                if matches && api_key {
                     expected["effort"] = json!("low");
                 }
                 assert_eq!(

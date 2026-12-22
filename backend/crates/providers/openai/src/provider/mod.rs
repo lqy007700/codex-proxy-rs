@@ -103,8 +103,8 @@ use crate::transport::{
     CodexBackendClient, CodexBackendStreamingResponse, CodexBackendTransport, CodexClientError,
     CodexRateLimitUpdates, CodexRequestContext, CodexResponseMetadata,
     CodexResponseMetadataUpdates, CodexTransportMetrics, CodexUpstreamDiagnostics,
-    CodexWebSocketPool, endpoint_url, normalize_selected_codex_downstream_body,
-    normalize_selected_responses_input_ids,
+    CodexWebSocketPool, endpoint_url, normalize_responses_api_search_effort,
+    normalize_selected_codex_downstream_body, normalize_selected_responses_input_ids,
 };
 
 mod execution;
@@ -1366,6 +1366,8 @@ impl CodexProvider {
                 location,
                 context.openai_request_country(),
             );
+        } else {
+            normalize_responses_api_search_effort(upstream_request.body_mut());
         }
         normalize_selected_responses_input_ids(&mut upstream_request);
         align_structured_location_fields(upstream_request.body_mut(), location);
