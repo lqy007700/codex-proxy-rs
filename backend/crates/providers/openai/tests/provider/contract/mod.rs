@@ -957,6 +957,54 @@ const OFFICIAL_FIXTURE: &[u8] =
     include_bytes!("../../transport/fixtures/official_models_snapshot.json");
 
 #[tokio::test]
+async fn minimal_reasoning_with_web_search_is_normalized_only_for_codex_oauth() {
+    let cases = [
+        (
+            json!({"effort":"minimal","summary":"detailed"}),
+            json!([{"type":"web_search"},{"type":"function","name":"echo","parameters":{"type":"object","properties":{}}}]),
+            true,
+        ),
+        (
+            json!({"effort":"high","summary":"detailed"}),
+            json!([{"type":"web_search"}]),
+            false,
+        ),
+        (
+            json!({"effort":"minimal","summary":"detailed"}),
+            json!([{"type":"function","name":"web_search"},{"type":"web_search_preview"}]),
+            false,
+        ),
+        (
+            json!({"summary":"detailed","nested":{"effort":"minimal"}}),
+            json!([{"type":"web_search"}]),
+            false,
+        ),
+    ];
+    for (reasoning, tools, matches) in cases {
+        let original = json!({"model":"gpt-5.4","stream":true,"store":false,
+            "input":"hello","reasoning":reasoning,"tools":tools});
+        for api_key in [false, true] {
+            for websocket in [false, true] {
+                let sent =
+                    capture_downstream_request(original.clone(), api_key, websocket, false).await;
+                let mut expected = original["reasoning"].clone();
+                if matches && !api_key {
+                    expected["effort"] = json!("low");
+                }
+                assert_eq!(
+                    sent["reasoning"], expected,
+                    "api_key={api_key}, websocket={websocket}"
+                );
+                assert_eq!(
+                    sent["tools"], original["tools"],
+                    "api_key={api_key}, websocket={websocket}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn cache_breakpoints_are_omitted_only_at_codex_oauth_input_boundaries() {
     let marker = json!({"mode":"explicit"});
     let original = json!({

@@ -202,6 +202,19 @@ fn normalize_replayed_reasoning(item: &mut Map<String, Value>) {
 }
 
 fn normalize_codex_oauth_options(body: &mut Map<String, Value>) {
+    // Codex OAuth 拒绝 minimal 与 web_search 并用，只调整出站副本的显式强度
+    if body
+        .get("reasoning")
+        .and_then(|value| value.get("effort"))
+        .and_then(Value::as_str)
+        == Some("minimal")
+        && let Some(Value::Array(tools)) = body.get("tools")
+        && tools
+            .iter()
+            .any(|tool| tool.get("type").and_then(Value::as_str) == Some("web_search"))
+    {
+        body["reasoning"]["effort"] = json!("low");
+    }
     // Codex OAuth 拒绝这些客户端选项，即使采样参数取默认值
     for field in [
         "top_p",
