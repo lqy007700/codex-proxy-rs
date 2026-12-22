@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use gateway_core::provider_ports::{
     MAX_HISTORY_EXCLUSIONS, ProviderHistoryExclusionPort, ProviderSessionAffinityKey,
 };
-use gateway_core::upstream::RequestRecoveryData;
+use gateway_core::upstream::{RequestRecoveryData, UpstreamFailureFields};
 use sha2::{Digest, Sha256};
 
 use crate::session_reset::{CodexSessionResetState, SessionResetScope};
@@ -29,6 +29,7 @@ enum LegacyItem {
     OrphanOutput,
     UnansweredCall,
     Compaction,
+    MissingCallId { is_output: bool },
 }
 
 struct ReplayEligibility {
@@ -42,7 +43,9 @@ struct ReplayEligibility {
 impl ReplayEligibility {
     fn encrypted(&self) -> Result<(), &'static str> {
         match self.portable {
-            Err("tool_call_missing" | "tool_output_missing") => self.session_reset,
+            Err("tool_call_missing" | "tool_output_missing" | "tool_call_id_missing") => {
+                self.session_reset
+            }
             result => result,
         }
     }
@@ -293,21 +296,6 @@ fn remove_inline_ids(
     Ok(())
 }
 
-fn filter(request: &mut CodexResponsesRequest, excluded: &BTreeSet<String>) -> usize {
-    let Some(input) = request
-        .body_mut()
-        .get_mut("input")
-        .and_then(Value::as_array_mut)
-    else {
-        return 0;
-    };
-    let before = input.len();
-    input.retain(|item| {
-        fingerprint(item).is_none_or(|fingerprint| !excluded.contains(&fingerprint))
-    });
-    before - input.len()
-}
-
 // 重建结果未知时无法证明上游未执行，只接受必须由客户端接收调用后才能执行的工具
 fn client_tools_only(tools: Option<&Value>) -> bool {
     let client_function =
@@ -417,7 +405,13 @@ fn replay_eligibility(
                     .and_then(Value::as_str)
                     .filter(|id| !id.is_empty())
                 {
-                    None => tool_error = Some("tool_call_id_missing"),
+                    None => {
+                        // 重复 call_id 比缺失更严重，不能被后续缺失项覆盖而放宽密文恢复准入
+                        if tool_error != Some("tool_call_id_duplicate") {
+                            tool_error = Some("tool_call_id_missing");
+                        }
+                        legacy.insert(index, LegacyItem::MissingCallId { is_output: false });
+                    }
                     Some(id) if calls.insert(id, index).is_some() => {
                         tool_error = Some("tool_call_id_duplicate")
                     }
@@ -440,7 +434,10 @@ fn replay_eligibility(
                         legacy.insert(index, LegacyItem::OrphanOutput);
                     }
                 } else {
-                    tool_error = Some("tool_call_id_missing");
+                    if tool_error != Some("tool_call_id_duplicate") {
+                        tool_error = Some("tool_call_id_missing");
+                    }
+                    legacy.insert(index, LegacyItem::MissingCallId { is_output: true });
                 }
             }
             Some("compaction")
@@ -773,28 +770,39 @@ impl HistoryAttempt {
                 remove_inline_ids(request, indices.into_iter())?;
             }
         }
-        // 先按原始下标移除仍未配对且指纹一致的旧项，已补齐配对的记录不再命中
+        // 单次遍历同时剔除命中的旧项与加密推理项，并把保留旧项的下标重映射为实际出站下标
         let mut removed_legacy = 0;
+        let mut removed = 0;
         if !excluded.is_empty()
-            && !eligibility.legacy.is_empty()
             && let Some(input) = request
                 .body_mut()
                 .get_mut("input")
                 .and_then(Value::as_array_mut)
         {
-            let mut index = 0;
-            input.retain(|_| {
-                let remove = eligibility
-                    .legacy
-                    .get(&index)
-                    .is_some_and(|(_, id)| excluded.contains(id));
-                index += 1;
-                removed_legacy += usize::from(remove);
-                !remove
+            let mut old_legacy = std::mem::take(&mut eligibility.legacy);
+            let mut remapped_legacy = BTreeMap::new();
+            let mut original_index = 0;
+            let mut outbound_index = 0;
+            input.retain(|item| {
+                let current_original = original_index;
+                original_index += 1;
+                if let Some((kind, id)) = old_legacy.remove(&current_original) {
+                    if excluded.contains(&id) {
+                        removed_legacy += 1;
+                        return false;
+                    }
+                    remapped_legacy.insert(outbound_index, (kind, id));
+                    outbound_index += 1;
+                    return true;
+                }
+                if fingerprint(item).is_some_and(|fp| excluded.contains(&fp)) {
+                    removed += 1;
+                    return false;
+                }
+                outbound_index += 1;
+                true
             });
-            eligibility
-                .legacy
-                .retain(|_, (_, id)| !excluded.contains(id));
+            eligibility.legacy = remapped_legacy;
             if removed_legacy > 0 {
                 context.trace().record_evidence(
                     "provider.history_filtered",
@@ -802,11 +810,6 @@ impl HistoryAttempt {
                 );
             }
         }
-        let removed = if excluded.is_empty() {
-            0
-        } else {
-            filter(request, &excluded)
-        };
         if approved.is_some_and(|recovery| recovery.missing_reasoning_id.is_none()) {
             // 后续 attempt 仍从原始输入编码，必须同时重用已批准的排除集和新链边界
             clear_request_turn_state(request);
@@ -954,27 +957,54 @@ impl HistoryAttempt {
             return None;
         }
         let fields = error.upstream_failure_fields()?;
-        if !matches!(fields.status, Some(400 | 422))
+        if !matches!(fields.status, None | Some(400 | 422))
             || fields.error_type.as_deref() != Some("invalid_request_error")
         {
             return None;
         }
         let message = fields.message.as_deref().unwrap_or_default();
-        let kind = match fields.code.as_deref() {
-            Some("invalid_encrypted_content") => LegacyItem::Compaction,
-            Some("missing_tool_output" | "no_tool_output") => LegacyItem::UnansweredCall,
-            Some("missing_tool_call" | "no_tool_call") => LegacyItem::OrphanOutput,
-            None | Some("invalid_request_error")
-                if message.starts_with("No tool call found for function call output") =>
-            {
-                LegacyItem::OrphanOutput
+        let rejected_call_id = rejected_call_id_index(error, fields);
+        if let Some(index) = rejected_call_id
+            && !matches!(
+                self.eligibility.legacy.get(&index),
+                Some((LegacyItem::MissingCallId { .. }, _))
+            )
+        {
+            // 上游点名的下标不是可清理的旧缺失 call_id 项时，避免误删当前轮或其他旧项
+            return None;
+        }
+        let matches_candidate = |candidate: LegacyItem| -> bool {
+            if rejected_call_id.is_some() {
+                return matches!(candidate, LegacyItem::MissingCallId { .. });
             }
-            None | Some("invalid_request_error")
-                if message.starts_with("No tool output found for function call") =>
-            {
-                LegacyItem::UnansweredCall
+            match fields.code.as_deref() {
+                Some("invalid_encrypted_content") => candidate == LegacyItem::Compaction,
+                Some("missing_tool_output" | "no_tool_output") => matches!(
+                    candidate,
+                    LegacyItem::UnansweredCall | LegacyItem::MissingCallId { is_output: false }
+                ),
+                Some("missing_tool_call" | "no_tool_call") => matches!(
+                    candidate,
+                    LegacyItem::OrphanOutput | LegacyItem::MissingCallId { is_output: true }
+                ),
+                None | Some("invalid_request_error")
+                    if message.starts_with("No tool call found for function call output") =>
+                {
+                    matches!(
+                        candidate,
+                        LegacyItem::OrphanOutput | LegacyItem::MissingCallId { is_output: true }
+                    )
+                }
+                None | Some("invalid_request_error")
+                    if message.starts_with("No tool output found for function call") =>
+                {
+                    matches!(
+                        candidate,
+                        LegacyItem::UnansweredCall | LegacyItem::MissingCallId { is_output: false }
+                    )
+                }
+                _ => false,
             }
-            _ => return None,
         };
         let mut recovery = self.recovery.clone();
         let before = recovery.fingerprints.len();
@@ -982,7 +1012,7 @@ impl HistoryAttempt {
             self.eligibility
                 .legacy
                 .values()
-                .filter(|(candidate, _)| *candidate == kind)
+                .filter(|(candidate, _)| matches_candidate(*candidate))
                 .map(|(_, id)| id.clone()),
         );
         let removed = recovery.fingerprints.len() - before;
@@ -1266,6 +1296,58 @@ impl HistoryAttempt {
             }
         })
     }
+}
+
+fn parse_call_id_input_index(param: &str) -> Option<usize> {
+    let rest = if let Some(rest) = param.strip_prefix("input[") {
+        rest.strip_suffix("].call_id")?
+    } else {
+        param.strip_prefix("input.")?.strip_suffix(".call_id")?
+    };
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse().ok()
+}
+
+fn parse_call_id_index_from_message(message: &str) -> Option<usize> {
+    // 仅识别标准参数拒绝前缀，避免把正文中偶然出现的字段名误判为被拒下标
+    let after = [
+        "Missing required parameter: '",
+        "Invalid '",
+        "Invalid type for '",
+        "Invalid value for '",
+    ]
+    .into_iter()
+    .find_map(|prefix| message.strip_prefix(prefix))?;
+    let (param, _) = after.split_once('\'')?;
+    parse_call_id_input_index(param)
+}
+
+fn rejected_call_id_index(error: &ProviderError, fields: &UpstreamFailureFields) -> Option<usize> {
+    if !matches!(
+        fields.code.as_deref(),
+        None | Some(
+            "invalid_request_error"
+                | "missing_required_parameter"
+                | "empty_string"
+                | "invalid_type"
+                | "invalid_value"
+        )
+    ) {
+        return None;
+    }
+    if let Some(raw_str) = error.raw_upstream_error().map(|raw| raw.as_str())
+        && let Ok(raw) = serde_json::from_str::<Value>(raw_str)
+    {
+        let detail = crate::transport::protocol::responses::upstream_error_object(&raw);
+        match detail.get("param") {
+            Some(Value::String(param)) => return parse_call_id_input_index(param),
+            Some(Value::Null) | None => (),
+            Some(_) => return None,
+        }
+    }
+    parse_call_id_index_from_message(fields.message.as_deref()?)
 }
 
 fn unavailable(reason: &'static str) -> ProviderError {

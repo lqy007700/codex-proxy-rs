@@ -761,6 +761,7 @@ async fn missing_item_requires_explicit_input_rejection_and_unreferenced_plain_r
         "wrong_type",
         "other_error",
         "unpaired_tool",
+        "missing_call_id",
         "background",
     ] {
         let mut body = history();
@@ -786,6 +787,9 @@ async fn missing_item_requires_explicit_input_rejection_and_unreferenced_plain_r
                 error["message"] = json!("Item with id 'rs_resp_msg_fixture' not found.")
             }
             "unpaired_tool" => body["input"][4]["call_id"] = json!("other"),
+            "missing_call_id" => {
+                body["input"][4].as_object_mut().unwrap().remove("call_id");
+            }
             "background" => body["background"] = json!(true),
             _ => unreachable!(),
         }

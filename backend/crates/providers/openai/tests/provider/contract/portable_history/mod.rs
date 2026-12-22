@@ -1602,3 +1602,403 @@ async fn portable_history_websocket_metadata_allows_final_retry_until_tool_execu
         }
     }
 }
+
+#[tokio::test]
+async fn portable_history_recovers_encrypted_reasoning_with_missing_or_empty_call_id() {
+    for (case, bad_item) in [
+        (
+            "call_missing_id",
+            json!({"type":"function_call","name":"read","arguments":"{}"}),
+        ),
+        (
+            "call_empty_id",
+            json!({"type":"function_call","call_id":"","name":"read","arguments":"{}"}),
+        ),
+        (
+            "output_missing_id",
+            json!({"type":"function_call_output","output":"old result"}),
+        ),
+        (
+            "output_empty_id",
+            json!({"type":"function_call_output","call_id":"","output":"old result"}),
+        ),
+    ] {
+        let server = MockServer::start().await;
+        let calls = AtomicUsize::new(0);
+        Mock::given(method("POST"))
+            .respond_with(move |_: &wiremock::Request| {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    encrypted_failure(400)
+                } else {
+                    ResponseTemplate::new(200)
+                        .set_body_raw(CAPTURE_COMPLETED_SSE, "text/event-stream")
+                }
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+        let accounts = Arc::new(MemoryAccountStore::default());
+        create_account(&accounts, "acct_provider_contract").await;
+        let cache = Arc::new(HistoryCache::default());
+        let provider = with_cache(
+            provider_with_base_url(&accounts, server.uri()),
+            cache.clone(),
+        );
+        let mut body = mixed_history();
+        body["thread_id"] = json!(format!("thread-missing-{case}"));
+        // 插在首条加密推理项之后，确认第 2 次请求仍完整保留该工具项
+        body["input"].as_array_mut().unwrap().insert(2, bad_item);
+        let mut expected = body["input"].as_array().unwrap().clone();
+        expected.retain(|item| item["type"] != "reasoning");
+        run_history_committed(provider, history_operation(body, false, false))
+            .await
+            .unwrap_or_else(|err| panic!("{case}: {err:?}"));
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2, "{case}");
+        assert_eq!(
+            captured_request_body(&requests[1])["input"],
+            json!(expected),
+            "{case}"
+        );
+        assert_eq!(cache.writes.load(Ordering::SeqCst), 1, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn portable_history_final_retry_drops_shifted_missing_call_id_and_caches_per_thread() {
+    for (case, bad_item, code, param, message) in [
+        (
+            "http_missing_param",
+            json!({"type":"function_call_output","output":"old result"}),
+            "missing_required_parameter",
+            Some("input[1].call_id"),
+            "Missing required parameter: 'input[1].call_id'.",
+        ),
+        (
+            "http_empty_string",
+            json!({"type":"function_call_output","call_id":"","output":"old result"}),
+            "empty_string",
+            Some("input[1].call_id"),
+            "Invalid 'input[1].call_id': empty string.",
+        ),
+        (
+            "http_dot_param",
+            json!({"type":"function_call","name":"read","arguments":"{}"}),
+            "missing_required_parameter",
+            Some("input.1.call_id"),
+            "Missing call_id.",
+        ),
+        (
+            "http_message_fallback",
+            json!({"type":"function_call","call_id":"","name":"read","arguments":"{}"}),
+            "missing_required_parameter",
+            None,
+            "Missing required parameter: 'input[1].call_id'.",
+        ),
+    ] {
+        let server = MockServer::start().await;
+        let calls = AtomicUsize::new(0);
+        Mock::given(method("POST"))
+            .respond_with(
+                move |_: &wiremock::Request| match calls.fetch_add(1, Ordering::SeqCst) {
+                    0 => encrypted_failure(400),
+                    1 => ResponseTemplate::new(400).set_body_json(json!({
+                        "error": {
+                            "type": "invalid_request_error",
+                            "code": code,
+                            "param": param,
+                            "message": message,
+                        }
+                    })),
+                    _ => ResponseTemplate::new(200)
+                        .set_body_raw(CAPTURE_COMPLETED_SSE, "text/event-stream"),
+                },
+            )
+            .expect(5)
+            .mount(&server)
+            .await;
+        let accounts = Arc::new(MemoryAccountStore::default());
+        create_account(&accounts, "acct_provider_contract").await;
+        let cache = Arc::new(HistoryCache::default());
+        let provider = with_cache(
+            provider_with_base_url(&accounts, server.uri()),
+            cache.clone(),
+        );
+        let mut body = mixed_history();
+        body["thread_id"] = json!("thread-missing-call-id");
+        // 原下标为 2，剔除 input[1] 加密推理项后出站下标偏移为 1
+        body["input"].as_array_mut().unwrap().insert(2, bad_item);
+        let mut attempt2_expected = body["input"].as_array().unwrap().clone();
+        attempt2_expected.retain(|item| item["type"] != "reasoning");
+        let mut attempt3_expected = attempt2_expected.clone();
+        attempt3_expected.remove(1);
+
+        for turn in 0..2 {
+            if turn == 1 {
+                body["input"] = json!(attempt2_expected);
+            }
+            run_history_committed(
+                provider.clone(),
+                history_operation(body.clone(), false, false),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{case} turn={turn}: {err:?}"));
+        }
+        // 其他线程不复用该排除记录，避免误删另一会话的历史项
+        body["thread_id"] = json!("thread-missing-call-id-other");
+        run_history_committed(provider, history_operation(body, false, false))
+            .await
+            .unwrap_or_else(|err| panic!("{case} other thread: {err:?}"));
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 5, "{case}");
+        assert_eq!(
+            captured_request_body(&requests[1])["input"],
+            json!(attempt2_expected),
+            "{case}"
+        );
+        assert_eq!(
+            captured_request_body(&requests[2])["input"],
+            json!(attempt3_expected),
+            "{case}"
+        );
+        assert_eq!(
+            captured_request_body(&requests[3])["input"],
+            json!(attempt3_expected),
+            "{case}"
+        );
+        assert_eq!(
+            captured_request_body(&requests[4])["input"],
+            json!(attempt2_expected),
+            "{case}"
+        );
+        assert_eq!(cache.writes.load(Ordering::SeqCst), 1, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn portable_history_websocket_final_retry_handles_missing_call_id_without_status() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let captured = frames.clone();
+    let server = tokio::spawn(async move {
+        for attempt in 0..5 {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = accept_codex_test_websocket(stream).await;
+            let frame = socket.next().await.unwrap().unwrap();
+            let body: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            captured.lock().unwrap().push(body);
+            let events = match attempt {
+                0 => vec![
+                    json!({"type":"codex.response.metadata","headers":{"x-models-etag":"fixture"}}),
+                    json!({"type":"error","error":{"type":"invalid_request_error","code":"invalid_encrypted_content","message":"rejected"}}),
+                ],
+                1 => vec![
+                    json!({"type":"error","error":{"type":"invalid_request_error","code":"missing_required_parameter","param":"input[1].call_id","message":"Missing required parameter: 'input[1].call_id'."}}),
+                ],
+                _ => vec![
+                    json!({"type":"response.completed","response":{"id":"resp_recovered","model":"gpt-5.4","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}),
+                ],
+            };
+            for event in events {
+                socket
+                    .send(Message::Text(event.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+    let accounts = Arc::new(MemoryAccountStore::default());
+    create_account(&accounts, "acct_provider_contract").await;
+    let cache = Arc::new(HistoryCache::default());
+    let provider = with_cache(provider_with_base_url(&accounts, base), cache.clone());
+    let mut body = mixed_history();
+    body["thread_id"] = json!("thread-ws-missing-call-id");
+    // 原下标为 2，剔除 input[1] 加密推理项后出站下标偏移为 1
+    body["input"].as_array_mut().unwrap().insert(
+        2,
+        json!({"type":"function_call_output","output":"old result"}),
+    );
+    let mut attempt2_expected = body["input"].as_array().unwrap().clone();
+    attempt2_expected.retain(|item| item["type"] != "reasoning");
+    let mut attempt3_expected = attempt2_expected.clone();
+    attempt3_expected.remove(1);
+    for turn in 0..2 {
+        if turn == 1 {
+            body["input"] = json!(attempt2_expected);
+        }
+        timeout(
+            Duration::from_secs(5),
+            run_history_committed(
+                provider.clone(),
+                history_operation(body.clone(), true, false),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
+    body["thread_id"] = json!("thread-ws-missing-call-id-other");
+    timeout(
+        Duration::from_secs(5),
+        run_history_committed(provider, history_operation(body, true, false)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    server.abort();
+    let frames = frames.lock().unwrap();
+    assert_eq!(frames.len(), 5);
+    assert_eq!(frames[1]["input"], json!(attempt2_expected));
+    assert_eq!(frames[2]["input"], json!(attempt3_expected));
+    assert_eq!(frames[3]["input"], json!(attempt3_expected));
+    assert_eq!(frames[4]["input"], json!(attempt2_expected));
+    assert_eq!(cache.writes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn portable_history_missing_call_id_safety_boundaries() {
+    // 当前轮（含同时存在旧缺失项但上游点名当前轮下标）与无关参数拒绝均不可触发清理
+    for case in [
+        "only_current",
+        "old_and_current_rejects_current",
+        "unrelated_input_param",
+        "unrelated_model_param",
+        "non_string_param",
+        "unrelated_message_mentions_call_id",
+    ] {
+        let server = MockServer::start().await;
+        let calls = AtomicUsize::new(0);
+        let error_body = match case {
+            // mixed_history 去掉 2 条加密推理后共 6 条，当前轮新项在出站下标 6
+            "only_current" => json!({
+                "error": {
+                    "type": "invalid_request_error",
+                    "code": "missing_required_parameter",
+                    "param": "input[6].call_id",
+                    "message": "Missing required parameter: 'input[6].call_id'.",
+                }
+            }),
+            // 再加 1 条旧缺失项后，当前轮新项在出站下标 7，旧缺失项在出站下标 1
+            "old_and_current_rejects_current" => json!({
+                "error": {
+                    "type": "invalid_request_error",
+                    "code": "missing_required_parameter",
+                    "param": "input[7].call_id",
+                    "message": "Missing required parameter: 'input[7].call_id'.",
+                }
+            }),
+            "unrelated_input_param" => json!({
+                "error": {
+                    "type": "invalid_request_error",
+                    "code": "missing_required_parameter",
+                    "param": "input[0].content",
+                    "message": "Missing required parameter: 'input[0].content'.",
+                }
+            }),
+            "unrelated_model_param" => json!({
+                "error": {
+                    "type": "invalid_request_error",
+                    "code": "missing_required_parameter",
+                    "param": "model",
+                    "message": "Missing required parameter: 'model'.",
+                }
+            }),
+            "non_string_param" => json!({
+                "error": {
+                    "type": "invalid_request_error",
+                    "code": "missing_required_parameter",
+                    "param": 1,
+                    "message": "Missing required parameter: 'input[1].call_id'.",
+                }
+            }),
+            "unrelated_message_mentions_call_id" => json!({
+                "error": {
+                    "type": "invalid_request_error",
+                    "code": "invalid_value",
+                    "param": null,
+                    "message": "Invalid 'input[0].content': cannot contain 'input[1].call_id'.",
+                }
+            }),
+            _ => unreachable!(),
+        };
+        Mock::given(method("POST"))
+            .respond_with(move |_: &wiremock::Request| {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    encrypted_failure(400)
+                } else {
+                    ResponseTemplate::new(400).set_body_json(error_body.clone())
+                }
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+        let accounts = Arc::new(MemoryAccountStore::default());
+        create_account(&accounts, "acct_provider_contract").await;
+        let cache = Arc::new(HistoryCache::default());
+        let provider = with_cache(
+            provider_with_base_url(&accounts, server.uri()),
+            cache.clone(),
+        );
+        let mut body = mixed_history();
+        let input = body["input"].as_array_mut().unwrap();
+        if matches!(
+            case,
+            "old_and_current_rejects_current"
+                | "unrelated_input_param"
+                | "unrelated_model_param"
+                | "non_string_param"
+                | "unrelated_message_mentions_call_id"
+        ) {
+            input.insert(
+                2,
+                json!({"type":"function_call_output","output":"old result"}),
+            );
+        }
+        if matches!(case, "only_current" | "old_and_current_rejects_current") {
+            input.push(json!({"type":"function_call_output","output":"current result"}));
+        }
+        assert!(
+            run_history_committed(provider, history_operation(body, false, false))
+                .await
+                .is_err(),
+            "{case}"
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 2, "{case}");
+        assert_eq!(cache.writes.load(Ordering::SeqCst), 0, "{case}");
+    }
+
+    // 重复 call_id 后再出现缺失 call_id 工具项时，仍须继续阻断密文恢复
+    for trailing_item in [
+        json!({"type":"function_call","name":"lookup","arguments":"{}"}),
+        json!({"type":"function_call_output","output":"result"}),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(encrypted_failure(400))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let accounts = Arc::new(MemoryAccountStore::default());
+        create_account(&accounts, "acct_provider_contract").await;
+        let cache = Arc::new(HistoryCache::default());
+        let provider = with_cache(
+            provider_with_base_url(&accounts, server.uri()),
+            cache.clone(),
+        );
+        let mut body = mixed_history();
+        let input = body["input"].as_array_mut().unwrap();
+        input.insert(
+            4,
+            json!({"type":"function_call","call_id":"call_original","name":"lookup","arguments":"{}"}),
+        );
+        input.insert(5, trailing_item);
+        assert!(
+            run_history_committed(provider, history_operation(body, false, false))
+                .await
+                .is_err()
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        assert_eq!(cache.writes.load(Ordering::SeqCst), 0);
+    }
+}
