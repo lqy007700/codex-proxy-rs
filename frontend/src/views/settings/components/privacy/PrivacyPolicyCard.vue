@@ -2,7 +2,8 @@
 import type { CodexPrivacyPolicy, PrivacyRule } from '@/api/modules/settings/privacy'
 import { ZButton, ZCard, ZIconButton, ZMenuItem, ZPopover, ZSelect, ZSwitch } from '@codex-proxy/ui'
 import { ChevronDown, CircleHelp, Play, Plus } from '@lucide/vue'
-import { computed, shallowRef } from 'vue'
+import { computed, shallowRef, useTemplateRef } from 'vue'
+import TableWidthControl from '@/components/TableWidthControl.vue'
 import PolicyPreview from './PolicyPreview.vue'
 import { createPreset, newRule, presets } from './presets'
 import RuleEditor from './RuleEditor.vue'
@@ -59,6 +60,7 @@ function remove(rule: PrivacyRule) {
     rules: model.value.rules.filter(item => item.id !== rule.id),
   }
 }
+const table = useTemplateRef('table')
 </script>
 
 <template>
@@ -87,6 +89,7 @@ function remove(rule: PrivacyRule) {
                 </ZMenuItem>
               </div>
             </ZPopover>
+            <TableWidthControl v-if="table" :control="table.widthControl" />
           </div>
           <ZButton size="small" variant="text" :disabled="disabled" @click="testOpen = true">
             <template #icon>
@@ -94,7 +97,7 @@ function remove(rule: PrivacyRule) {
             </template>测试规则
           </ZButton>
         </div>
-        <RulesTable :rules="model.rules" :disabled="disabled" @edit="edit($event)" @toggle="toggle" @remove="remove" @reorder="model = { ...model, rules: $event }" />
+        <RulesTable ref="table" :rules="model.rules" :disabled="disabled" @edit="edit($event)" @toggle="toggle" @remove="remove" @reorder="model = { ...model, rules: $event }" />
         <div v-if="model.rules.length" class="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
           <span class="text-z-xs text-z-text-quaternary">按列表顺序执行 · {{ model.rules.length }} 条规则 · {{ stepCount }} / 32 个步骤</span>
           <div class="flex items-center gap-2">

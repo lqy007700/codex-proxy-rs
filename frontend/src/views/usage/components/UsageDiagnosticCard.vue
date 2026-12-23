@@ -2,11 +2,13 @@
 import type { TableColumnSize } from '@codex-proxy/ui'
 import type { getUsageRecordInsightsDiagnostics } from '@/api'
 import { defineTableColumns, ZCard, ZEmpty, ZSegmented, ZTable } from '@codex-proxy/ui'
-
 import { CornerDownRight } from '@lucide/vue'
 import { computed } from 'vue'
+
 import AccountPlanBadge from '@/components/account/AccountPlanBadge.vue'
 import ProviderIconGroup from '@/components/ProviderIconGroup.vue'
+import TableWidthControl from '@/components/TableWidthControl.vue'
+import { useTableWidths } from '@/composables/useTableWidths'
 import { formatLocalizedCompactNumber as formatCompactNumber, formatDuration, formatPercent, formatUsd } from '@/utils/format'
 
 type Diagnostics = Omit<Awaited<ReturnType<typeof getUsageRecordInsightsDiagnostics>>, 'analytics'>
@@ -129,6 +131,7 @@ function diagnosticNameDisplay(name: string) {
     full,
   }
 }
+const { sizedColumns, widthControl, vTableWidths } = useTableWidths(diagnosticColumns, 'usage-diagnostics')
 </script>
 
 <template>
@@ -139,6 +142,7 @@ function diagnosticNameDisplay(name: string) {
     class="max-h-105 min-w-0 w-full xl:h-full"
   >
     <template #actions>
+      <TableWidthControl :control="widthControl" />
       <ZSegmented
         v-model="dimension"
         aria-label="诊断维度"
@@ -152,8 +156,9 @@ function diagnosticNameDisplay(name: string) {
       <ZTable
         v-if="hasData"
         :key="resultDimension"
+        v-table-widths
         class="min-h-0 max-h-80 w-full xl:max-h-none xl:contain-[size]"
-        :columns="diagnosticColumns"
+        :columns="sizedColumns"
         :data="displayItems"
         size="small"
         row-key="key"

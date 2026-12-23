@@ -4,6 +4,7 @@ import type { PricingRow } from './model'
 import { ZCheckbox, ZIconButton, ZTable } from '@codex-proxy/ui'
 import { Pencil, Trash2 } from '@lucide/vue'
 import { computed } from 'vue'
+import { useTableWidths } from '@/composables/useTableWidths'
 import { actionColumn } from '@/utils/table'
 import { effectivePrice, multiplierText, sourceLabels } from './model'
 import PricingUnit from './PricingUnit.vue'
@@ -30,10 +31,12 @@ const columns = computed<TableColumn<PricingRow>[]>(() => ([
 function summaryBand(row: PricingRow) {
   return row.effective.bands.image ? 'image' : 'standard'
 }
+const { sizedColumns, widthControl, vTableWidths } = useTableWidths(columns, 'pricing')
+defineExpose({ widthControl })
 </script>
 
 <template>
-  <ZTable class="[--z-table-row-height:50px]" :columns="columns" :data="rows" row-key="model" :loading="loading" :selected-row-keys="selected" empty-text="没有匹配的模型" show-header-when-empty>
+  <ZTable v-table-widths class="[--z-table-row-height:50px]" :columns="sizedColumns" :data="rows" row-key="model" :loading="loading" :selected-row-keys="selected" empty-text="没有匹配的模型" show-header-when-empty>
     <template v-if="$slots.empty" #empty>
       <slot name="empty" />
     </template>

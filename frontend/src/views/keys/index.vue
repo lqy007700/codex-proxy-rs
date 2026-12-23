@@ -2,12 +2,14 @@
 import type { ApiKey } from '@/api'
 import { ZCard, ZCheckbox, ZConfirmDialog, ZPagination, ZTable } from '@codex-proxy/ui'
 import { ref, shallowRef, watch } from 'vue'
-
 import ApiKeyConfigModal from '@/components/ApiKeyConfigModal.vue'
 import AppPageHeader from '@/components/AppPageHeader.vue'
+
 import LastUsedAtCell from '@/components/LastUsedAtCell.vue'
+import TableWidthControl from '@/components/TableWidthControl.vue'
 import { useAccountGroupCatalog } from '@/composables/useAccountGroupCatalog'
 import { usePageSelection } from '@/composables/usePageSelection'
+import { useTableWidths } from '@/composables/useTableWidths'
 import ApiKeyActions from './components/ApiKeyActions.vue'
 import ApiKeyBatchEditModal from './components/ApiKeyBatchEditModal.vue'
 import ApiKeyBudgetCell from './components/ApiKeyBudgetCell.vue'
@@ -124,6 +126,7 @@ watch(
   [showFormModal, showBatchEdit],
   ([editor, batch]) => (editor || batch) && void loadGroups(),
 )
+const { sizedColumns, widthControl, vTableWidths } = useTableWidths(apiKeyColumns, 'keys')
 </script>
 
 <template>
@@ -144,14 +147,17 @@ watch(
           @create="openCreate"
           @edit-selected="openBatchEdit"
           @delete-selected="showDeleteModal = true"
-        />
+        >
+          <TableWidthControl :control="widthControl" />
+        </ApiKeyFilters>
       </template>
 
       <template #body>
         <div class="flex h-full min-h-0 flex-col">
           <ZTable
+            v-table-widths
             class="min-h-0 flex-1"
-            :columns="apiKeyColumns"
+            :columns="sizedColumns"
             :data="apiKeys"
             :loading="loading"
             :selected-row-keys="selectedRowKeys"

@@ -27,6 +27,7 @@ const search = defineModel<string>('search', { required: true })
       </template>
     </ZInput>
     <div class="flex max-w-full shrink-0 flex-wrap items-center justify-end gap-2 sm:ml-auto">
+      <slot />
       <ZButton
         v-if="selectedCount > 0"
         type="danger" variant="plain"

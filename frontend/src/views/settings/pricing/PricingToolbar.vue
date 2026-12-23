@@ -46,6 +46,7 @@ const providerOptions = computed(() => props.providers.map(value => ({
         />
       </div>
       <ZSelect v-model="source" class="w-32" aria-label="价格来源" :options="[{ label: '全部来源', value: 'all' }, { label: sourceLabels.custom, value: 'custom' }, { label: sourceLabels.synced, value: 'synced' }, { label: sourceLabels.builtin, value: 'builtin' }]" />
+      <slot />
       <div v-if="selectedCount" class="ml-auto flex w-full flex-wrap items-center justify-end gap-2 sm:w-auto" role="group" aria-label="批量操作">
         <span class="inline-flex h-z-control w-full items-center gap-1 whitespace-nowrap text-z text-z-text-secondary sm:mr-1 sm:w-auto" aria-live="polite">
           已选 <span class="font-mono tabular-nums">{{ selectedCount }}</span> 项

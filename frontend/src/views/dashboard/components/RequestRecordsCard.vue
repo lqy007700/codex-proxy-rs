@@ -3,11 +3,13 @@ import type { TableColumn } from '@codex-proxy/ui'
 import type { DashboardHealthTimelinePoint, UsageListRecord } from '@/api'
 import { defineTableColumns, useTableColumns, ZButton, ZCard, ZDatePicker, ZIconButton, ZInput, ZPagination, ZSegmented, ZSelect, ZTableColumnSettings } from '@codex-proxy/ui'
 import { Eye } from '@lucide/vue'
-
 import { computed, shallowRef, useTemplateRef, watch } from 'vue'
 import { useRouter } from 'vue-router'
+
+import TableWidthControl from '@/components/TableWidthControl.vue'
 import { usageRecordColumns } from '@/components/usage/shared/columns'
 import UsageRecordsTable from '@/components/usage/UsageRecordsTable.vue'
+import { useTableWidths } from '@/composables/useTableWidths'
 import { useUsageCallerScope } from '@/composables/useUsageCallerScope'
 import { useUsageTimeRange } from '@/composables/useUsageTimeRange'
 import { useUsageRecordsTable } from '../composables/useUsageRecordsTable'
@@ -125,6 +127,7 @@ const recordColumns = computed<TableColumn<UsageListRecord>[]>(() => isErrorView
       : [column])
   : requestColumns)
 const { visibleColumns, columnOptions, setColumnVisible, setColumnOrder, resetColumns } = useTableColumns(recordColumns, 'usage-requests')
+const { sizedColumns, widthControl, vTableWidths } = useTableWidths(visibleColumns, 'usage-requests')
 
 const detailModal = useTemplateRef<InstanceType<typeof UsageDetailModal>>('detailModal')
 
@@ -199,11 +202,12 @@ watch([timeRange, healthPoint], () => {
               />
 
               <template #actions>
+                <TableWidthControl :control="widthControl" />
                 <ZTableColumnSettings
                   :options="columnOptions"
                   @change="setColumnVisible"
                   @reorder="setColumnOrder"
-                  @reset="resetColumns"
+                  @reset="resetColumns(); widthControl.reset()"
                 />
               </template>
             </UsageFilters>
@@ -211,8 +215,9 @@ watch([timeRange, healthPoint], () => {
 
           <div class="flex min-h-0 min-w-0 flex-col">
             <UsageRecordsTable
+              v-table-widths
               class="min-h-0 flex-1"
-              :columns="visibleColumns"
+              :columns="sizedColumns"
               :rows="records"
               :loading="loading"
               :empty-text="error ? `加载失败：${error}` : '当前筛选下暂无请求'"

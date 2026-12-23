@@ -2,7 +2,9 @@
 import { ZCard, ZCheckbox, ZConfirmDialog, ZPagination, ZTable } from '@codex-proxy/ui'
 import { BotOff, Filter, ImageOff } from '@lucide/vue'
 import AppPageHeader from '@/components/AppPageHeader.vue'
+import TableWidthControl from '@/components/TableWidthControl.vue'
 import { usePageSelection } from '@/composables/usePageSelection'
+import { useTableWidths } from '@/composables/useTableWidths'
 import AccountGroupActions from './components/AccountGroupActions.vue'
 import AccountGroupFilters from './components/AccountGroupFilters.vue'
 import AccountGroupFormModal from './components/AccountGroupFormModal.vue'
@@ -45,6 +47,7 @@ const {
 
 const { allSelected, indeterminate, selectedRowKeys, toggleSelection, toggleAll }
   = usePageSelection(groups, selectedIds)
+const { sizedColumns, widthControl, vTableWidths } = useTableWidths(accountGroupColumns, 'groups')
 </script>
 
 <template>
@@ -64,14 +67,17 @@ const { allSelected, indeterminate, selectedRowKeys, toggleSelection, toggleAll 
           :selected-count="selectedIds.size"
           @create="openCreate"
           @delete-selected="showBatchDeleteModal = true"
-        />
+        >
+          <TableWidthControl :control="widthControl" />
+        </AccountGroupFilters>
       </template>
 
       <template #body>
         <div class="flex h-full min-h-0 flex-col">
           <ZTable
+            v-table-widths
             class="min-h-0 flex-1"
-            :columns="accountGroupColumns"
+            :columns="sizedColumns"
             :data="groups"
             :loading="loading"
             :selected-row-keys="selectedRowKeys"

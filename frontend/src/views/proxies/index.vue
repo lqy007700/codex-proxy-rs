@@ -4,7 +4,9 @@ import { ZButton, ZCard, ZCheckbox, ZConfirmDialog, ZInput, ZPagination, ZTable,
 import { LockKeyhole, Plus, Search, Users, Wifi } from '@lucide/vue'
 import { shallowRef, watch } from 'vue'
 import AppPageHeader from '@/components/AppPageHeader.vue'
+import TableWidthControl from '@/components/TableWidthControl.vue'
 import { usePageSelection } from '@/composables/usePageSelection'
+import { useTableWidths } from '@/composables/useTableWidths'
 import ProxyAccountsModal from './components/ProxyAccountsModal.vue'
 import ProxyActions from './components/ProxyActions.vue'
 import ProxyFormModal from './components/ProxyFormModal.vue'
@@ -63,6 +65,7 @@ const { busy: batchTesting, start: testSelectedProxies } = useProxyBatchTesting(
 watch(search, () => {
   selectedIds.value = new Set()
 })
+const { sizedColumns, widthControl, vTableWidths } = useTableWidths(proxyColumns, 'proxies')
 </script>
 
 <template>
@@ -80,6 +83,7 @@ watch(search, () => {
             </template>
           </ZInput>
           <div class="flex shrink-0 flex-wrap items-center justify-end gap-2 sm:ml-auto">
+            <TableWidthControl :control="widthControl" />
             <ZButton v-if="selectedIds.size" :loading="batchTesting" :disabled="loading" aria-label="批量测试代理" @click="testSelectedProxies(selectedRowKeys)">
               <Wifi class="size-4" />
               批量测试 ({{ selectedIds.size }})
@@ -98,7 +102,7 @@ watch(search, () => {
       </template>
       <template #body>
         <div class="flex h-full min-h-0 flex-col">
-          <ZTable class="min-h-0 flex-1" :columns="proxyColumns" :data="proxies" :loading="loading" :selected-row-keys="selectedRowKeys" :empty-text="search.trim() ? '没有找到匹配的代理，请尝试其他名称' : '暂无代理，请点击新增代理添加'">
+          <ZTable v-table-widths class="min-h-0 flex-1" :columns="sizedColumns" :data="proxies" :loading="loading" :selected-row-keys="selectedRowKeys" :empty-text="search.trim() ? '没有找到匹配的代理，请尝试其他名称' : '暂无代理，请点击新增代理添加'">
             <template #header-selection>
               <ZCheckbox :model-value="allSelected" :indeterminate="indeterminate" :disabled="batchTesting" aria-label="选择当前页代理" @update:model-value="toggleAll" />
             </template>

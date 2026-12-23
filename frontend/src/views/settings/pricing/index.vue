@@ -3,7 +3,8 @@ import type { PricingRow } from './model'
 import type { ModelPricing, PricingChange } from '@/api'
 import { ZButton, ZConfirmDialog, ZEmpty, ZPagination } from '@codex-proxy/ui'
 import { CircleAlert } from '@lucide/vue'
-import { computed, ref, shallowRef } from 'vue'
+import { computed, ref, shallowRef, useTemplateRef } from 'vue'
+import TableWidthControl from '@/components/TableWidthControl.vue'
 import PricingBatchModal from './PricingBatchModal.vue'
 import PricingEditor from './PricingEditor.vue'
 import PricingSyncModal from './PricingSyncModal.vue'
@@ -46,6 +47,7 @@ function requestDelete(row: PricingRow) {
   deleting.value = row
   deleteOpen.value = true
 }
+const table = useTemplateRef('table')
 </script>
 
 <template>
@@ -65,8 +67,10 @@ function requestDelete(row: PricingRow) {
       @set-multiplier="batch(false)"
       @reset="batch(true)"
       @clear="selected = []"
-    />
-    <PricingTable class="min-h-0 flex-1" :rows="error ? [] : visible" :selected="selected" :loading="loading" :disabled="disabled" @toggle="toggle" @toggle-page="togglePage" @edit="edit" @delete="requestDelete">
+    >
+      <TableWidthControl v-if="table" :control="table.widthControl" />
+    </PricingToolbar>
+    <PricingTable ref="table" class="min-h-0 flex-1" :rows="error ? [] : visible" :selected="selected" :loading="loading" :disabled="disabled" @toggle="toggle" @toggle-page="togglePage" @edit="edit" @delete="requestDelete">
       <template v-if="error" #empty>
         <ZEmpty title="价目加载失败" :description="error" :icon="CircleAlert" surface="none" class="w-full max-w-80" role="alert">
           <template #action>

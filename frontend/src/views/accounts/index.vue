@@ -1,15 +1,17 @@
 <script setup lang="ts">
 import type { Account, AccountModelTestDetail } from '@/api'
 import { useTableColumns, ZCard, ZCheckbox, ZConfirmDialog, ZIconButton, ZPagination, ZSegmented, ZTable, ZTableColumnSettings } from '@codex-proxy/ui'
-
 import { Activity, ChevronDown } from '@lucide/vue'
 import { ref, shallowRef } from 'vue'
+
 import AccountPlanBadge from '@/components/account/AccountPlanBadge.vue'
 import AccountGroupMarks from '@/components/AccountGroupMarks.vue'
 import AppPageHeader from '@/components/AppPageHeader.vue'
 import LastUsedAtCell from '@/components/LastUsedAtCell.vue'
 import ProviderIconGroup from '@/components/ProviderIconGroup.vue'
+import TableWidthControl from '@/components/TableWidthControl.vue'
 import { useAccountGroupCatalog } from '@/composables/useAccountGroupCatalog'
+import { useTableWidths } from '@/composables/useTableWidths'
 import { accountCompactIdentityLabel } from '@/utils/accountIdentity'
 import AccountCreateModal from './components/account-create-modal/index.vue'
 import AccountImportTasks from './components/account-import-tasks/index.vue'
@@ -74,6 +76,7 @@ function openConcurrency(account: Account) {
 
 const selectedIds = ref<Set<string>>(new Set())
 const { visibleColumns, columnOptions, setColumnVisible, setColumnOrder, resetColumns } = useTableColumns(accountColumns, 'accounts')
+const { sizedColumns, widthControl, vTableWidths } = useTableWidths(visibleColumns, 'accounts')
 const {
   loading,
   accounts,
@@ -280,11 +283,12 @@ const {
           @edit-selected="openBatchEdit"
         >
           <template #actions>
+            <TableWidthControl :control="widthControl" />
             <ZTableColumnSettings
               :options="columnOptions"
               @change="setColumnVisible"
               @reorder="setColumnOrder"
-              @reset="resetColumns"
+              @reset="resetColumns(); widthControl.reset()"
             />
           </template>
         </AccountFilters>
@@ -293,8 +297,9 @@ const {
       <template #body>
         <div class="flex h-full min-h-0 flex-col">
           <ZTable
+            v-table-widths
             class="min-h-48 flex-1 [--z-table-row-height:72px] contain-size"
-            :columns="visibleColumns"
+            :columns="sizedColumns"
             :data="accounts"
             :loading="loading"
             :selected-row-keys="selectedRowKeys"

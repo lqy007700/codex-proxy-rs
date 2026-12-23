@@ -5,6 +5,7 @@ import { GripVertical, Pencil, Trash2 } from '@lucide/vue'
 import { usePreferredReducedMotion } from '@vueuse/core'
 import { moveArrayElement, useSortable } from '@vueuse/integrations/useSortable'
 import { computed, nextTick, shallowRef, useId, useTemplateRef, watch } from 'vue'
+import { useTableWidths } from '@/composables/useTableWidths'
 import { actionColumn } from '@/utils/table'
 import { actions, scopes } from './presets'
 
@@ -124,6 +125,8 @@ const columns = defineTableColumns<PrivacyRule>([
     label: '',
   },
 ])
+const { sizedColumns, widthControl, vTableWidths } = useTableWidths(columns, 'privacy-rules')
+defineExpose({ widthControl })
 </script>
 
 <template>
@@ -134,7 +137,7 @@ const columns = defineTableColumns<PrivacyRule>([
     <p class="sr-only" role="status" aria-live="polite">
       {{ announcement }}
     </p>
-    <ZTable :columns="columns" :data="rules" size="small" class="[&_tbody>tr>td:last-child]:pr-2!" empty-text="暂无规则，添加一条或从预设开始">
+    <ZTable v-table-widths :columns="sizedColumns" :data="rules" size="small" class="[&_tbody>tr>td:last-child]:pr-2!" empty-text="暂无规则，添加一条或从预设开始">
       <template #enabled="{ row }">
         <div class="flex items-center justify-center">
           <ZSwitch :disabled="disabled" :model-value="row.enabled" :aria-label="`启用规则：${row.name}`" @update:model-value="emit('toggle', row, $event)" />

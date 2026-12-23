@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import type { BackupRecord } from '@/api'
-
 import { defineTableColumns, ZButton, ZCard, ZConfirmDialog, ZIconButton, ZPagination, ZPopover, ZTable } from '@codex-proxy/ui'
 import { CircleHelp, Download, Play, RefreshCw, Trash2 } from '@lucide/vue'
+
+import TableWidthControl from '@/components/TableWidthControl.vue'
+import { useTableWidths } from '@/composables/useTableWidths'
 import { actionColumn } from '@/utils/table'
 
 import BackupStatusBadge from './BackupStatusBadge.vue'
@@ -95,6 +97,7 @@ function canDownload(record: BackupRecord): boolean {
 function canDelete(record: BackupRecord): boolean {
   return record.status === 'completed' || record.status === 'failed'
 }
+const { sizedColumns, widthControl, vTableWidths } = useTableWidths(columns, 'backup-records')
 </script>
 
 <template>
@@ -117,6 +120,7 @@ function canDelete(record: BackupRecord): boolean {
     </template>
     <template #actions>
       <div class="flex flex-wrap items-center gap-2">
+        <TableWidthControl :control="widthControl" />
         <ZButton
           type="primary"
           :loading="creating"
@@ -146,8 +150,9 @@ function canDelete(record: BackupRecord): boolean {
 
     <div class="flex min-h-0 flex-1 flex-col">
       <ZTable
+        v-table-widths
         class="min-h-0 flex-1"
-        :columns="columns"
+        :columns="sizedColumns"
         :data="records"
         row-key="id"
         :loading="loading"

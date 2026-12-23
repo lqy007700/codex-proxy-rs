@@ -2,6 +2,7 @@
 import type { PaginationState as Pagination } from '@codex-proxy/ui'
 import type { KeyUsageRecord, KeyUsageRecordKind } from '@/api/modules/key-usage'
 import { defineTableColumns, useTableColumns, ZCard, ZPagination, ZTable, ZTableColumnSettings } from '@codex-proxy/ui'
+import TableWidthControl from '@/components/TableWidthControl.vue'
 import { usageDataColumns } from '@/components/usage/shared/columns'
 import UsageBillingCell from '@/components/usage/UsageBillingCell.vue'
 import UsageClientIpCell from '@/components/usage/UsageClientIpCell.vue'
@@ -14,12 +15,14 @@ import UsageRouteCell from '@/components/usage/UsageRouteCell.vue'
 import UsageTimeCell from '@/components/usage/UsageTimeCell.vue'
 import UsageTokenCell from '@/components/usage/UsageTokenCell.vue'
 import UsageTransportCell from '@/components/usage/UsageTransportCell.vue'
+import { useTableWidths } from '@/composables/useTableWidths'
 
 defineProps<{ rows: KeyUsageRecord[], pagination: Pagination, loading: boolean, error: string, stale: boolean }>()
 defineEmits<{ pageChange: [page: number], pageSizeChange: [size: number] }>()
 const kind = defineModel<KeyUsageRecordKind>('kind', { required: true })
 const columns = defineTableColumns<KeyUsageRecord>(usageDataColumns)
 const { visibleColumns, columnOptions, setColumnVisible, setColumnOrder, resetColumns } = useTableColumns(columns, 'key-usage-records')
+const { sizedColumns, widthControl, vTableWidths } = useTableWidths(visibleColumns, 'key-usage-records')
 </script>
 
 <template>
@@ -27,14 +30,15 @@ const { visibleColumns, columnOptions, setColumnVisible, setColumnOrder, resetCo
     <template #actions>
       <div class="flex items-center gap-2">
         <UsageRecordStatusFilter v-model="kind" />
-        <ZTableColumnSettings :options="columnOptions" @change="setColumnVisible" @reorder="setColumnOrder" @reset="resetColumns" />
+        <TableWidthControl :control="widthControl" />
+        <ZTableColumnSettings :options="columnOptions" @change="setColumnVisible" @reorder="setColumnOrder" @reset="resetColumns(); widthControl.reset()" />
       </div>
     </template>
     <p v-if="error || stale" role="status" class="mt-0 mb-3 text-z-sm text-z-error-text">
       {{ error || '请求日志刷新失败，暂时保留上次结果' }}
     </p>
     <div class="flex h-120 min-h-0 overflow-hidden">
-      <ZTable class="min-w-0 flex-1" :columns="visibleColumns" :data="rows" :loading="loading" :empty-text="error ? '请求日志加载失败，请点击顶部刷新重试' : '所选条件下暂无记录'">
+      <ZTable v-table-widths class="min-w-0 flex-1" :columns="sizedColumns" :data="rows" :loading="loading" :empty-text="error ? '请求日志加载失败，请点击顶部刷新重试' : '所选条件下暂无记录'">
         <template #model="{ row }">
           <UsageModelCell :record="row" />
         </template>
