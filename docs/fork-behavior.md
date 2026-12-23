@@ -123,6 +123,10 @@ OpenAI OAuth 账号的 `allowCredits` 默认关闭，在账号“额度重置”
 OpenAI 路由与连接池运行覆盖沿用现有请求快照。缺省字段继承 YAML，连接池启用状态沿用部署配置。
 连接池共享状态与代理容量预算保持进程级生命周期；新增连接冻结自己的寿命与空闲回收期限
 
+HTTP 请求通过上游 WS 执行时，确认换号后在新账号上全量重放，实际出站清除旧会话标识。后续轮次仅在新连接的调用方、工作区、隐私配置与完整历史前缀匹配时自动续接。出站中间件或任意请求正文隐私规则生效时停用自动缩减。已有加密历史仍按可移植历史设置和上游拒绝结果处理
+
+允许回退的请求按握手连续停滞时间决定是否转 HTTP/SSE。共享建连的等待者沿用同一份进度，持续收到握手数据时等待可能超过默认的 800 毫秒，仍受 15 秒建连上限和请求期限约束
+
 OpenAI 临时传输恢复状态按“账号 + 逻辑会话”隔离，同一个会话在一个账号上失败，不会把其他账号一起降级。
 账号 `websocketDegraded` 表示至少有一个保留中的会话暂时使用 HTTP/SSE，不代表该账号所有请求都固定走 HTTP
 
@@ -140,6 +144,8 @@ OpenAI 临时传输恢复状态按“账号 + 逻辑会话”隔离，同一个�
 
 | 职责 | 代码与回归入口 |
 | --- | --- |
+| 换号首帧、隐私与历史匹配 | [出站投影](../backend/crates/providers/openai/src/transport/client_stream.rs)、[隐私回归](../backend/crates/providers/openai/tests/provider/contract/privacy.rs)、[长字段摘要](../backend/crates/gateway-protocol/src/string_digests.rs) |
+| 建连进度与回退 | [握手进度](../backend/crates/providers/openai/src/transport/websocket/progress.rs)、[延迟回归](../backend/crates/providers/openai/tests/transport/latency.rs) |
 | 状态隔离、有效期和代次 | [session_transport.rs](../backend/crates/providers/openai/src/session_transport.rs)、[Admin 测试](../backend/crates/providers/openai/tests/admin/mod.rs) |
 | 生成路径和失败反馈 | [execution.rs](../backend/crates/providers/openai/src/provider/execution.rs)、[failure.rs](../backend/crates/providers/openai/src/provider/failure.rs) |
 | 管理投影与恢复入口 | [Provider admin.rs](../backend/crates/providers/openai/src/admin/mod.rs)、[账号用例](../backend/crates/gateway-admin/src/use_case/accounts/mod.rs)、[降级提示](../frontend/src/views/accounts/components/AccountWebSocketDegradedIndicator.vue) |
