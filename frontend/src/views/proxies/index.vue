@@ -189,7 +189,7 @@ watch(search, () => {
       @after-leave="clearCredentials"
     />
     <ZConfirmDialog v-model="showDisable" title="禁用代理" confirm-text="禁用代理" :loading="disabling" @confirm="confirmDisable">
-      <p class="m-0">
+      <p class="m-0 wrap-anywhere">
         确定禁用“{{ pendingDisable?.name }}”吗？
       </p>
       <p class="mt-3 mb-0 text-z-text-secondary">
@@ -197,7 +197,7 @@ watch(search, () => {
       </p>
     </ZConfirmDialog>
     <ZConfirmDialog v-model="showDelete" title="删除代理" confirm-text="删除代理" destructive :loading="deleting" @confirm="confirmDelete">
-      <p class="m-0">
+      <p class="m-0 wrap-anywhere">
         确定删除“{{ pendingDelete?.name }}”吗？
       </p>
       <p class="mt-3 mb-0 text-z-text-secondary">
