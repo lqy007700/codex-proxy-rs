@@ -107,6 +107,37 @@ fn cli_binary_requires_target_architecture_and_exact_embedded_version() {
 }
 
 #[test]
+fn packed_cli_marker_requires_the_exact_version_across_read_boundaries() {
+    let target = ReleaseTarget {
+        client: ClientKind::Cli,
+        platform: Platform::Linux,
+        arch: Architecture::Amd64,
+    };
+    let mut binary = executable(target, "1.5.15");
+    for marker in [
+        "11.6.1\n\0",
+        "0.1.6.1\n\0",
+        "1.6.10\n\0",
+        "1.6.1\0",
+        "1.6.1\nX",
+    ] {
+        binary.extend_from_slice(marker.as_bytes());
+    }
+    assert!(artifact::verify_binary(binary.as_slice(), target, "1.6.1").is_err());
+
+    // 版本数字跨过文件头之后的第二个读取边界
+    binary.resize(1024 + 2 * 65536 - 7, 0);
+    binary.extend_from_slice(b"false1.6.1\n\0");
+    assert!(artifact::verify_binary(binary.as_slice(), target, "1.6.1").is_ok());
+    assert!(artifact::verify_binary(&binary[..binary.len() - 1], target, "1.6.1").is_err());
+    let desktop = ReleaseTarget {
+        client: ClientKind::Desktop,
+        ..target
+    };
+    assert!(artifact::verify_binary(binary.as_slice(), desktop, "1.6.1").is_err());
+}
+
+#[test]
 fn windows_resource_requires_consistent_file_and_product_versions() {
     let mut resource = b"\xbd\x04\xef\xfe\0\0\x01\0".to_vec();
     for word in [2u32 << 16 | 35, 1 << 16, 2 << 16 | 35, 1 << 16] {

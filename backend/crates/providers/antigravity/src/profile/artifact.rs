@@ -193,15 +193,20 @@ pub(crate) fn verify_binary(
         .read_exact(&mut header)
         .map_err(|e| invalid().with_source(e))?;
     architecture(&header, target)?;
-    // 官方 CLI 把版本文件嵌入 Go 制品，保留其换行与终止字节避免匹配依赖版本
-    let marker = format!("\0{version}\n\0").into_bytes();
+    // Go 制品可将 CLI 版本紧接在其他字符串之后，保留终止字节和左侧数字边界
+    let marker = format!("{version}\n\0");
+    let marker = marker.as_bytes();
     let mut tail = header.to_vec();
     let mut chunk = [0; 64 * 1024];
     let mut count = 1024u64;
     let mut found = false;
     loop {
-        if tail.windows(marker.len()).any(|v| v == marker) {
-            found = true;
+        if !found {
+            found = tail.windows(marker.len() + 1).any(|window| {
+                (window[0] == 0
+                    || target.client == ClientKind::Cli && !matches!(window[0], b'0'..=b'9' | b'.'))
+                    && &window[1..] == marker
+            });
         }
         let keep = tail.len().saturating_sub(marker.len());
         tail.drain(..keep);
