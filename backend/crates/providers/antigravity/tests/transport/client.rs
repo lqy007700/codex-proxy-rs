@@ -36,6 +36,7 @@ async fn oauth_refresh_and_native_generate_preserve_grant_profile_and_wire_paylo
             .and(header("accept-encoding", "gzip"))
     };
     post("/v1internal:loadCodeAssist")
+        .and(wiremock::matchers::body_json(json!({"metadata":{}})))
         .respond_with(
             compressed_response(
                 200,
@@ -396,6 +397,54 @@ async fn compressed_control_responses_keep_errors_and_decoded_size_limits() {
         .await;
     let error = client.catalog("fixture").await.err().unwrap();
     assert_eq!(error.kind(), ProviderErrorKind::Transport);
+}
+
+#[tokio::test]
+async fn oauth_web_search_keeps_explicit_client_values_and_filters_account_headers() {
+    use gateway_core::engine::middleware::MiddlewareHeader;
+
+    let server = MockServer::start().await;
+    let origin = url::Url::parse(&server.uri()).unwrap();
+    let mut profile =
+        profile::default_profile(&ReleaseService::new(crate::support::profile::cache()).unwrap());
+    profile.passthrough = true;
+    let client = CloudCodeClient::new(&origin, None, &profile).unwrap();
+    Mock::given(method("POST"))
+        .and(path("/v1internal:generateContent"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let headers = [
+        ("user-agent", "fixture-client/1.6.1"),
+        ("x-goog-api-client", "fixture-client/1.6.1"),
+        ("x-goog-authuser", "caller-user"),
+        ("x-goog-quota-user", "caller-quota"),
+    ]
+    .map(|(name, value)| MiddlewareHeader::new(name, bytes::Bytes::from_static(value.as_bytes())));
+    client
+        .generate_with_credits(
+            "fixture-project",
+            "fixture-model",
+            "fixture-access",
+            br#"{"sessionId":"explicit-session","contents":[]}"#,
+            crate::transport::GenerateMode::WebSearch,
+            &headers,
+            false,
+        )
+        .await
+        .unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    let request = &requests[0];
+    assert_eq!(request.headers["authorization"], "Bearer fixture-access");
+    assert_eq!(request.headers["user-agent"], "fixture-client/1.6.1");
+    assert_eq!(request.headers["x-goog-api-client"], "fixture-client/1.6.1");
+    assert!(!request.headers.contains_key("x-goog-authuser"));
+    assert!(!request.headers.contains_key("x-goog-quota-user"));
+    let body = request.body_json::<serde_json::Value>().unwrap();
+    assert_eq!(body["requestType"], "web_search");
+    assert_eq!(body["request"]["sessionId"], "explicit-session");
 }
 
 #[tokio::test]

@@ -111,6 +111,7 @@ impl From<bool> for GenerateMode {
 
 pub(crate) struct CloudCodeClient {
     passthrough: bool,
+    client_kind: crate::profile::ClientKind,
     client: Client,
     origin: Url,
     system_prompt_part: Box<RawValue>,
@@ -175,6 +176,7 @@ impl CloudCodeClient {
         Ok(Self {
             client,
             passthrough: profile.passthrough,
+            client_kind: profile.client,
             origin: origin.clone(),
             system_prompt_part: serde_json::value::to_raw_value(
                 &json!({"text":profile.system_prompt}),
@@ -190,6 +192,10 @@ impl CloudCodeClient {
             .post(url)
             .bearer_auth(token)
             .header(reqwest::header::ACCEPT_ENCODING, "gzip")
+    }
+
+    pub(super) fn has_cli_profile(&self) -> bool {
+        !self.passthrough && self.client_kind == crate::profile::ClientKind::Cli
     }
 
     pub(crate) async fn catalog(&self, token: &str) -> Result<Catalog, ProviderError> {

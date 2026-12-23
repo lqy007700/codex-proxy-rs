@@ -56,11 +56,16 @@ pub(crate) fn request_headers(
 pub(super) fn managed_header(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     is_transport_managed_request_header(&name)
+        || name.starts_with("x-goog-authenticated-")
         || matches!(
             name.as_str(),
             "authorization" | "cookie" | "cookie2" | "content-type" | "accept"
             | "user-agent" | "x-api-key" | "x-goog-api-key" | "x-goog-user-project"
             | "x-goog-api-client"
+            // Cloud Code 鉴权、账号选择和计费归属取自所选账号
+            | "api-key" | "apikey" | "x-serverless-authorization" | "x-goog-iap-jwt-assertion"
+            | "x-goog-authuser" | "x-goog-quota-user" | "x-aicode-account-track"
+            | "x-goog-ext-525006001-bin"
             // 跨协议入口的账号身份不能成为 AGY 账号或客户端身份
             | "chatgpt-account-id" | "chatgpt-project-id" | "openai-organization"
             | "openai-project" | "x-openai-actor-authorization" | "x-codex-installation-id"

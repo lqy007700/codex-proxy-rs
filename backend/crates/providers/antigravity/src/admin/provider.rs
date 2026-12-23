@@ -60,7 +60,7 @@ impl ProviderAdmin for AntigravityAdmin {
         match plan {
             "g1-pro-tier" => "Google AI Pro",
             "free-tier" => "Antigravity",
-            _ => plan,
+            _ => crate::credential::quota::team_plan_display(plan).unwrap_or(plan),
         }
         .to_owned()
     }

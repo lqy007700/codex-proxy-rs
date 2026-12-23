@@ -57,6 +57,15 @@ async fn native_and_translated_requests_forward_business_headers_with_account_id
         "x-request-id",
         "chatgpt-account-id",
         "x-oai-attestation",
+        "api-key",
+        "apikey",
+        "x-serverless-authorization",
+        "x-goog-iap-jwt-assertion",
+        "X-Goog-Authenticated-User-Email",
+        "x-goog-authuser",
+        "x-goog-quota-user",
+        "x-aicode-account-track",
+        "x-goog-ext-525006001-bin",
     ];
     let mut headers: Vec<_> = forbidden
         .iter()

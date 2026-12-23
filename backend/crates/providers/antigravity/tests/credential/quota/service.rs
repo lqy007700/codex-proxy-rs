@@ -9,9 +9,13 @@ use serde_json::json;
 use std::time::{Duration, SystemTime};
 use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
 
+async fn mock_catalog(server: &MockServer, remaining: serde_json::Value) {
+    Mock::given(path("/v1internal:fetchAvailableModels")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"models":{"fixture-model":{"displayName":"Gemini","quotaInfo":{"remainingFraction":remaining,"resetTime":"2099-01-01T00:00:00Z"}},"other-model":{"displayName":"Claude","quotaInfo":{"remainingFraction":0.8,"resetTime":"2099-01-01T00:00:00Z"}}}}))).mount(server).await;
+}
+
 async fn upstream(server: &MockServer, remaining: serde_json::Value, delay: Duration) {
     Mock::given(path("/v1internal:loadCodeAssist")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"cloudaicompanionProject":"p","currentTier":{"id":"free-tier","name":"Antigravity"},"paidTier":{"id":"g1-pro-tier","name":"Google AI Pro","description":"Google AI Pro subscription"}}))).mount(server).await;
-    Mock::given(path("/v1internal:fetchAvailableModels")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"models":{"fixture-model":{"displayName":"Gemini","quotaInfo":{"remainingFraction":remaining,"resetTime":"2099-01-01T00:00:00Z"}},"other-model":{"displayName":"Claude","quotaInfo":{"remainingFraction":0.8,"resetTime":"2099-01-01T00:00:00Z"}}}}))).mount(server).await;
+    mock_catalog(server, remaining.clone()).await;
     Mock::given(path("/v1internal:retrieveUserQuotaSummary")).respond_with(ResponseTemplate::new(200).set_delay(delay).set_body_json(json!({"groups":[{"displayName":"Gemini Models","buckets":[{"bucketId":"gemini-weekly","displayName":"Weekly","window":"weekly","remainingFraction":0.9,"resetTime":"2099-01-01T00:00:00Z"},{"bucketId":"gemini-5h","displayName":"Five hour","window":"5h","remainingFraction":remaining,"resetTime":"2099-01-01T00:00:00Z"}]},{"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-weekly","displayName":"Weekly","window":"weekly","remainingFraction":0.8,"resetTime":"2099-01-01T00:00:00Z"}]}]}))).mount(server).await;
 }
 
@@ -89,7 +93,7 @@ async fn quota_and_catalog_refresh_use_current_global_identity() {
     upstream(&server, json!(0.5), Duration::ZERO).await;
     let f = Fixture::new(&server.uri());
     let account = f.store.primary().loaded.lock().unwrap().account.clone();
-    for (version, changelist) in [("1.5.14", ""), ("1.5.15", "; cl=1027820220")] {
+    for (version, changelist) in [("1.6.1", ""), ("1.5.15", "; cl=1027820220")] {
         *f.store.request_profile.lock().unwrap() = Some(crate::profile::object(
             json!({"client":"cli","platform":"linux","versionMode":"fixed","clientVersion":version,"arch":null}),
         ));
@@ -99,6 +103,14 @@ async fn quota_and_catalog_refresh_use_current_global_identity() {
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests.len() - before, 5);
         for request in &requests[before..] {
+            let body = match request.url.path() {
+                "/v1internal:loadCodeAssist" => json!({"metadata":{"ideType":"ANTIGRAVITY"}}),
+                "/v1internal:retrieveUserQuotaSummary" | "/v1internal:fetchAvailableModels" => {
+                    json!({"project":"p"})
+                }
+                other => panic!("unexpected path {other}"),
+            };
+            assert_eq!(request.body_json::<serde_json::Value>().unwrap(), body);
             assert_eq!(
                 request.headers["user-agent"],
                 format!(
@@ -112,6 +124,97 @@ async fn quota_and_catalog_refresh_use_current_global_identity() {
     assert!(f.quota.refresh(account.id()).await.is_err());
     assert!(f.catalog.account_models(account.id(), true).await.is_err());
     assert_eq!(server.received_requests().await.unwrap().len(), 10);
+}
+
+#[tokio::test]
+async fn team_tiers_keep_plan_snapshots_and_project_only_observed_buckets() {
+    use crate::support::{context, request};
+    use gateway_core::engine::provider::Provider as _;
+
+    let server = MockServer::start().await;
+    mock_catalog(&server, json!(0.5)).await;
+    Mock::given(path("/v1internal:retrieveUserQuotaSummary"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"groups":[
+            {"displayName":"Workspace information","description":"Models within this group: Gemini"},
+            {"displayName":"Gemini Models","buckets":[
+                {"bucketId":"gemini-weekly","displayName":"Weekly","window":"weekly","remainingFraction":0.75}
+            ]}
+        ]})))
+        .mount(&server)
+        .await;
+    let f = Fixture::new(&server.uri());
+    let standard = "ws-gemini-teams-standard-tier";
+    let premium = "ws-gemini-teams-premium-tier";
+    for (paid, current, plan, display, balance) in [
+        (
+            json!({"id":standard}),
+            "free-tier",
+            standard,
+            Some("Team Standard"),
+            None,
+        ),
+        (
+            json!({"id":"","description":"  ","availableCredits":[
+                {"creditType":"GOOGLE_ONE_AI","creditAmount":"7"}
+            ]}),
+            premium,
+            premium,
+            Some("Team Premium"),
+            Some("7"),
+        ),
+        (
+            json!({"id":premium,"description":"Google Team plan"}),
+            standard,
+            premium,
+            Some("Google Team plan"),
+            None,
+        ),
+        (json!(null), standard, standard, Some("Team Standard"), None),
+        (
+            json!({"id":"ws-paygo-standard-tier"}),
+            standard,
+            "ws-paygo-standard-tier",
+            None,
+            None,
+        ),
+    ] {
+        let _mock = Mock::given(path("/v1internal:loadCodeAssist"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "cloudaicompanionProject":"p","paidTier":paid,"currentTier":{"id":current}
+            })))
+            .mount_as_scoped(&server)
+            .await;
+        let account = f.store.primary().loaded.lock().unwrap().account.clone();
+        f.quota.refresh(account.id()).await.unwrap();
+        let view = f.quota.read(account.id()).await.unwrap();
+        assert_eq!(view.plan_type.as_deref(), Some(plan));
+        assert_eq!(view.plan_type_display.as_deref(), display);
+        assert_eq!(
+            view.credits
+                .as_ref()
+                .and_then(|credits| credits.balance.as_deref()),
+            balance
+        );
+        assert_eq!(view.windows.len(), 1);
+        assert_eq!(view.windows[0].key, "gemini-weekly");
+        assert_eq!(view.windows[0].used_percent, Some(25.0));
+        assert!(!view.limit_reached);
+        let profile = crate::profile::default_profile(
+            &crate::profile::ReleaseService::new(crate::support::profile::cache()).unwrap(),
+        );
+        let stream = f
+            .provider
+            .clone()
+            .execute(
+                request(false),
+                context(profile.frozen(), CancellationToken::new()),
+            )
+            .await
+            .unwrap();
+        let snapshot = stream.metadata().account_snapshot().unwrap();
+        assert_eq!(snapshot.plan_type_snapshot.as_deref(), Some(plan));
+        assert_eq!(snapshot.plan_type_display_snapshot.as_deref(), display);
+    }
 }
 
 #[tokio::test]

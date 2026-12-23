@@ -114,8 +114,18 @@ impl QuotaService {
             client.quota_summary(&material.access_token, &info.project),
         )
         .map_err(upstream)?;
+        let tier = match (info.paid_tier, info.current_tier) {
+            (Some(mut paid), Some(current))
+                if paid.id.trim().is_empty() && super::team_plan_display(&current.id).is_some() =>
+            {
+                // 只补全已识别的套餐 ID，点数和说明继续取自原先选中的套餐对象
+                paid.id = current.id;
+                Some(paid)
+            }
+            (paid, current) => paid.or(current),
+        };
         let doc = Document {
-            tier: info.paid_tier.or(info.current_tier),
+            tier,
             bucket_models: super::document::bucket_models(&summary, &catalog),
             summary,
             models: catalog

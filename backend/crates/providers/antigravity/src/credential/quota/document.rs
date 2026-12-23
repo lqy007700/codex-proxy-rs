@@ -116,12 +116,12 @@ impl Document {
     }
 
     pub(super) fn plan_type_display(&self) -> Option<String> {
-        self.tier
-            .as_ref()?
-            .description
+        let tier = self.tier.as_ref()?;
+        tier.description
             .as_deref()
             .map(str::trim)
             .filter(|description| !description.is_empty())
+            .or_else(|| super::team_plan_display(&tier.id))
             .map(str::to_owned)
     }
 

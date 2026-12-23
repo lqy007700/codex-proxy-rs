@@ -85,6 +85,8 @@ pub(crate) struct QuotaGroup {
     #[serde(skip_serializing)]
     pub(crate) description: Option<String>,
     pub(crate) display_name: String,
+    // 仅供说明的 Workspace 分组可以省略额度桶
+    #[serde(default)]
     pub(crate) buckets: Vec<QuotaBucket>,
 }
 
@@ -100,9 +102,14 @@ pub(crate) struct QuotaBucket {
 
 impl CloudCodeClient {
     pub(crate) async fn account_info(&self, token: &str) -> Result<AccountInfo, ProviderError> {
+        let metadata = if self.has_cli_profile() {
+            json!({"ideType":"ANTIGRAVITY"})
+        } else {
+            json!({})
+        };
         let info: AccountInfo = control(
             self.post("loadCodeAssist", token)
-                .json(&json!({"metadata":{}})),
+                .json(&json!({"metadata":metadata})),
             token,
         )
         .await?;
