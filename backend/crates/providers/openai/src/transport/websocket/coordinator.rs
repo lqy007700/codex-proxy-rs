@@ -30,6 +30,7 @@ use super::{
         WebSocketPoolAcquire, WebSocketPoolBypassReason, WebSocketPoolConnectLease,
         WebSocketPoolConnectOutcome, WebSocketPoolDecision, WebSocketPoolLease,
     },
+    progress::OpeningProgress,
     pump::{PumpLogContext, PumpedWebSocket, transport_metric_reason},
 };
 use crate::transport::protocol::responses::CodexResponsesRequest;
@@ -329,7 +330,7 @@ async fn prepare_pooled_websocket(
 }
 
 struct PooledWebSocketConnectWaiter {
-    started_at: tokio::time::Instant,
+    progress: OpeningProgress,
     receiver: oneshot::Receiver<Result<PooledWebSocketHandoff, CodexWebSocketExchangeError>>,
 }
 
@@ -344,14 +345,24 @@ impl PooledWebSocketConnectWaiter {
         &mut self,
         fast_path_budget: Option<Duration>,
     ) -> Result<WebSocketFastPath<PooledWebSocketHandoff>, CodexWebSocketExchangeError> {
-        let received =
-            match wait_for_fast_path(self.started_at, fast_path_budget, &mut self.receiver).await {
-                WebSocketFastPath::Ready(received) => received,
-                WebSocketFastPath::Missed => {
-                    // 熔断许可仍归后台 opening 持有，前台停止等待不等于建连失败
-                    return Ok(WebSocketFastPath::Missed);
+        let received = match wait_for_fast_path(
+            &self.progress,
+            fast_path_budget,
+            &mut self.receiver,
+            async |received| {
+                if let Ok(Ok(handoff)) = received {
+                    handoff.lease.put(*handoff.connection).await;
                 }
-            };
+            },
+        )
+        .await
+        {
+            WebSocketFastPath::Ready(received) => received,
+            WebSocketFastPath::Missed => {
+                // 熔断许可仍归后台 opening 持有，前台停止等待不等于建连失败
+                return Ok(WebSocketFastPath::Missed);
+            }
+        };
         received
             .map_err(|_| CodexWebSocketExchangeError::SharedConnectFailed)?
             .map(WebSocketFastPath::Ready)
@@ -367,7 +378,8 @@ fn start_pooled_websocket_connect(
 ) -> PooledWebSocketConnectWaiter {
     let proxy_permit = connect_lease.take_proxy_permit();
     let task_key = connect_lease.key().clone();
-    let started_at = connect_lease.started_at();
+    let progress = connect_lease.progress.clone();
+    let started_at = progress.started_at;
     let cancellation = connect_lease.cancellation_token();
     let context = PumpLogContext::new(
         Some(task_key.account_id().to_owned()),
@@ -390,7 +402,7 @@ fn start_pooled_websocket_connect(
                 );
                 return;
             }
-            result = connect_websocket_connection(&connection, context, fast_path, proxy_permit) => result,
+            result = connect_websocket_connection(&connection, context, fast_path, &connect_lease.progress, proxy_permit) => result,
         };
         match finish_breaker_attempt(permit, connected) {
             Ok((connection, connect_elapsed)) => {
@@ -452,10 +464,7 @@ fn start_pooled_websocket_connect(
             }
         }
     });
-    PooledWebSocketConnectWaiter {
-        started_at,
-        receiver,
-    }
+    PooledWebSocketConnectWaiter { progress, receiver }
 }
 
 fn opening_failure_reason(error: &CodexWebSocketExchangeError) -> &'static str {
@@ -494,15 +503,22 @@ async fn connect_with_budget(
     context: PumpLogContext,
     proxy_permit: Option<pool::ProxyConnectionPermit>,
 ) -> Result<WebSocketFastPath<(PooledWebSocketConnection, Duration)>, CodexWebSocketExchangeError> {
+    let progress = OpeningProgress::new();
     match wait_for_fast_path(
-        TokioInstant::now(),
+        &progress,
         fast_path_budget,
         connect_websocket_connection(
             connection,
             context,
             fast_path_budget.is_some(),
+            &progress,
             proxy_permit,
         ),
+        async |connected| {
+            if let Ok((connection, _)) = connected {
+                connection.websocket.abort_and_wait().await;
+            }
+        },
     )
     .await
     {
@@ -515,11 +531,12 @@ async fn connect_websocket_connection(
     connection: &CodexWebSocketConnection,
     context: PumpLogContext,
     fast_path: bool,
+    progress: &OpeningProgress,
     proxy_permit: Option<pool::ProxyConnectionPermit>,
 ) -> Result<(PooledWebSocketConnection, Duration), CodexWebSocketExchangeError> {
     let started_at = Instant::now();
     let (websocket, response) =
-        connect_pumped_websocket(connection, context, fast_path, proxy_permit).await?;
+        connect_pumped_websocket(connection, context, fast_path, progress, proxy_permit).await?;
     Ok((
         PooledWebSocketConnection {
             websocket,
@@ -582,22 +599,36 @@ async fn wait_for_shared_connect(
     waiter: pool::WebSocketPoolConnectWaiter,
     fast_path_budget: Option<Duration>,
 ) -> WebSocketFastPath<WebSocketPoolConnectOutcome> {
-    wait_for_fast_path(waiter.started_at(), fast_path_budget, waiter.wait()).await
+    let progress = waiter.progress.clone();
+    wait_for_fast_path(&progress, fast_path_budget, waiter.wait(), async |_| {}).await
 }
 
 // 同一次 opening 的所有等待者共享截止时间
 async fn wait_for_fast_path<F: Future>(
-    started_at: TokioInstant,
+    progress: &OpeningProgress,
     budget: Option<Duration>,
     future: F,
+    release_late: impl AsyncFnOnce(F::Output),
 ) -> WebSocketFastPath<F::Output> {
     let Some(budget) = budget else {
         return WebSocketFastPath::Ready(future.await);
     };
-    match timeout_at(started_at + budget, future).await {
-        Ok(value) => WebSocketFastPath::Ready(value),
-        Err(_) => WebSocketFastPath::Missed,
+    // 只在原定期限到达时检查进展，避免每个握手分片唤醒全部等待者
+    tokio::pin!(future);
+    while let Some(deadline) = progress.deadline(budget) {
+        if deadline <= TokioInstant::now() {
+            break;
+        }
+        if let Ok(value) = timeout_at(deadline, &mut future).await {
+            // timeout_at 优先轮询建连；最后一段握手和计时器可能在同一次唤醒中就绪
+            if progress.deadline(budget).is_none() {
+                release_late(value).await;
+                break;
+            }
+            return WebSocketFastPath::Ready(value);
+        }
     }
+    WebSocketFastPath::Missed
 }
 
 fn bypass_unavailable_error(reason: WebSocketPoolBypassReason) -> CodexWebSocketExchangeError {

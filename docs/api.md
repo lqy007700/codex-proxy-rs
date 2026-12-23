@@ -2197,7 +2197,7 @@ Redis 操作回执保留 30 天；预览日志在到期 30 天后随新预览按
 
 `openaiRequestSettings` 支持 `residency` 和 `accountRoutingOverride`，字段值为字符串或 `null`，`null` 表示省略请求头。
 `openaiWebsocketPool` 支持 `maxAgeMs`、`maxConnecting`、`fastPathBudgetMs`、`idleTimeoutMs` 和 `streamIdleTimeoutMs`。
-数值须为正整数，建连前台等待为 1–15000 毫秒，流式空闲超时可设 0 以使用默认值。
+数值须为正整数，`fastPathBudgetMs` 限制建连连续无进展的等待时间，范围为 1–15000 毫秒，流式空闲超时可设 0 以使用默认值。
 更新时省略整个对象会保留当前覆盖。提交对象会替换该组，省略的成员沿用启动配置，空对象恢复整组继承。读取返回已保存的覆盖值
 
 位置检测返回 `status: detected` 与 `location`，双栈出口时区不一致时返回 `conflict`，

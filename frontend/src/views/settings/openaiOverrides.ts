@@ -29,7 +29,7 @@ export const websocketPoolFields = [
   {
     key: 'fastPathBudgetMs',
     label: '建连等待时间',
-    help: '允许回退 HTTP 的请求等待建连的时间，可填 1～15000 毫秒',
+    help: '建连期间连续无进展的最长等待时间，可填 1～15000 毫秒，TCP 连通或收到握手数据后重新计时，总时长仍受建连和请求期限限制',
     min: 1,
     max: 15_000,
   },

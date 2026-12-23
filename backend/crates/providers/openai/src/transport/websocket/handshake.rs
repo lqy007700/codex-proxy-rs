@@ -6,9 +6,7 @@ use bytes::Bytes;
 use gateway_core::error::ProxyConnectionHint;
 use gateway_protocol::openai::events;
 use tokio::{io::BufWriter, time::timeout};
-use tokio_tungstenite::{
-    Connector, MaybeTlsStream, client_async_tls_with_config, connect_async_tls_with_config,
-};
+use tokio_tungstenite::{Connector, MaybeTlsStream, client_async_tls_with_config};
 use tungstenite::{
     self,
     extensions::{ExtensionsConfig, compression::deflate::DeflateConfig},
@@ -34,6 +32,7 @@ use super::{
         WebSocketContinuationRequirement,
     },
     pool::CodexWebSocketConnectionMetadata,
+    progress::OpeningProgress,
     pump::{PumpLogContext, PumpedWebSocket, RawWsStream},
 };
 
@@ -152,16 +151,18 @@ pub fn responses_websocket_endpoint(base_url: &str) -> String {
 pub(super) async fn connect_sideband_websocket(
     connection: &CodexWebSocketConnection,
 ) -> Result<(RawWsStream, WsResponse<Option<Vec<u8>>>), CodexWebSocketExchangeError> {
-    connect_websocket(connection, false).await
+    connect_websocket(connection, false, &OpeningProgress::new()).await
 }
 
 pub(super) async fn connect_pumped_websocket(
     connection: &CodexWebSocketConnection,
     context: PumpLogContext,
     fast_path: bool,
+    progress: &OpeningProgress,
     proxy_permit: Option<super::pool::ProxyConnectionPermit>,
 ) -> Result<(PumpedWebSocket, WsResponse<Option<Vec<u8>>>), CodexWebSocketExchangeError> {
-    let (raw, response) = connect_websocket(connection, fast_path).await?;
+    let (raw, response) = connect_websocket(connection, fast_path, progress).await?;
+    progress.finish();
     Ok((PumpedWebSocket::new(raw, context, proxy_permit), response))
 }
 
@@ -194,6 +195,7 @@ pub(super) fn websocket_connection_metadata(
 async fn connect_websocket(
     connection: &CodexWebSocketConnection,
     fast_path: bool,
+    progress: &OpeningProgress,
 ) -> Result<(RawWsStream, WsResponse<Option<Vec<u8>>>), CodexWebSocketExchangeError> {
     let request = websocket_handshake_request(connection)?;
     let connector = tls::maybe_build_rustls_client_config_with_custom_ca()
@@ -224,23 +226,7 @@ async fn connect_websocket(
             crate::transport::connection::acquire().await
         }
         .map_err(tungstenite::Error::Io)?;
-        // 保留原生直连握手，显式出口不继承全局代理
-        if connection.outbound_proxy.is_none()
-            && matches!(
-                tungstenite::proxy::ProxyConfig::from_env(request.uri()),
-                Ok(None)
-            )
-        {
-            let (websocket, response) = connect_async_tls_with_config(
-                request,
-                Some(websocket_config(connection)),
-                false,
-                connector,
-            )
-            .await?;
-            return Ok((Box::new(websocket) as RawWsStream, response));
-        }
-        let stream = dial_account(connection, &mut proxy_hint).await?;
+        let stream = dial_account(connection, &mut proxy_hint, progress).await?;
         match stream {
             MaybeTlsStream::Plain(tcp) => {
                 let (websocket, response) = client_async_tls_with_config(
@@ -284,7 +270,11 @@ async fn connect_websocket(
 async fn dial_account(
     connection: &CodexWebSocketConnection,
     proxy_hint: &mut Option<ProxyConnectionHint>,
-) -> Result<MaybeTlsStream<tokio::net::TcpStream>, tungstenite::Error> {
+    progress: &OpeningProgress,
+) -> Result<
+    MaybeTlsStream<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + use<>>,
+    tungstenite::Error,
+> {
     use tokio::net::lookup_host;
     use tungstenite::proxy::ProxyConfig;
     let invalid =
@@ -297,7 +287,10 @@ async fn dial_account(
     };
     let port = endpoint.port_or_known_default().ok_or_else(invalid)?;
     let Some(proxy) = connection.outbound_proxy.as_ref() else {
-        return Ok(MaybeTlsStream::Plain(connect_tcp(host, port).await?));
+        // 直连也需在 TLS 和 Upgrade 前观测底层 socket，且不继承全局代理
+        return Ok(MaybeTlsStream::Plain(
+            progress.connected(connect_tcp(&dns_host, port).await?),
+        ));
     };
     *proxy_hint = Some(ProxyConnectionHint::InvalidConfiguration);
     let mut proxy_url = url::Url::parse(proxy.expose_url()).map_err(|_| invalid())?;
@@ -315,7 +308,7 @@ async fn dial_account(
         _ => config.host.clone(),
     };
     *proxy_hint = Some(ProxyConnectionHint::Unreachable);
-    let tcp = connect_tcp(&proxy_host, config.port).await?;
+    let tcp = progress.connected(connect_tcp(&proxy_host, config.port).await?);
     let stream = if tls_proxy {
         *proxy_hint = None;
         let tls = tls::account_proxy_tls_config().map_err(|_| invalid())?;
