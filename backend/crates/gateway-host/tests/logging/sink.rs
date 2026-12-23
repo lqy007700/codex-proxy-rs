@@ -88,7 +88,23 @@ fn write_failure_marks_log_completeness_unhealthy_even_after_writes_recover() {
         });
         fs::remove_dir(&blocked).unwrap();
         tracing::info!(target: REQUEST_DUMP_LOG_TARGET, marker="after-recovery");
+        let system = bundle.system_operations();
         drop(bundle);
+        let metrics = system.file_log_metrics();
+        let dump = metrics
+            .iter()
+            .find(|m| m.channel == "request-dump")
+            .unwrap();
+        assert_eq!(dump.rotation.count, 2);
+        // 首次打开新卷失败、重试和退出各同步一次，不计归档压缩
+        assert_eq!((dump.sync.count, dump.sync_failures), (3, 0));
+        assert!(dump.sync.max_micros >= dump.sync.last_micros);
+        assert!(
+            metrics
+                .iter()
+                .filter(|m| m.channel != "request-dump")
+                .all(|m| m.regular.peak_items == 0)
+        );
         assert!(matches!(
             runtime.block_on(health.check()),
             HealthState::Unhealthy(_)
@@ -137,6 +153,14 @@ fn blocked_file_output_keeps_http_and_streaming_responsive_and_reserves_errors()
                 .unwrap()
                 .success()
         );
+        // macOS 与 Linux 对管道的 sync_all 支持不同，按实际系统调用校验失败计数
+        let fifo_sync_failed = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&fifo)
+            .unwrap()
+            .sync_all()
+            .is_err();
         let (release, released) = std::sync::mpsc::channel();
         let reader = std::thread::spawn(move || {
             // 超时只用于让旧的同步实现能退出测试，接口必须在解除阻塞之前完成
@@ -212,8 +236,41 @@ fn blocked_file_output_keeps_http_and_streaming_responsive_and_reserves_errors()
             assert!(message.contains("0 warnings/errors"), "{message}");
             server.abort();
         });
+        let system = bundle.system_operations();
+        let metrics = system.file_log_metrics();
+        let [app] = &metrics[..] else {
+            panic!("expected only application logs")
+        };
+        assert_eq!(app.channel, "application");
+        assert_eq!(app.regular.limit_items, 4096);
+        assert_eq!(app.regular.items, app.regular.limit_items);
+        assert_eq!(app.regular.peak_items, app.regular.items);
+        assert!(app.regular.bytes > 0 && app.regular.peak_bytes >= app.regular.bytes);
+        assert_eq!(app.reserve.items, 4);
+        assert_eq!(app.reserve.peak_items, 4);
+        assert!(app.rejected_items > 0);
+        assert_eq!((app.rejected_bytes, app.rejected_closed), (0, 0));
         release.send(()).unwrap();
         drop(bundle);
+        let drained = system.file_log_metrics();
+        let app = &drained[0];
+        assert_eq!(
+            (
+                app.regular.items,
+                app.regular.bytes,
+                app.reserve.items,
+                app.reserve.bytes
+            ),
+            (0, 0, 0, 0)
+        );
+        assert_eq!(app.rotation.count, 1);
+        assert!(app.rotation.max_micros >= app.rotation.last_micros);
+        assert_eq!(
+            (app.sync.count, app.sync_failures),
+            (2, u64::from(fifo_sync_failed))
+        );
+        tracing::info!(target: APPLICATION_LOG_TARGET, "after shutdown");
+        assert_eq!(system.file_log_metrics()[0].rejected_closed, 1);
         let body = reader.join().unwrap();
         assert_eq!(
             body.lines()

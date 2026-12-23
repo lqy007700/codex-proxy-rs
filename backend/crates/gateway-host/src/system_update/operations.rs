@@ -35,6 +35,8 @@ use super::{OperationError, SystemUpdateConfig, conflict, internal, invalid, ups
 /// gateway-admin 消费的真实进程/文件系统操作实现
 #[derive(Clone)]
 pub struct ProcessSystemOperations {
+    pub(crate) log_metrics:
+        Arc<dyn Fn() -> Vec<gateway_admin::model::system::FileLogMetrics> + Send + Sync>,
     cancellation: CancellationToken,
     events: Arc<UpdateEvents>,
     config: Arc<SystemUpdateConfig>,
@@ -60,6 +62,7 @@ impl ProcessSystemOperations {
             ReleaseFiles::installed(&config)
         }));
         Self {
+            log_metrics: Arc::new(Vec::new),
             cancellation,
             events: Arc::new(UpdateEvents::default()),
             config: Arc::new(config),
@@ -348,6 +351,10 @@ impl ProcessSystemOperations {
 
 #[async_trait]
 impl SystemOperations for ProcessSystemOperations {
+    fn file_log_metrics(&self) -> Vec<gateway_admin::model::system::FileLogMetrics> {
+        (self.log_metrics)()
+    }
+
     async fn version(&self) -> Result<SystemVersion, OperationError> {
         let detail = self.update_detail(false, None).await?;
         Ok(SystemVersion {

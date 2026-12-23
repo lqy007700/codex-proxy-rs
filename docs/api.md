@@ -3150,6 +3150,7 @@ Provider metadata 分别保留 `requestedServiceTier` 与 `upstreamServiceTier` 
 
 | 方法 | 路由 | 主要 query/body | 说明 |
 | --- | --- | --- | --- |
+| `GET` | `/api/admin/system/logging` | 无 | 当前进程各文件日志通道的队列和写盘指标 |
 | `GET` | `/api/admin/system/version` | 无 | 当前构建、部署模式和可用更新 |
 | `GET` | `/api/admin/system/update/detail` | `refresh=true\|false`、`channel?` | 按临时通道读取或刷新 Release 详情 |
 | `GET` | `/api/admin/system/update/events` | 无 | SSE 更新事件流 |
@@ -3157,6 +3158,13 @@ Provider metadata 分别保留 `requestedServiceTier` 与 `upstreamServiceTier` 
 | `GET` | `/api/admin/system/update/status` | 无 | 查询当前更新或回滚状态 |
 | `POST` | `/api/admin/system/rollback` | 无 | 回滚到保留的上一版本 |
 | `POST` | `/api/admin/system/restart` | 无 | 校验安装文件并重启 |
+
+`GET /api/admin/system/logging` 需要管理员登录。`data` 为已启用文件通道的快照数组，未启用时为 `[]`。
+`channel` 为 `application`、`oauth-recovery` 或 `request-dump`，响应不包含日志正文和路径。峰值与累计计数在进程重启后重置
+
+- `regular` 和 `reserve` 分别是普通额度和 WARN / ERROR 预留额度。`items`、`bytes` 包含尚未刷新完成的在途批次，字节预算含队列命令开销。`peakItems`、`peakBytes` 为峰值，`limitItems`、`limitBytes` 为上限
+- `rejectedItems`、`rejectedBytes`、`rejectedClosed` 分别统计最终因条数、字节或输出关闭被拒收的记录数。成功使用预留额度的记录不计入拒收
+- `rotation` 和 `sync` 分别记录轮转与原始文件同步的 `count`、`lastMicros`、`maxMicros`，耗时单位为微秒。轮转包含同步与归档，两个耗时不能相加。`syncFailures` 统计原始文件同步失败次数，不含压缩文件同步
 
 在线更新遵循[版本命名与升级规则](../deploy/README.md#版本命名与升级规则)。版本接口的
 `updateChannel` 由当前版本推导，取值为 `stable`、`alpha`、`beta`、`rc`、`exp`，无法识别时为 `unknown`。

@@ -589,6 +589,9 @@ OAuth 恢复开关为 `host.logging.oauth_recovery`，默认关闭，与普通�
 容量不足时不会提前删除保留窗口内日志，必须根据完整日期的压缩后实际用量规划空间，并监控磁盘余量和
 健康探针。Docker stdout 的独立轮转不承担应用文件日志的完整保留承诺
 
+管理员可通过 `GET /api/admin/system/logging` 比较各通道的当前占用、峰值和上限。
+排查拥堵时，结合拒收计数增量、轮转耗时和原始文件同步失败次数判断，字段见[管理接口](../docs/api.md#11-版本更新与重启)
+
 完整运行时、Provider、revision 与恢复边界见 [架构文档](../docs/architecture.md)
 
 ## 请求错误排查

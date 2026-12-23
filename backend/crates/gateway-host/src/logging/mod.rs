@@ -4,6 +4,7 @@ use std::env;
 use std::io;
 use std::sync::Arc;
 
+use gateway_admin::model::system::FileLogMetrics;
 use gateway_core::health::HealthProbe;
 use tracing_appender::non_blocking::{NonBlockingBuilder, WorkerGuard};
 use tracing_subscriber::EnvFilter;
@@ -11,9 +12,11 @@ use tracing_subscriber::{Layer as _, layer::SubscriberExt as _, util::Subscriber
 
 use crate::config::LoggingConfig;
 
+mod channel;
 mod sink;
 mod writer;
 
+use channel::FileChannel;
 use sink::{FileLogGuard, FileLogSink, LogHealth};
 use writer::{LogRetention, RotatingLogWriter};
 
@@ -31,7 +34,7 @@ const REQUEST_DUMP_LOG_FILE_PREFIX: &str = "codex-proxy-rs-request-dump";
 /// 文件日志在正常退出时排空队列并等待落盘；控制台日志单独持有守卫
 pub struct LogGuard {
     _stdout: Vec<WorkerGuard>,
-    _files: Vec<FileLogGuard>,
+    files: Vec<FileLogGuard>,
     health: Arc<LogHealth>,
 }
 
@@ -184,7 +187,7 @@ pub fn initialize_logging(
         .map_err(|_| LogError::AlreadyInitialized)?;
     Ok(LogGuard {
         _stdout: guards,
-        _files: file_guards,
+        files: file_guards,
         health,
     })
 }
@@ -223,6 +226,16 @@ fn stdout_filter_directive(directive: &str, persistent_log_enabled: bool) -> Str
 }
 
 impl LogGuard {
+    // 管理端只持有计数器，不持有队列发送端或写线程守卫
+    pub(crate) fn metrics_source(&self) -> Arc<dyn Fn() -> Vec<FileLogMetrics> + Send + Sync> {
+        let channels: Vec<_> = self
+            .files
+            .iter()
+            .map(|guard| Arc::clone(&guard.channel))
+            .collect();
+        Arc::new(move || channels.iter().map(|channel| channel.snapshot()).collect())
+    }
+
     pub(crate) fn health_probe(&self) -> Arc<dyn HealthProbe> {
         self.health.clone()
     }
@@ -241,15 +254,17 @@ fn create_file_writer(
         .max_file_size_mb
         .checked_mul(1024 * 1024)
         .ok_or(LogError::SizeOverflow)?;
+    let channel = Arc::new(FileChannel::new(prefix));
     let writer = RotatingLogWriter::open(
         config.file.directory.clone(),
         prefix,
         maximum_bytes,
         retention,
         Arc::clone(&health),
+        Arc::clone(&channel),
         timezone,
     )?;
-    Ok(FileLogSink::spawn(writer, thread_name, health)?)
+    Ok(FileLogSink::spawn(writer, thread_name, health, channel)?)
 }
 
 #[derive(Clone, Copy)]

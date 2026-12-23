@@ -78,10 +78,9 @@ pub async fn initialize(config: HostConfig) -> Result<HostBundle, HostError> {
     // 关闭请求先排空 HTTP/WS，写泵仍需接收在途请求的最后写入
     // Worker 使用独立信号，只由 drain 结束后的 shutdown 或析构触发
     let workers = WorkerSupervisor::new(CancellationToken::new());
-    let system = Arc::new(ProcessSystemOperations::new(
-        cancellation.clone(),
-        config.system_update.clone(),
-    ));
+    let mut system =
+        ProcessSystemOperations::new(cancellation.clone(), config.system_update.clone());
+    system.log_metrics = log_guard.metrics_source();
     let client_distribution = Arc::new(RgAdguardClientDistribution::new());
     Ok(HostBundle {
         config,
@@ -89,7 +88,7 @@ pub async fn initialize(config: HostConfig) -> Result<HostBundle, HostError> {
         cancellation,
         connections,
         workers,
-        system,
+        system: Arc::new(system),
         client_distribution,
         command_signal: None,
     })

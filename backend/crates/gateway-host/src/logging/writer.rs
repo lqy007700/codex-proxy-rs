@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 use chrono::{NaiveDate, Utc};
 use flate2::{Compression, write::GzEncoder};
 
+use super::channel::FileChannel;
 use super::sink::LogHealth;
 
 #[derive(Clone, Copy)]
@@ -30,6 +31,7 @@ pub(super) struct RotatingLogWriter {
     bytes_written: u64,
     file: BufWriter<File>,
     health: Arc<LogHealth>,
+    channel: Arc<FileChannel>,
 }
 
 impl RotatingLogWriter {
@@ -39,6 +41,7 @@ impl RotatingLogWriter {
         maximum_bytes: u64,
         retention: LogRetention,
         health: Arc<LogHealth>,
+        channel: Arc<FileChannel>,
         timezone: gateway_core::time::DeploymentTimeZone,
     ) -> io::Result<Self> {
         fs::create_dir_all(&directory)?;
@@ -73,6 +76,7 @@ impl RotatingLogWriter {
             bytes_written,
             file: BufWriter::with_capacity(64 * 1024, file),
             health,
+            channel,
         };
         // 重启后恢复未完成归档，正在写入的文件不参与压缩
         for entry in managed_log_files(&writer.directory, prefix)? {
@@ -101,6 +105,14 @@ impl RotatingLogWriter {
         if !day_changed && !size_exceeded && !age_exceeded {
             return Ok(());
         }
+        let start = Instant::now();
+        let result = self.rotate(date);
+        self.channel.rotated(start.elapsed());
+        result
+    }
+
+    fn rotate(&mut self, date: NaiveDate) -> io::Result<()> {
+        let day_changed = date != self.date;
         let previous = self
             .directory
             .join(log_file_name(self.prefix, self.date, self.segment));
@@ -143,7 +155,7 @@ impl RotatingLogWriter {
 
     pub(super) fn sync(&mut self) -> io::Result<()> {
         self.file.flush()?;
-        self.file.get_ref().sync_all()
+        self.channel.sync(self.file.get_ref())
     }
 }
 

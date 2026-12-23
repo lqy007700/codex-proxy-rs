@@ -98,6 +98,10 @@ pub type SystemUpdateEventStream = Pin<Box<dyn Stream<Item = SystemUpdateEvent> 
 /// 版本、自更新、回滚和重启能力；实现唯一归 gateway-host
 #[async_trait]
 pub trait SystemOperations: Send + Sync {
+    fn file_log_metrics(&self) -> Vec<crate::model::system::FileLogMetrics> {
+        Vec::new()
+    }
+
     async fn version(&self) -> Result<SystemVersion, SystemOperationError>;
     async fn update_detail(
         &self,
