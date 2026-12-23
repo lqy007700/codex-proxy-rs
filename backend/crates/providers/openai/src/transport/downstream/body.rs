@@ -21,7 +21,7 @@ pub(super) fn normalize_non_codex_request_body(body: &mut Map<String, Value>) {
     }
 }
 
-/// 清理 Responses 输入历史中前缀无效或函数调用 ID 超长的可选内联 ID
+/// 清理 Responses 输入历史中前缀无效或超长的可选内联 ID
 /// 保留被 item_reference 引用的条目以及绑定密文的条目
 pub(super) fn normalize_replayed_responses_input_ids(body: &mut Map<String, Value>) {
     let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) else {
@@ -105,8 +105,8 @@ fn invalid_inline_item_id<'a>(item: &'a Map<String, Value>, kind: Option<&str>) 
         Some("custom_tool_call_output") if has_plaintext_tool_call_shape(item) => "ctco_",
         _ => return None,
     };
-    // 上游按字符限制函数调用条目 ID，省略可选 ID 不改变工具结果关联用的 call_id
-    let oversized = kind == Some("function_call") && id.chars().nth(64).is_some();
+    // 上游按字符限制条目 ID，省略可选 ID 不改变工具结果关联用的 call_id
+    let oversized = id.chars().nth(64).is_some();
     (oversized || !has_expected_id_prefix(id, expected_prefix)).then_some(id)
 }
 

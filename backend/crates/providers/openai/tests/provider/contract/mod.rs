@@ -1184,10 +1184,17 @@ async fn replay_compatibility_should_strip_invalid_inline_item_ids_for_oauth_and
         {"type":"function_call_output","call_id":"call_126","output":"ok"},
         {"type":"function_call","id":referenced,"call_id":"call_ref","name":"echo","arguments":"{}"},
         {"type":"item_reference","id":referenced},
-        {"type":"function_call","id":format!("fc_{}", "e".repeat(123)),"call_id":"call_bound","name":"echo","arguments":"{}","encrypted_function_args":["bound"]}
+        {"type":"function_call","id":format!("fc_{}", "e".repeat(123)),"call_id":"call_bound","name":"echo","arguments":"{}","encrypted_function_args":["bound"]},
+        {"type":"message","id":format!("msg_{}", "m".repeat(124)),"role":"assistant","content":"hello"},
+        {"type":"reasoning","id":format!("rs_{}", "r".repeat(125)),"summary":[]},
+        {"type":"function_call_output","id":format!("fco_{}", "o".repeat(124)),"call_id":"call_65","output":"ok"},
+        {"type":"custom_tool_call","id":format!("ctc_{}", "c".repeat(124)),"call_id":"call_patch","name":"patch","input":"diff"},
+        {"type":"custom_tool_call_output","id":format!("ctco_{}", "o".repeat(123)),"call_id":"call_patch","output":"applied"},
+        {"type":"custom_tool_call","id":format!("ctc_{}", "界".repeat(60)),"call_id":"call_custom_64","name":"patch","input":"diff"},
+        {"type":"reasoning","id":format!("rs_{}", "e".repeat(125)),"summary":[],"encrypted_content":"bound-ciphertext"}
     ]);
     let mut expected = input.clone();
-    for stripped in [2, 3, 4, 8, 11, 12, 16, 17, 22, 23] {
+    for stripped in [2, 3, 4, 8, 11, 12, 16, 17, 22, 23, 28, 29, 30, 31, 32] {
         expected[stripped]
             .as_object_mut()
             .unwrap()
