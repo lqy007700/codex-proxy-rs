@@ -3,6 +3,7 @@
 use serde_json::{Map, Value};
 
 pub use crate::capabilities::RequestFacts;
+pub use crate::string_digests::{JsonBodyBuffer, StringDigests};
 
 use crate::anthropic::{ANTHROPIC_PROTOCOL, messages_request_effort};
 use crate::genai::{self, GENAI_PROTOCOL};

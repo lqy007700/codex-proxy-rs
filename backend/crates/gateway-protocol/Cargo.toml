@@ -12,6 +12,7 @@ name = "main"
 path = "tests/main.rs"
 
 [dependencies]
+bytes = "1.11.1"
 http = "1.5.0"
 httpdate = "1.0.3"
 memchr = "2.8.3"

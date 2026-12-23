@@ -2,6 +2,7 @@
 
 mod error;
 mod http;
+mod ingress;
 pub(in crate::openai) mod keepalive;
 mod request;
 pub(in crate::openai) mod response;

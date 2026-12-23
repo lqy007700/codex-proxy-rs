@@ -30,7 +30,9 @@ use gateway_core::engine::{
 use gateway_core::error::{GatewayError, GatewayErrorKind};
 use gateway_core::event::{ProviderEvent, ProviderResponseHeader};
 use gateway_core::lifecycle::ConnectionGuard;
+use gateway_core::operation::Operation;
 use gateway_protocol::openai::sse::response_failed_sse_event_with_id;
+use gateway_protocol::request::StringDigests;
 
 use super::{
     DecodedGenerationRequest, GenerationProtocol,
@@ -55,6 +57,8 @@ pub(crate) struct GenerationHttpRequest {
     pub headers: HeaderMap,
     pub decoded: DecodedGenerationRequest,
     pub middleware_body: Bytes,
+    // 与终端准备和首帧交付同寿命，执行请求只借用弱引用
+    pub string_digests: Option<Arc<StringDigests>>,
 }
 
 pub(crate) async fn execute_prepared_generation(
@@ -68,6 +72,7 @@ pub(crate) async fn execute_prepared_generation(
         headers,
         decoded,
         middleware_body,
+        string_digests,
     } = request;
     let (client_ip, user_agent) = request_client_context(&headers, peer_address);
     let protocol = GenerationProtocol::from_request(&decoded);
@@ -120,7 +125,7 @@ pub(crate) async fn execute_prepared_generation(
                 if wire_protocol != protocol.wire() {
                     return Err(MiddlewareError::Rejected);
                 }
-                let decoded = protocol
+                let mut decoded = protocol
                     .decode(
                         &request_body,
                         &request_headers,
@@ -136,6 +141,18 @@ pub(crate) async fn execute_prepared_generation(
                     .with_middleware_capabilities(&request)?;
                 if decoded.metadata().stream() != stream {
                     return Err(MiddlewareError::Rejected);
+                }
+                // 中间件可能改写正文，Provider 只按最终字节匹配上传候选
+                if let (Some(index), Operation::Generate(request)) =
+                    (&string_digests, &mut decoded.operation)
+                    && stream
+                    && decoded
+                        .metadata
+                        .continuation()
+                        .previous_response_id()
+                        .is_none()
+                {
+                    request.set_string_digests(index);
                 }
                 let connection_guard = if stream {
                     Some(

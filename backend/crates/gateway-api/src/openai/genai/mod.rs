@@ -219,6 +219,7 @@ async fn generate(
         service,
         prepared,
         GenerationHttpRequest {
+            string_digests: None,
             peer_address: connect_info.map(|Extension(ConnectInfo(addr))| addr),
             ingress_id,
             headers,

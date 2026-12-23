@@ -7,10 +7,10 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use bytes::Bytes;
-use gateway_protocol::request::{RequestFacts, request_facts};
+use gateway_protocol::request::{RequestFacts, StringDigests, request_facts};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -437,9 +437,17 @@ impl fmt::Debug for RawHttpPayload {
 }
 
 /// 通用生成请求
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub struct GenerateRequest {
     payload: Arc<GeneratePayload>,
+    string_digests: Weak<StringDigests>,
+}
+
+// 上传时的计算结果不参与请求语义，也不延长原始正文的生命周期
+impl PartialEq for GenerateRequest {
+    fn eq(&self, other: &Self) -> bool {
+        self.payload == other.payload
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -481,6 +489,17 @@ impl ClientTurn {
 }
 
 impl GenerateRequest {
+    /// 附着上传候选索引，使用方须按最终字节查找
+    pub fn set_string_digests(&mut self, digests: &Arc<StringDigests>) {
+        self.string_digests = Arc::downgrade(digests);
+    }
+
+    /// 获取索引的弱引用，索引失效时使用最终请求重新计算
+    #[must_use]
+    pub fn string_digests(&self) -> Weak<StringDigests> {
+        self.string_digests.clone()
+    }
+
     /// 命中后仅复制本次尝试的请求，原始请求供后续重试使用
     pub(crate) fn apply_prompt_edit(&mut self, edit: gateway_protocol::prompt_rewrite::PromptEdit) {
         let wire = match self.protocol_payload().raw_json_body() {
@@ -504,6 +523,7 @@ impl GenerateRequest {
     #[must_use]
     pub fn from_protocol_payload(protocol_payload: ProtocolPayload) -> Self {
         Self {
+            string_digests: Weak::new(),
             payload: Arc::new(GeneratePayload {
                 source_image_generation: false,
                 requires_native_protocol: false,
@@ -1179,6 +1199,7 @@ impl Operation {
                 }
                 Ok(Self::Generate(GenerateRequest {
                     payload: Arc::new(payload),
+                    string_digests: request.string_digests,
                 }))
             }
             Self::GenerateImage(request) => {

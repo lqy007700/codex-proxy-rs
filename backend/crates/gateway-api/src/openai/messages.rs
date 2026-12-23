@@ -100,6 +100,7 @@ async fn execute(
         service,
         prepared,
         GenerationHttpRequest {
+            string_digests: None,
             peer_address: connect_info.map(|Extension(ConnectInfo(address))| address),
             ingress_id,
             headers,

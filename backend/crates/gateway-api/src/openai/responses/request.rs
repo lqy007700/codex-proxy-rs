@@ -4,7 +4,6 @@ use std::borrow::Cow;
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use bytes::Bytes;
 use gateway_core::operation::{ClientTurn, GenerateRequest, Operation, ProtocolPayload};
 use gateway_protocol::openai::{
     X_OPENAI_INTERNAL_CODEX_RESPONSES_LITE_HEADER, X_OPENAI_MEMGEN_REQUEST_HEADER,
@@ -250,25 +249,18 @@ pub fn decode_request_with_headers(
     max_decompressed_bytes: usize,
 ) -> Result<DecodedGenerationRequest, RequestDecodeError> {
     let body = decompress_request_body(body, headers, max_decompressed_bytes)?;
-    decode_request_inner(&body, &OpenAiRequestHeaders::from_headers(headers))
+    decode_decompressed(&body, headers)
 }
 
-/// 解码请求并返回已经解除 HTTP content encoding 的中间件正文
-///
-/// 外层中间件只接收有界的协议正文；terminal 会用中间件返回的正文重新解码，
-/// 因而不能把压缩字节与已经移除的传输编码语义混用
-pub(crate) fn decode_request_with_body(
+pub(super) fn decode_decompressed(
     body: &[u8],
     headers: &HeaderMap,
-    max_decompressed_bytes: usize,
-) -> Result<(DecodedGenerationRequest, Bytes), RequestDecodeError> {
-    let body = decompress_request_body(body, headers, max_decompressed_bytes)?;
-    let decoded = decode_request_inner(&body, &OpenAiRequestHeaders::from_headers(headers))?;
-    Ok((decoded, Bytes::copy_from_slice(&body)))
+) -> Result<DecodedGenerationRequest, RequestDecodeError> {
+    decode_request_inner(body, &OpenAiRequestHeaders::from_headers(headers))
 }
 
 /// zstd 回溯窗口独立于输出上限，调整设置不能放大解码器内部窗口分配
-const MAX_ZSTD_WINDOW_LOG: u32 = 26;
+pub(super) const MAX_ZSTD_WINDOW_LOG: u32 = 26;
 
 /// 按 `Content-Encoding` 解压下游请求体
 ///
@@ -280,38 +272,65 @@ pub(crate) fn decompress_request_body<'a>(
     headers: &HeaderMap,
     max_decompressed_bytes: usize,
 ) -> Result<Cow<'a, [u8]>, RequestDecodeError> {
-    let encoding = headers
-        .get_all(axum::http::header::CONTENT_ENCODING)
-        .iter()
-        .map(|value| {
-            value
-                .to_str()
-                .map_err(|_| RequestDecodeError::MalformedJson)
-        })
-        .collect::<Result<Vec<_>, _>>()?
-        .join(",");
-    match encoding.trim().to_ascii_lowercase().as_str() {
-        "" | "identity" => Ok(Cow::Borrowed(body)),
-        "gzip" => {
-            let decoder = flate2::read::MultiGzDecoder::new(body);
-            read_bounded(decoder, max_decompressed_bytes).map(Cow::Owned)
+    RequestEncoding::from_headers(headers)?.decompress(body, max_decompressed_bytes)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RequestEncoding {
+    Identity,
+    Gzip,
+    Deflate,
+    Zstd,
+}
+
+impl RequestEncoding {
+    pub(super) fn from_headers(headers: &HeaderMap) -> Result<Self, RequestDecodeError> {
+        let encoding = headers
+            .get_all(axum::http::header::CONTENT_ENCODING)
+            .iter()
+            .map(|value| {
+                value
+                    .to_str()
+                    .map_err(|_| RequestDecodeError::MalformedJson)
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .join(",");
+        match encoding.trim().to_ascii_lowercase().as_str() {
+            "" | "identity" => Ok(Self::Identity),
+            "gzip" => Ok(Self::Gzip),
+            "deflate" => Ok(Self::Deflate),
+            "zstd" => Ok(Self::Zstd),
+            other => Err(RequestDecodeError::UnsupportedContentEncoding {
+                encoding: other.to_owned(),
+            }),
         }
-        "deflate" => {
-            let decoder = flate2::read::ZlibDecoder::new(body);
-            read_bounded(decoder, max_decompressed_bytes).map(Cow::Owned)
+    }
+
+    pub(super) fn decompress(
+        self,
+        body: &[u8],
+        max_decompressed_bytes: usize,
+    ) -> Result<Cow<'_, [u8]>, RequestDecodeError> {
+        match self {
+            Self::Identity => Ok(Cow::Borrowed(body)),
+            Self::Gzip => {
+                let decoder = flate2::read::MultiGzDecoder::new(body);
+                read_bounded(decoder, max_decompressed_bytes).map(Cow::Owned)
+            }
+            Self::Deflate => {
+                let decoder = flate2::read::ZlibDecoder::new(body);
+                read_bounded(decoder, max_decompressed_bytes).map(Cow::Owned)
+            }
+            Self::Zstd => {
+                let mut decoder = zstd::stream::read::Decoder::with_buffer(body)
+                    .map_err(|_| RequestDecodeError::MalformedJson)?;
+                // 输出有界之外，也限制压缩帧声明的回溯窗口，防止解码器内部过量分配
+                decoder
+                    .window_log_max(MAX_ZSTD_WINDOW_LOG)
+                    .map_err(|_| RequestDecodeError::MalformedJson)?;
+                read_bounded(decoder, max_decompressed_bytes).map(Cow::Owned)
+            }
         }
-        "zstd" => {
-            let mut decoder = zstd::stream::read::Decoder::with_buffer(body)
-                .map_err(|_| RequestDecodeError::MalformedJson)?;
-            // 输出有界之外，也限制压缩帧声明的回溯窗口，防止解码器内部过量分配
-            decoder
-                .window_log_max(MAX_ZSTD_WINDOW_LOG)
-                .map_err(|_| RequestDecodeError::MalformedJson)?;
-            read_bounded(decoder, max_decompressed_bytes).map(Cow::Owned)
-        }
-        other => Err(RequestDecodeError::UnsupportedContentEncoding {
-            encoding: other.to_owned(),
-        }),
     }
 }
 

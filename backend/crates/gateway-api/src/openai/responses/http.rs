@@ -1,6 +1,6 @@
 //! Responses HTTP 入口解码与共享生成执行交付
 
-use super::request::decode_request_with_body;
+use super::{ingress, request::decode_decompressed};
 use crate::{
     ApiState,
     openai::{
@@ -10,7 +10,7 @@ use crate::{
     },
 };
 use axum::{
-    body::Bytes,
+    body::Body,
     extract::{Extension, State, connect_info::ConnectInfo},
     http::{HeaderMap, StatusCode},
     response::Response,
@@ -23,7 +23,7 @@ pub(crate) async fn responses(
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     ingress_id: Option<Extension<tower_http::request_id::RequestId>>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
     let service = state.openai().clone();
     let client = match authenticate_client(
@@ -37,8 +37,12 @@ pub(crate) async fn responses(
         Err(error) => return client_access_error_response(error),
     };
     let maximum_body_bytes = client.snapshot().responses_max_decompressed_body_bytes();
-    let (decoded, middleware_body) =
-        match decode_request_with_body(&body, &headers, maximum_body_bytes) {
+    let (decoded, middleware_body, string_digests) =
+        match ingress::receive(body, &headers, maximum_body_bytes)
+            .await
+            .and_then(|(bytes, digests)| {
+                decode_decompressed(&bytes, &headers).map(|decoded| (decoded, bytes, digests))
+            }) {
             Ok(decoded) => decoded,
             Err(error) => {
                 return super::super::error::protocol_error_response(
@@ -61,6 +65,7 @@ pub(crate) async fn responses(
             headers,
             decoded,
             middleware_body,
+            string_digests,
         },
     )
     .await
