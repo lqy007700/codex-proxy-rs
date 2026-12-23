@@ -95,7 +95,7 @@ impl CodexBackendClient {
                 &mut headers,
                 context.installation_id,
                 context.session_epoch,
-                projection.original.omit_session_ids,
+                projection.original.account_switch.is_some(),
                 (self.protocol == OpenAiUpstreamProtocol::Codex)
                     .then_some(projection.original.guardian_role)
                     .flatten(),
@@ -310,18 +310,75 @@ impl CodexBackendClient {
         }
         let mut body = serde_json::Value::Object(std::mem::take(websocket_request.body_mut()));
         profile.apply_response_identity(&mut body);
+        let privacy_digest = self
+            .privacy
+            .as_ref()
+            .and_then(|(policy, _, _)| policy.websocket_history_configuration_digest());
+        let can_reduce_history = self.protocol == OpenAiUpstreamProtocol::Codex
+            && self.outbound_middleware.is_none()
+            && (self.privacy.is_none() || privacy_digest.is_some())
+            && requirement == TransportRequirement::NewChain
+            && (request.stream() || request.history_protocol == HistoryProtocol::Chat)
+            && request.client_api_key_id.is_some()
+            && !request.websocket_frame
+            && request.downstream_websocket_connection_id.is_none();
+        let switched = request.account_switch.as_ref();
+        let keep_git_history = can_reduce_history
+            && switched.is_some()
+            && context.installation_id.is_some()
+            && super::correlation::has_git_context(&body);
         super::correlation::scope_request(
             &mut body,
             &mut headers,
             context.installation_id,
             context.session_epoch,
-            request.omit_session_ids,
+            switched.is_some() && !keep_git_history,
             (self.protocol == OpenAiUpstreamProtocol::Codex)
                 .then_some(request.guardian_role)
                 .flatten(),
         );
         let original_headers = self.privacy.as_ref().map(|_| headers.clone());
+        let mut match_headers = None;
+        if let (Some(switch), Some(installation_id)) = (switched, context.installation_id)
+            && can_reduce_history
+            && !switch.turn_ids.is_empty()
+        {
+            let mut local = headers.clone();
+            super::correlation::restore_turn_ids(
+                &mut local,
+                switch,
+                installation_id,
+                context.session_epoch,
+            );
+            match_headers = Some(local);
+        }
+        let needs_projection =
+            keep_git_history || (match_headers.is_some() && self.privacy.is_some());
+        let mut history = needs_projection.then(|| body.clone());
+        if keep_git_history {
+            super::correlation::omit_git_session_ids(&mut body);
+        }
         self.apply_privacy(&mut body, &mut headers)?;
+        if let (Some(history_body), Some(original)) = (&mut history, original_headers.as_ref()) {
+            // 保留实际出站的清理顺序；其他改写不一致时放弃记录，避免误用匹配结果
+            let local = match_headers.get_or_insert_with(|| original.clone());
+            let applied = self.apply_privacy(history_body, local);
+            let compatible = applied.is_ok()
+                && local.iter().chain(headers.iter()).all(|(name, _)| {
+                    name == "x-codex-turn-metadata" || local.get_all(name) == headers.get_all(name)
+                })
+                && if keep_git_history {
+                    let mut wire = history_body.clone();
+                    super::correlation::omit_git_session_ids(&mut wire);
+                    wire == body
+                } else {
+                    *history_body == body
+                };
+            if !compatible {
+                history = None;
+                match_headers = None;
+            }
+        }
         // 正文已归当前请求所有，移回对象避免再次复制完整对话
         let serde_json::Value::Object(body) = body else {
             return Err(CodexClientError::Privacy(
@@ -379,7 +436,27 @@ impl CodexBackendClient {
             &headers,
             &self.middleware_headers,
             original_headers.as_ref(),
+            can_reduce_history,
         );
+        if can_reduce_history && let Some(digest) = privacy_digest {
+            connection_profile.push('\0');
+            connection_profile.push_str(&hex::encode(digest));
+        }
+        if can_reduce_history {
+            use sha2::Digest;
+            for value in match_headers
+                .as_ref()
+                .unwrap_or(&headers)
+                .get_all("x-codex-turn-metadata")
+            {
+                connection_profile.push('\0');
+                let metadata = super::correlation::turn_metadata_profile(value);
+                let value = metadata
+                    .as_ref()
+                    .map_or_else(|| value.as_bytes(), |metadata| metadata.as_bytes());
+                connection_profile.push_str(&hex::encode(sha2::Sha256::digest(value)));
+            }
+        }
         if let Some(profile) = outbound_profile {
             connection_profile.push('\0');
             connection_profile.push_str(&profile);
@@ -446,19 +523,36 @@ impl CodexBackendClient {
             Some(DEFAULT_STREAM_IDLE_TIMEOUT),
         )
         .await;
-        let can_reduce_history = self.protocol == OpenAiUpstreamProtocol::Codex
-            && plugin_payload.is_none()
-            && self.privacy.is_none()
-            && requirement == TransportRequirement::NewChain
-            && (request.stream() || request.history_protocol == HistoryProtocol::Chat)
-            && request.client_api_key_id.is_some()
-            && !request.websocket_frame
-            && request.downstream_websocket_connection_id.is_none();
         if let Ok(WebSocketFastPath::Ready(socket)) = &mut prepared {
-            socket.prepare_http_history(
-                can_reduce_history.then_some(websocket_request),
-                &mut projection.prefix,
-            );
+            if let Some(switched) = switched.filter(|_| can_reduce_history) {
+                // 换号首包始终全量重放，即使目标账号已有同会话的空闲连接
+                socket.prepare_http_history(None, &mut projection.prefix);
+                if !needs_projection || history.is_some() {
+                    let wire_body = history.and_then(|body| match body {
+                        serde_json::Value::Object(body) => {
+                            Some(std::mem::replace(websocket_request.body_mut(), body))
+                        }
+                        _ => None,
+                    });
+                    websocket_request
+                        .client_session_id
+                        .clone_from(&switched.session_id);
+                    websocket_request
+                        .client_thread_id
+                        .clone_from(&switched.thread_id);
+                    socket.prepare_http_history(Some(websocket_request), &mut projection.prefix);
+                    websocket_request.client_session_id = None;
+                    websocket_request.client_thread_id = None;
+                    if let Some(wire_body) = wire_body {
+                        *websocket_request.body_mut() = wire_body;
+                    }
+                }
+            } else {
+                socket.prepare_http_history(
+                    can_reduce_history.then_some(websocket_request),
+                    &mut projection.prefix,
+                );
+            }
         }
         if self.outbound_middleware.is_none() {
             prepare_input(websocket_request);
@@ -830,6 +924,7 @@ fn websocket_connection_profile(
     headers: &HeaderMap,
     middleware_headers: &[gateway_core::engine::middleware::MiddlewareHeader],
     original_headers: Option<&HeaderMap>,
+    profile_turn_metadata_separately: bool,
 ) -> String {
     let mut profile = [
         "originator",
@@ -874,6 +969,9 @@ fn websocket_connection_profile(
         let mut digest = Sha256::new();
         let mut changed = false;
         for name in names {
+            if profile_turn_metadata_separately && name == "x-codex-turn-metadata" {
+                continue;
+            }
             if original
                 .get_all(name)
                 .iter()

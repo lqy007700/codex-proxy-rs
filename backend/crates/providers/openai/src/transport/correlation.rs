@@ -322,6 +322,21 @@ pub(super) fn scope_request(
             }
         }
     }
+    scope_git_context(
+        body,
+        (!omit_session_ids).then_some((installation_id, session_epoch)),
+    );
+}
+
+pub(super) fn omit_git_session_ids(body: &mut Value) {
+    scope_git_context(body, None);
+}
+
+pub(super) fn has_git_context(body: &Value) -> bool {
+    locate_contexts(body, true, || Ok(())).is_ok_and(|targets| !targets.is_empty())
+}
+
+fn scope_git_context(body: &mut Value, scope: Option<(&str, u64)>) {
     // 只处理官方自动 Git 上下文的关联字段，不扫描普通用户输入和工具输出
     let Ok(targets) = locate_contexts(body, true, || Ok(())) else {
         return;
@@ -335,20 +350,67 @@ pub(super) fn scope_request(
         }
         let _ = rewrite_git_context(text, 1024 * 1024, |value| {
             Ok(value.as_object_mut().map_or(0, |object| {
-                if omit_session_ids {
-                    let before = object.len();
-                    object.remove("sessionId");
-                    object.remove("threadId");
-                    before - object.len()
-                } else {
+                if let Some((installation_id, session_epoch)) = scope {
                     map_fields(
                         object,
                         installation_id,
                         session_epoch,
                         &["sessionId", "threadId"],
                     )
+                } else {
+                    let before = object.len();
+                    object.remove("sessionId");
+                    object.remove("threadId");
+                    before - object.len()
                 }
             }))
         });
     }
+}
+
+/// 在本地匹配副本中先恢复新账号下的轮次标识，再对副本执行同一套隐私规则
+pub(super) fn restore_turn_ids(
+    headers: &mut HeaderMap,
+    switch: &super::protocol::responses::AccountSwitch,
+    installation_id: &str,
+    session_epoch: u64,
+) {
+    for (name, value) in headers.iter_mut() {
+        if name != "x-codex-turn-metadata" {
+            continue;
+        }
+        let Ok(mut metadata) = serde_json::from_slice::<Map<String, Value>>(value.as_bytes())
+        else {
+            continue;
+        };
+        for (index, name, id) in &switch.turn_ids {
+            if !metadata.contains_key(name) {
+                let id = if id.is_empty() {
+                    String::new()
+                } else {
+                    scoped_field_id(installation_id, session_epoch, name, id)
+                };
+                metadata.shift_insert(
+                    (*index).min(metadata.len()),
+                    name.clone(),
+                    Value::String(id),
+                );
+            }
+        }
+        if let Some(encoded) = serialize_ascii_turn_metadata(&Value::Object(metadata))
+            && let Ok(restored) = HeaderValue::from_str(&encoded)
+        {
+            *value = restored;
+        }
+    }
+}
+
+pub(super) fn turn_metadata_profile(value: &HeaderValue) -> Option<String> {
+    let mut metadata = serde_json::from_slice::<Map<String, Value>>(value.as_bytes()).ok()?;
+    // turn_id 与连接归属无关，下一轮仍需匹配经隐私改写的工作区和其余握手字段
+    metadata.shift_remove("turn_id");
+    // 清理字段时对象顺序可能变化，同一份元数据应产生相同的连接画像
+    let mut metadata = Value::Object(metadata);
+    metadata.sort_all_objects();
+    serialize_ascii_turn_metadata(&metadata)
 }

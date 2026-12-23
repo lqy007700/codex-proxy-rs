@@ -14,12 +14,14 @@ use gateway_core::settings::privacy::{
 };
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 const MAX_VALUE_BYTES: usize = 1024 * 1024;
 const MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PREVIEW_BYTES: usize = 256 * 1024;
 
 struct Policy {
+    websocket_history_configuration_digest: Option<[u8; 32]>,
     enabled: bool,
     failure: PrivacyFailureMode,
     rules: Vec<CompiledRule>,
@@ -121,12 +123,26 @@ pub fn compile(
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let only_turn_metadata = rules
-        .iter()
-        .filter(|rule| rule.enabled)
-        .flat_map(|rule| &rule.steps)
-        .all(|step| step.rule.scope == PrivacyScope::TurnMetadata);
+    let steps = || {
+        rules
+            .iter()
+            .filter(|rule| rule.enabled)
+            .flat_map(|rule| &rule.steps)
+    };
+    let only_turn_metadata = steps().all(|step| step.rule.scope == PrivacyScope::TurnMetadata);
+    // 任意正文规则可能要求删除 previous_response_id，匹配后补入会绕过该规则
+    let websocket_history_configuration_digest = steps()
+        .all(|step| step.rule.scope != PrivacyScope::RequestBody)
+        .then(|| {
+            serde_json::to_vec(policy).map(|configuration| Sha256::digest(configuration).into())
+        })
+        .transpose()
+        .map_err(|_| PrivacyError {
+            rule_index: 0,
+            reason: "隐私策略无法编码",
+        })?;
     Ok(Arc::new(Policy {
+        websocket_history_configuration_digest,
         only_turn_metadata,
         enabled: policy.enabled,
         failure: policy.on_error,
@@ -135,6 +151,10 @@ pub fn compile(
 }
 
 impl CompiledPrivacyPolicy for Policy {
+    fn websocket_history_configuration_digest(&self) -> Option<[u8; 32]> {
+        self.websocket_history_configuration_digest
+    }
+
     fn only_modifies_turn_metadata(&self) -> bool {
         self.only_turn_metadata
     }

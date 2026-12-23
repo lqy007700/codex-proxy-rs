@@ -408,3 +408,237 @@ async fn privacy_header_change_isolates_websocket_then_reuses_stable_headers() {
     }
     captured.await.unwrap();
 }
+
+#[tokio::test]
+async fn switched_account_replays_history_and_continues_on_new_socket_under_workspace_privacy() {
+    let old_account = "acct_scope_old";
+    let new_account = "acct_scope_new";
+    let session = "rotation-session";
+    let thread = "rotation-thread";
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, old_account).await;
+    create_account(&store, new_account).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let reasoning =
+        json!({"type":"reasoning","id":"rs_old","summary":[],"encrypted_content":"old-encrypted"});
+    let old_call =
+        json!({"type":"function_call","name":"lookup","call_id":"call_a","arguments":"{}"});
+    let new_call =
+        json!({"type":"function_call","name":"lookup","call_id":"call_b","arguments":"{}"});
+    let old_output = json!({"type":"function_call_output","call_id":"call_a","output":"old result".repeat(2048)});
+    let new_output =
+        json!({"type":"function_call_output","call_id":"call_b","output":"new result"});
+    let outputs = [
+        vec![reasoning.clone(), old_call.clone()],
+        vec![new_call.clone()],
+    ];
+    let captured = tokio::spawn(async move {
+        let mut frames = Vec::new();
+        let mut sockets = Vec::new();
+        for (selected, requests, switched) in [
+            (old_account, 1, false),
+            (new_account, 2, true),
+            (new_account, 1, false),
+            (new_account, 1, false),
+        ] {
+            let (stream, _) = timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut socket =
+                crate::transport::accept_codex_test_websocket_with(stream, |request, response| {
+                    response.headers_mut().insert(
+                        "sec-websocket-extensions",
+                        "permessage-deflate".parse().unwrap(),
+                    );
+                    let headers = request.headers();
+                    assert_eq!(headers["authorization"], format!("Bearer at-{selected}"));
+                    assert_eq!(!headers.contains_key("session-id"), switched);
+                    let turn: Value =
+                        serde_json::from_str(headers["x-codex-turn-metadata"].to_str().unwrap())
+                            .unwrap();
+                    assert!(turn.get("session_id").is_none());
+                    assert_eq!(turn.get("thread_id").is_none(), switched);
+                })
+                .await;
+            for _ in 0..requests {
+                let frame = timeout(Duration::from_secs(5), async {
+                    loop {
+                        match socket.next().await.unwrap().unwrap() {
+                            Message::Ping(payload) => {
+                                socket.send(Message::Pong(payload)).await.unwrap()
+                            }
+                            Message::Text(text) => break text,
+                            other => panic!(
+                                "unexpected frame on {selected} at {}: {other:?}",
+                                frames.len()
+                            ),
+                        }
+                    }
+                })
+                .await
+                .unwrap();
+                let n = frames.len();
+                frames.push(serde_json::from_str::<Value>(&frame).unwrap());
+                socket.send(Message::Text(json!({"type":"response.completed","response":{
+                    "id":format!("resp_rotation_{n}"),"model":"gpt-5.4","status":"completed",
+                    "output":outputs.get(n).map_or(&[][..], Vec::as_slice)
+                }}).to_string().into())).await.unwrap();
+            }
+            // 保持之前的连接可用，断言由账号、隐私和工作区隔离触发新握手
+            sockets.push(socket);
+        }
+        frames
+    });
+
+    let mut hide_path = rule(
+        PrivacyScope::DesktopGitContext,
+        "$.path",
+        PrivacyAction::RemoveField,
+    );
+    hide_path.id = "hide-git-path".into();
+    let mut hide_session = rule(
+        PrivacyScope::TurnMetadata,
+        "$.session_id",
+        PrivacyAction::RemoveField,
+    );
+    hide_session.id = "hide-turn-session".into();
+    let original_policy = policy(vec![hide_path.clone(), hide_session]);
+    hide_path.steps[0].selector = "$.unused".into();
+    hide_path.id = "unused-field".into();
+    let mut changed_policy = original_policy.clone();
+    changed_policy.rules.push(hide_path);
+
+    let git = concat!(
+        "<external_codex_git_state><environment_context><git>",
+        r#"{"sessionId":"rotation-session","threadId":"rotation-thread","path":"/private/project"}"#,
+        "</git></environment_context></external_codex_git_state>"
+    );
+    let mut input = vec![json!({"type":"message","role":"user",
+        "content":[{"type":"input_text","text":git}],
+        "internal_chat_message_metadata_passthrough":{
+            "content_item_kinds":["additional_content.codex_git_state"]
+        }
+    })];
+    let provider = provider_with_base_url(&store, format!("http://{address}"));
+    for (n, (selected, owner)) in [
+        (old_account, old_account),
+        (new_account, old_account),
+        (new_account, new_account),
+        (new_account, new_account),
+        (new_account, new_account),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let workspace = if n == 4 {
+            "/private/other"
+        } else {
+            "/private/project"
+        };
+        let metadata = json!({"session_id":session,"thread_id":thread,
+            "turn_id":format!("turn-{n}"),"workspaces":{(workspace):{}}})
+        .to_string();
+        let body = json!({"model":"gpt-5.4","stream":true,"store":false,"input":input,
+            "prompt_cache_key":session,"client_metadata":{"x-codex-turn-metadata":metadata}});
+        let payload = ProtocolPayload::json_object("openai", body.as_object().unwrap().clone())
+            .unwrap()
+            .with_context(Map::from_iter([
+                ("session_id".into(), json!(session)),
+                ("thread_id".into(), json!(thread)),
+                ("turn_metadata".into(), json!(metadata)),
+                ("use_websocket".into(), json!(true)),
+            ]));
+        // 测试 Provider 未配置持久会话密钥，由已保存会话提供连接池使用的逻辑会话 ID
+        let mut generate = GenerateRequest::from_protocol_payload(payload)
+            .with_provider_session_state(
+                ProviderSessionState::new(
+                    "openai",
+                    Map::from_iter([
+                        ("account_id".into(), json!(owner)),
+                        ("conversation_id".into(), json!("privacy-rotation")),
+                        ("continuation_scope".into(), json!("persisted")),
+                    ]),
+                )
+                .unwrap(),
+            );
+        // 换号重放使用上传索引，下一轮无索引重算仍需命中同一前缀
+        let index = (n == 1).then(|| {
+            let mut buffer = gateway_protocol::request::JsonBodyBuffer::default();
+            for chunk in serde_json::to_vec(&body).unwrap().chunks(1024) {
+                buffer.append(chunk, usize::MAX);
+            }
+            buffer.finish().1.unwrap()
+        });
+        if let Some(index) = &index {
+            generate.set_string_digests(index);
+        }
+        let operation = Operation::Generate(generate);
+        let config = if n < 3 {
+            &original_policy
+        } else {
+            &changed_policy
+        };
+        let context = AttemptContext::new(
+            RequestAttemptContext::new(
+                ModelRequestId::new(format!("req_privacy_rotation_{n}")).unwrap(),
+                ClientApiKeyId::new("key_openai_contract").unwrap(),
+            )
+            .with_privacy(Some(
+                provider_openai::transport::privacy::compile(config).unwrap(),
+            )),
+            NonZeroU32::MIN,
+            SystemTime::now() + Duration::from_secs(10),
+            // 直接指定每轮目标以隔离传输测试，严格亲和的旧绑定不允许任意换号
+            account_policy()
+                .with_openai_account_affinity(gateway_core::account::AccountAffinity::Relaxed),
+            AccountAttemptContext::new(
+                BTreeSet::new(),
+                Some(ProviderAccountId::new(selected).unwrap()),
+                Some(ProviderAccountStateOwner::new(
+                    ProviderKind::new("openai").unwrap(),
+                    ProviderAccountId::new(owner).unwrap(),
+                )),
+            )
+            .with_account_scope(contract_account_scope()),
+            None,
+            CancellationToken::new(),
+        );
+        let mut stream = Arc::clone(&provider)
+            .execute(planned_request("openai", operation), context)
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(5), async {
+            while let Some(event) = stream.next().await {
+                event.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        match n {
+            0 => input.extend([reasoning.clone(), old_call.clone(), old_output.clone()]),
+            1 => input.extend([new_call.clone(), new_output.clone()]),
+            _ => input.push(json!({"type":"message","role":"user","content":format!("turn {n}")})),
+        }
+    }
+
+    let frames = captured.await.unwrap();
+    assert!(frames[1].get("previous_response_id").is_none());
+    let switched_git = frames[1]["input"][0]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    for field in ["sessionId", "threadId", "path"] {
+        assert!(!switched_git.contains(field));
+    }
+    assert_eq!(frames[1]["input"][1], reasoning);
+    assert_eq!(frames[1]["input"][2], old_call);
+    assert_eq!(frames[1]["input"][3], old_output);
+    assert_eq!(frames[2]["previous_response_id"], "resp_rotation_1");
+    assert_eq!(frames[2]["input"], json!([new_output]));
+    assert_eq!(frames[1]["prompt_cache_key"], frames[2]["prompt_cache_key"]);
+    for frame in &frames[3..] {
+        assert!(frame.get("previous_response_id").is_none());
+        assert!(frame["input"].as_array().unwrap().len() > 1);
+    }
+}

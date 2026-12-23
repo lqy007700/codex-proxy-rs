@@ -113,6 +113,11 @@ pub struct PrivacyRuleOutcome {
 
 /// 已编译策略随快照冻结，调用方提供独立的本次出站副本
 pub trait CompiledPrivacyPolicy: fmt::Debug + Send + Sync {
+    /// 返回配置摘要以允许 WS 历史续接，策略必须兼容匹配后生成的续接字段
+    fn websocket_history_configuration_digest(&self) -> Option<[u8; 32]> {
+        None
+    }
+
     /// 只有确定所有启用步骤都局限于轮次元数据时，调用方才能沿用原输入的条目归属
     fn only_modifies_turn_metadata(&self) -> bool {
         false
