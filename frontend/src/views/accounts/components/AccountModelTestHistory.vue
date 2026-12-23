@@ -6,6 +6,7 @@ import { useIntervalFn } from '@vueuse/core'
 import { computed, ref, shallowRef, watch } from 'vue'
 
 import { getAccountDetail, getAccountModelTestDetail, getAccountModelTests, getAccounts } from '@/api'
+import { useCopyText } from '@/composables/useCopyText'
 import { usePagedQuery } from '@/composables/usePagedQuery'
 import { useRequestState } from '@/composables/useRequestState'
 import { accountCompactIdentityLabel } from '@/utils/accountIdentity'
@@ -24,7 +25,12 @@ const columns = defineTableColumns<AccountModelTestSummary>([
   { key: 'kind', label: '类型', width: 104 },
   { key: 'status', label: '状态', width: 106 },
   { key: 'durationMs', label: '耗时', width: 90 },
-  { key: 'preview', label: '结果预览', width: 152 },
+  {
+    key: 'preview',
+    label: '结果预览',
+    kind: 'custom',
+    minWidth: 152,
+  },
   { key: 'actions', label: '操作', width: 112 },
 ])
 const kinds = { text: '文本', image: '图片', animation: 'SVG 动画' }
@@ -46,6 +52,7 @@ const { page, pageSize, total, items, loading, error, execute, reloadFromStart }
 const showDetail = ref(false)
 const showPreview = ref(false)
 const enlargedPreview = shallowRef<Preview>()
+const copyText = useCopyText()
 
 function enlargePreview(preview: Preview) {
   enlargedPreview.value = preview
@@ -207,9 +214,12 @@ void loadAccounts()
     />
   </ZCard>
 
-  <ZDialog v-model="showPreview" title="结果预览" width="68rem">
+  <ZDialog v-model="showPreview" title="结果预览" :width="enlargedPreview?.kind === 'text' ? '46rem' : '68rem'">
     <AccountModelTestPreview v-if="showPreview && enlargedPreview" :preview="enlargedPreview" />
     <template #footer>
+      <ZButton v-if="enlargedPreview?.kind === 'text'" @click="copyText(enlargedPreview.source, { successText: '已复制回答' })">
+        复制
+      </ZButton>
       <ZButton @click="showPreview = false">
         关闭
       </ZButton>

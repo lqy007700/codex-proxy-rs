@@ -6,6 +6,9 @@ import { accountModelTestImageUrl } from '@/api'
 export type AccountModelTestPreview
   = | { kind: 'image', source: string }
     | { kind: 'document', source: string }
+    | { kind: 'text', source: string, snippet: string }
+
+const maxTextSnippetLength = 300
 
 const svgStart = /<svg[\s>]/i
 const documentStart = /<!doctype\s+html[\s>]|<html[\s>]/i
@@ -117,7 +120,22 @@ function animationDocument(text: string) {
   return `<!doctype html>${documentElement.outerHTML}`
 }
 
-export function accountModelTestPreview(result: Pick<AccountModelTestDetail, 'id' | 'hasImage' | 'text'>): AccountModelTestPreview | undefined {
+function textPreviewSnippet(text: string) {
+  const trimmed = text.trim()
+  if (trimmed.length <= maxTextSnippetLength)
+    return trimmed
+  // 避免在 UTF-16 代理对中间截断
+  let end = maxTextSnippetLength
+  const last = trimmed.charCodeAt(end - 1)
+  if (last >= 0xD800 && last <= 0xDBFF)
+    end -= 1
+  return `${trimmed.slice(0, end).trimEnd()}…`
+}
+
+export function accountModelTestPreview(
+  result: Pick<AccountModelTestDetail, 'id' | 'hasImage' | 'text'>,
+  options: { includeText?: boolean } = {},
+): AccountModelTestPreview | undefined {
   if (result.hasImage) {
     return {
       kind: 'image',
@@ -128,4 +146,12 @@ export function accountModelTestPreview(result: Pick<AccountModelTestDetail, 'id
   const source = result.text && animationDocument(result.text)
   if (source)
     return { kind: 'document', source }
+
+  if (options.includeText && result.text?.trim()) {
+    return {
+      kind: 'text',
+      source: result.text,
+      snippet: textPreviewSnippet(result.text),
+    }
+  }
 }

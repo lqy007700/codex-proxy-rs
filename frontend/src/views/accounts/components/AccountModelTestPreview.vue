@@ -5,7 +5,18 @@ defineProps<{ preview: AccountModelTestPreview, thumbnail?: boolean }>()
 </script>
 
 <template>
+  <span
+    v-if="preview.kind === 'text' && thumbnail"
+    class="line-clamp-3 whitespace-normal wrap-anywhere text-z-xs leading-[1.45] text-z-text"
+    v-text="preview.snippet"
+  />
+  <pre
+    v-else-if="preview.kind === 'text'"
+    class="m-0 max-h-[min(62vh,42rem)] overflow-auto whitespace-pre-wrap wrap-anywhere rounded-z bg-z-fill-quaternary p-4 font-mono text-z-sm leading-6 text-z-text select-text"
+    v-text="preview.source"
+  />
   <div
+    v-else
     class="overflow-hidden rounded-z bg-white"
     :class="thumbnail ? 'h-[72px] w-32' : 'w-full'"
     :inert="thumbnail || undefined"
