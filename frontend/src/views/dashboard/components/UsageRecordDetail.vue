@@ -7,8 +7,10 @@ import { computed } from 'vue'
 import BaseChart from '@/components/charts/BaseChart.vue'
 import { chartTooltipStyle } from '@/components/charts/tooltip'
 import {
+  formatUsageCacheHitRate,
   usageAccountText,
   usageBillingText,
+  usageCacheHitRate,
   usageClientIp,
   usageLatencyDetails,
   usageModelDisplay,
@@ -410,6 +412,11 @@ const tokenChartItems = computed(() => {
 const tokenChartComplete = computed(() => tokenChartItems.value.every(item => item.value !== null))
 const tokenDetailItems = computed(() => [
   ...tokenChartItems.value,
+  {
+    label: '缓存命中率',
+    display: formatUsageCacheHitRate(usageCacheHitRate(tokenDetails.value)),
+    color: null,
+  },
   { label: '总输出', display: tokenDetails.value?.outputTokensDisplay ?? '—', color: null },
 ])
 

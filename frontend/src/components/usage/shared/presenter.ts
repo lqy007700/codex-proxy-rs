@@ -1,5 +1,5 @@
 import type { UsageListRecord, UsageRecordDetail, UsageTokenDetails } from '@/api'
-import { formatCompactNumber, formatDuration, formatInteger } from '@/utils/format'
+import { formatCompactNumber, formatDuration, formatInteger, formatPercent } from '@/utils/format'
 
 // 列表与详情使用独立读模型，展示函数只依赖两者的公共字段。
 type UsageCommonRecord = UsageListRecord | UsageRecordDetail
@@ -29,14 +29,31 @@ export function usageFreshInputTokens(input: number, cached: number, written: nu
   return Math.max(0, input - cached - written)
 }
 
-export function usageTokenDetails(details: UsageTokenDetails): UsageTokenDetails {
+export function usageCacheHitRate(details?: Pick<UsageTokenDetails, 'inputTokens' | 'cachedInputTokens'> | null) {
+  const input = details?.inputTokens
+  const cached = details?.cachedInputTokens
+  return input != null && input > 0 && cached != null && cached >= 0 && cached <= input
+    ? cached / input
+    : null
+}
+
+export function formatUsageCacheHitRate(rate: number | null) {
+  // 避免四舍五入将少量命中或未命中展示为全无或全部
+  if (rate != null && rate > 0 && rate < 0.001)
+    return `<${formatPercent(0.001)}`
+  if (rate != null && rate > 0.999 && rate < 1)
+    return `>${formatPercent(0.999)}`
+  return formatPercent(rate)
+}
+
+export function usageTokenDetails(details: UsageTokenDetails) {
   const inputTokens = details.inputTokens === null
     ? null
     : usageFreshInputTokens(details.inputTokens, details.cachedInputTokens ?? 0, details.cacheWriteInputTokens ?? 0)
 
   return {
     ...details,
-    inputTokens,
+    cacheHitRateDisplay: formatUsageCacheHitRate(usageCacheHitRate(details)),
     inputTokensDisplay: inputTokens === null
       ? details.inputTokensDisplay
       : formatInteger(inputTokens),
@@ -51,6 +68,10 @@ export function usageTransportType(transport?: string | null) {
     return 'SSE'
   if (transport === 'http' || transport === 'http_json')
     return 'HTTP'
+  if (transport === 'internal_plugin')
+    return 'Plugin'
+  if (transport === 'internal')
+    return 'Internal'
   return transport || '—'
 }
 

@@ -2,7 +2,8 @@
 import type { ReplayDiagnosis, ReplaySample } from '@/api'
 import { ChevronDown, History } from '@lucide/vue'
 import { computed } from 'vue'
-import { formatInteger, formatPercent } from '@/utils/format'
+import { formatUsageCacheHitRate, usageCacheHitRate } from '@/components/usage/shared/presenter'
+import { formatInteger } from '@/utils/format'
 import { attemptOutcomeText, fieldLabelClass } from '../utils/detail'
 
 const props = defineProps<{ replay: ReplayDiagnosis }>()
@@ -85,12 +86,11 @@ function tokens(value?: number | null) {
 }
 
 function usageRow(label: string, sample: ReplaySample | null) {
-  const total = sample?.inputTokens
-  const cached = sample?.cachedInputTokens
-  const share = total && cached != null && cached <= total
-    ? cached / total
-    : null
-  return { label, sample, share }
+  return {
+    label,
+    sample,
+    share: usageCacheHitRate(sample),
+  }
 }
 
 const rows = computed(() => [
@@ -172,7 +172,7 @@ const rows = computed(() => [
               {{ tokens(sample?.cachedInputTokens) }}
               <span v-if="share != null" class="block text-z-xs font-normal text-z-text-secondary sm:hidden">
                 <span class="sr-only">缓存占比</span>
-                {{ formatPercent(share) }}
+                {{ formatUsageCacheHitRate(share) }}
               </span>
             </td>
             <td class="rounded-r-z pr-2 sm:rounded-none">
@@ -183,7 +183,7 @@ const rows = computed(() => [
                 <span v-if="share != null" aria-hidden="true" class="h-1.5 flex-1 overflow-hidden rounded-full bg-z-fill-secondary">
                   <span class="block h-full rounded-full bg-z-primary" :style="{ width: `${share * 100}%` }" />
                 </span>
-                <span class="min-w-13">{{ formatPercent(share) }}</span>
+                <span class="min-w-13">{{ formatUsageCacheHitRate(share) }}</span>
               </span>
             </td>
           </tr>

@@ -16,6 +16,7 @@ const tokenItems = computed(() => [
   { label: '输入 Token', value: tokenDetails.value.inputTokensDisplay },
   { label: '输出 Token', value: tokenDetails.value.outputTokensDisplay },
   { label: '缓存读取 Token', value: tokenDetails.value.cachedInputTokensDisplay },
+  { label: '缓存命中率', value: tokenDetails.value.cacheHitRateDisplay },
   { label: '缓存写入 Token', value: tokenDetails.value.cacheWriteInputTokensDisplay },
   { label: '推理 Token', value: tokenDetails.value.reasoningOutputTokensDisplay },
 ])

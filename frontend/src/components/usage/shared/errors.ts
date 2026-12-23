@@ -17,6 +17,9 @@ export function usageErrorSummary(record: UsageErrorRecord): string | null {
     return '上游在响应完成前关闭连接'
   }
 
+  if (record.errorOrigin === 'upstream' && record.errorCode?.trim().toLowerCase() === 'cyber_policy')
+    return '上游检测到潜在网络安全风险'
+
   if (record.errorKind === 'process_interrupted')
     return '请求执行中断，未记录到最终结果'
 
