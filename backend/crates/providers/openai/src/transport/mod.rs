@@ -13,7 +13,9 @@ mod client_video;
 pub(crate) mod connection;
 mod correlation;
 mod encoding;
-pub(crate) use correlation::{replace_body_fragment, scope_file_thread, scope_mcp_metadata};
+pub(crate) use correlation::{
+    replace_body_fragment, response_scope, scope_file_thread, scope_mcp_metadata,
+};
 pub mod diagnostics;
 mod downstream;
 pub mod endpoints;
@@ -27,6 +29,8 @@ pub mod protocol;
 pub mod request;
 pub mod reset_credits;
 mod response_meta;
+mod response_stream;
+pub(crate) use response_stream::ResponseChunk;
 pub(crate) mod routing_affinity;
 pub(crate) mod session;
 pub mod subscription;

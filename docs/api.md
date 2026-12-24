@@ -39,7 +39,8 @@ Client Key 通过账号分组限定路由范围：未绑定分组时可使用全
 
 运行设置可以分别配置 `minCodexDesktopVersion` 与 `minCodexCliVersion`。两者只接受 SemVer，`null`
 表示不限制。API 在 Client Key 鉴权成功后识别官方 Desktop/CLI 请求头；适用门禁的客户端没有合法版本，或版本
-低于对应门槛时，除只读 `/v1/usage` 外的 `/v1/*` HTTP 请求和新 WebSocket 握手在访问上游前返回 `400 Bad Request`，按不可重试的请求错误处理。
+低于对应门槛时，仅限制 OpenAI 平台。固定 OpenAI 入口在转发或升级连接前返回 `400 Bad Request`；
+多平台 Key 按实际选中的平台执行门禁，拒绝后不再换平台重试，模型目录排除受限来源。只读 `/v1/usage` 不受影响。
 未知客户端保持兼容，不应用版本门禁
 
 `minCodexCliVersion` 检查官方客户端 User-Agent 产品段中的 Core 版本，支持
@@ -569,15 +570,14 @@ Responses 也不透传 `x-stainless-*`、`Origin`、`Referer`、`sec-ch-ua*` 和
 `traceparent`、`tracestate`、`sentry-trace`、`baggage` 及 WS metadata 中对应的
 `ws_request_header_*` 副本在未确认换号时保持原值；明确换号时清除这些追踪字段与 `x-openai-fedramp` 的各 wire 副本
 
-会话、线程、窗口、父子线程及预测来源线程 `prediction_source_thread_id` 在出站时按本次安装身份稳定映射；
-默认使用账号安装身份，同账号保留引用关系，换账号使用不同标识。HTTP 请求头、正文 metadata、WS 副本及
+Responses 的会话、线程、窗口、父子线程及预测来源线程 `prediction_source_thread_id` 按客户端 Key、账号记录和生效安装身份稳定映射，重置会话后使用新代次。HTTP 请求头、正文 metadata、WS 副本及
 已识别的 Desktop 自动 Git 上下文使用一致映射。
 UUIDv7 保留原始创建时间，复合窗口标识保留窗口序号；这些信息对上游可见。
 轮次及父子轮次引用保留客户端原值，包括输入项的 `internal_chat_message_metadata_passthrough.turn_id`、
 请求 metadata 中的 `turn_id`、`parent_turn_id`、`root_turn_id`、`prediction_source_turn_id`，以及 `x-client-turn-id`、
 Images 的 `x-codex-image-turn-id` 和 Desktop 自动 Git 上下文的 `clientUserMessageId`。
-输入项元数据保持不变。Search 的会话 `id` 按同一安装身份域映射，只替换该值的原始字节，其余正文保持不变。
-`prompt_cache_key` 同样按安装身份映射，保留同一身份内的缓存共享关系；未提供时不补造。
+输入项元数据保持不变。Search 的会话 `id` 按安装身份映射，只替换该值的原始字节，其余正文保持不变。
+Responses 的 `prompt_cache_key` 与会话使用相同映射范围，保留同一身份内的缓存共享关系；未提供时不补造。
 续接 response ID、历史 item/call ID、业务正文和未知扩展不参与映射，
 该处理减少显式追踪标识的跨账号复用，不保证会话内容或业务 metadata 无法关联
 
@@ -597,7 +597,7 @@ Responses 上游编码会移除 Codex 不接受的顶层 `temperature`、`max_ou
 `instructions` 保持不变。HTTP/SSE 与 WebSocket 共用这条正文兼容规则。
 `prompt_cache_key`、`reasoning`、`include` 等 Codex 参数继续保留。上述参数过滤只作用于顶层，
 不删除工具参数 schema、输入内容或 `client_metadata` 内的同名业务字段；其他未知字段继续透传。
-`prompt_cache_key` 不用于补造会话或线程请求头；客户端未提供缓存键、会话或线程身份时保持缺省。确认换号的当次请求省略旧会话、线程和窗口标识，显式缓存键仍按新账号安装身份和会话代次映射，本地亲和与历史匹配继续使用原始标识
+`prompt_cache_key` 不用于补造会话或线程请求头；客户端未提供缓存键、会话或线程身份时保持缺省。确认换号的当次请求省略旧会话、线程和窗口标识，显式缓存键仍按当前 Key、新账号、安装身份和会话代次映射，本地亲和与历史匹配继续使用原始标识
 
 Grok 客户端经 Codex/OAuth 上游执行时，仅在带有 `x-grok-model-override`、`x-grok-turn-idx` 或
 `x-grok-session-id` 标记的请求中，移除 `developer` 消息首个文本块开头的

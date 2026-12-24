@@ -275,6 +275,17 @@ fn guardian_cache_key(
     })
 }
 
+/// 出站关联标识按客户端和账号隔离，安装标识仍沿用画像设置
+pub(crate) fn response_scope(client_key: &str, account: &str, installation_id: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"codex-client-account-correlation-v1\0");
+    for part in [client_key, account, installation_id] {
+        digest.update((part.len() as u64).to_be_bytes());
+        digest.update(part.as_bytes());
+    }
+    hex::encode(digest.finalize())
+}
+
 pub(super) fn scope_request(
     body: &mut Value,
     headers: &mut HeaderMap,

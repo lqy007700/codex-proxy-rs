@@ -886,3 +886,30 @@ async fn model_catalog_protocol_is_independent_of_authentication() {
         }
     }
 }
+
+#[tokio::test]
+async fn cli_minimum_does_not_block_non_openai_catalog() {
+    let key = "sk_models_test";
+    let snapshot = super::snapshot(key, "xai");
+    let settings = snapshot.settings().clone().with_min_codex_client_versions(
+        gateway_core::policy::CodexClientMinVersions::new(
+            None,
+            Some(gateway_core::policy::CodexClientVersion::parse("0.40.0").unwrap()),
+        ),
+    );
+    let mut execution = ModelsExecution::with_cli_min("0.40.0");
+    Arc::get_mut(&mut execution).unwrap().client =
+        super::authenticated_client_from_snapshot(key, snapshot.with_settings(&settings).unwrap());
+    let response = api_router(execution)
+        .await
+        .oneshot(
+            Request::get("/v1/models")
+                .header(AUTHORIZATION, "Bearer sk_models_test")
+                .header("user-agent", "codex-cli/0.39.0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}

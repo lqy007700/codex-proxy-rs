@@ -182,6 +182,7 @@ impl DefaultExecutionService {
             .freeze_caller(authentication.forwarded_caller())
             .map_err(|_| ClientAuthenticationError::InvalidKey)?;
         Ok(AuthenticatedClient {
+            provider_denial: None,
             settings: None,
             snapshot,
             policy,
@@ -209,6 +210,7 @@ impl DefaultExecutionService {
             .freeze_caller(authentication.forwarded_caller())
             .map_err(|_| ClientAuthenticationError::InvalidKey)?;
         Ok(AuthenticatedClient {
+            provider_denial: None,
             settings: authentication.take_settings(),
             snapshot,
             policy,
@@ -295,6 +297,7 @@ impl DefaultExecutionService {
             Some(settings) => authentication.with_settings(settings),
             None => authentication,
         };
+        let provider_denial = client.provider_denial.take();
         client = self
             .authenticate_request_without_usage(authentication)
             .await
@@ -309,6 +312,7 @@ impl DefaultExecutionService {
             .map_err(authentication_gateway_error)?;
         self.client_api_key_usage
             .record_used(client.policy().key_id());
+        client.provider_denial = provider_denial;
         PreparedRootExecution::new(client)
     }
 
@@ -665,6 +669,7 @@ impl DefaultExecutionService {
             let execution_effects = authorization.execution_effects.clone();
             let extensions =
                 CoordinationExtensions::new(continuation, request_observation.clone())
+                    .with_provider_denial(request.client.provider_denial.take())
                     .with_caller_identity(request.client.policy.caller_identity(), &request.client.snapshot)
                     .with_caller_token_name(request.client.policy.caller_token_name().map(str::to_owned))
                     .with_response_control(authorization.response_control.clone())
@@ -1220,9 +1225,17 @@ impl ExecutionService for DefaultExecutionService {
     }
 
     fn public_models(&self, client: &AuthenticatedClient) -> Vec<PublicModelId> {
-        client
-            .snapshot
-            .public_models_for_scope(client.policy.account_scope())
+        let scope = client.catalog_scope();
+        let snapshot = client.snapshot();
+        let mut models = snapshot.public_models_for_scope(&scope);
+        if let Some(denial) = client.provider_denial() {
+            // 静态别名会出现在每个平台的目录中，只移除仅指向受限平台的条目
+            models.retain(|model| {
+                !snapshot.contains_public_model_for_provider(model, &denial.provider)
+                    || snapshot.contains_public_model_for_scope(model, &scope)
+            });
+        }
+        models
     }
 
     fn client_model_catalog<'a>(
@@ -1232,7 +1245,7 @@ impl ExecutionService for DefaultExecutionService {
         client_version: &'a str,
     ) -> BoxFuture<'a, Result<Vec<PublicModelDescriptor>, ProviderCatalogUnavailable>> {
         Box::pin(async move {
-            let scope = client.policy.account_scope();
+            let scope = &client.catalog_scope();
             let providers = &self.providers;
             let mut result = Vec::new();
             let mut seen = BTreeSet::new();
@@ -1361,7 +1374,7 @@ impl ExecutionService for DefaultExecutionService {
     fn contains_public_model(&self, client: &AuthenticatedClient, model: &PublicModelId) -> bool {
         client
             .snapshot
-            .contains_public_model_for_scope(model, client.policy.account_scope())
+            .contains_public_model_for_scope(model, &client.catalog_scope())
     }
 
     fn prepare_execution(

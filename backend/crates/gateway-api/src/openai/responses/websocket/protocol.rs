@@ -30,7 +30,7 @@ pub fn decode_response_create_with_context(
     payload: &str,
     request_headers: &OpenAiRequestHeaders,
 ) -> Result<DecodedGenerationRequest, ResponseCreateFrameError> {
-    decode_response_create_inner(payload, request_headers)
+    decode_response_create_body(parse_create_body(payload)?, request_headers)
 }
 
 /// 只识别需要本地准入的创建帧，其余文本不在网关解释
@@ -51,10 +51,9 @@ pub(super) fn is_response_create(payload: &str) -> bool {
     }
 }
 
-fn decode_response_create_inner(
+pub(super) fn parse_create_body(
     payload: &str,
-    request_headers: &OpenAiRequestHeaders,
-) -> Result<DecodedGenerationRequest, ResponseCreateFrameError> {
+) -> Result<serde_json::Map<String, Value>, ResponseCreateFrameError> {
     let Value::Object(mut body) = serde_json::from_str::<Value>(payload)
         .map_err(|_| ResponseCreateFrameError::InvalidJson)?
     else {
@@ -65,6 +64,13 @@ fn decode_response_create_inner(
         Some(Value::String(message_type)) if message_type == "response.create" => {}
         _ => return Err(ResponseCreateFrameError::UnsupportedType),
     }
+    Ok(body)
+}
+
+pub(super) fn decode_response_create_body(
+    body: serde_json::Map<String, Value>,
+    request_headers: &OpenAiRequestHeaders,
+) -> Result<DecodedGenerationRequest, ResponseCreateFrameError> {
     if matches!(body.get("stream"), Some(value) if value.as_bool() != Some(true)) {
         return Err(ResponseCreateFrameError::StreamingRequired);
     }

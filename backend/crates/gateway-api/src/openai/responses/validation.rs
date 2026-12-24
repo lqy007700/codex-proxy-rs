@@ -199,8 +199,13 @@ impl ResponsesDeliveryValidator {
         delivered: &[u8],
         transformed: bool,
         facts: &ResponseValidationFacts,
-    ) -> Result<(), ResponseValidationError> {
-        self.validate_parsed(ParsedFrame::parse_json(delivered), transformed, facts)
+    ) -> Result<bool, ResponseValidationError> {
+        let parsed = ParsedFrame::parse_json(delivered);
+        // 解析失败时保留独立身份检查，兼容超出完整解析预算的扩展
+        let check_created_id = parsed.is_err()
+            || matches!(&parsed, Ok(ParsedFrame::Event { event_type, .. }) if event_type == "response.created");
+        self.validate_parsed(parsed, transformed, facts)?;
+        Ok(check_created_id)
     }
 
     fn validate_parsed(

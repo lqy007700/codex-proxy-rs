@@ -135,7 +135,7 @@ async fn catalog(
         .requiring_native_protocol(),
     );
     let snapshot = client.snapshot();
-    let scope = client.policy().account_scope();
+    let scope = &client.catalog_scope();
     let counted = snapshot.public_models_for_operation(scope, &count);
     Ok(snapshot
         .ordered_public_models_for_operation(scope, &generate)

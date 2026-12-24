@@ -223,7 +223,10 @@ async fn serve_responses_websocket(socket: Socket, session: ResponsesWebSocketSe
             break;
         }
         let correlation_id = Arc::<str>::from(service.next_request_id());
-        if !is_response_create(&payload) {
+        let create = protocol::parse_create_body(&payload);
+        if matches!(create, Err(ResponseCreateFrameError::UnsupportedType))
+            || (create.is_err() && !is_response_create(&payload))
+        {
             if send_control(
                 &mut connection,
                 &response_control,
@@ -239,31 +242,32 @@ async fn serve_responses_websocket(socket: Socket, session: ResponsesWebSocketSe
         }
         request_count = request_count.saturating_add(1);
         // 初步解码只保留路由事实，避免整份正文跨越准入等待和响应交付
-        let model_hint =
-            match decode_response_create_with_context(&payload, &OpenAiRequestHeaders::default()) {
-                Ok(decoded) => Some(decoded.metadata().requested_model().to_owned()),
-                Err(error) => {
-                    trace_rejected_request(
-                        &correlation_id,
-                        connection.id(),
-                        &payload,
-                        "decode",
-                        &error.to_string(),
-                    );
-                    if send_protocol_error(
-                        &mut connection,
-                        StatusCode::BAD_REQUEST,
-                        error.protocol_body(),
-                        &correlation_id,
-                    )
-                    .await
-                        == ForwardOutcome::Disconnect
-                    {
-                        break;
-                    }
-                    continue;
+        let model_hint = match create.and_then(|body| {
+            protocol::decode_response_create_body(body, &OpenAiRequestHeaders::default())
+        }) {
+            Ok(decoded) => Some(decoded.metadata().requested_model().to_owned()),
+            Err(error) => {
+                trace_rejected_request(
+                    &correlation_id,
+                    connection.id(),
+                    &payload,
+                    "decode",
+                    &error.to_string(),
+                );
+                if send_protocol_error(
+                    &mut connection,
+                    StatusCode::BAD_REQUEST,
+                    error.protocol_body(),
+                    &correlation_id,
+                )
+                .await
+                    == ForwardOutcome::Disconnect
+                {
+                    break;
                 }
-            };
+                continue;
+            }
+        };
         // deadline 与 Text 可能同时就绪；在任何上游执行开始前再次封住该竞争窗口
         if connection.is_expired() {
             trace_rejected_request(
@@ -281,8 +285,9 @@ async fn serve_responses_websocket(socket: Socket, session: ResponsesWebSocketSe
         let preparation = async {
             // 握手的显式改写可继承，Key 策略与宿主设置仍在每轮执行前刷新
             let mut client = client.clone();
-            if let Some(settings) = client.request_settings() {
-                let current = execution.request_settings().ok_or_else(|| {
+            let current = execution.request_settings();
+            if let Some(settings) = client.request_settings().or(current.as_ref()) {
+                let current = current.as_ref().ok_or_else(|| {
                     gateway_core::error::GatewayError::new(
                         gateway_core::error::GatewayErrorKind::Internal,
                         "Gateway configuration is unavailable.",
@@ -294,6 +299,11 @@ async fn serve_responses_websocket(socket: Socket, session: ResponsesWebSocketSe
                         "Request settings are invalid.",
                     )
                 })?;
+                let snapshot = rebased.snapshot();
+                if !Arc::ptr_eq(client.snapshot(), &snapshot) {
+                    let denial = crate::openai::auth::provider_denial(&snapshot, &raw_headers)?;
+                    client = client.with_provider_denial(denial);
+                }
                 client = client.with_request_settings(rebased);
             }
             execution.prepare_execution(client).await

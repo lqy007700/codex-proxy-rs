@@ -1122,13 +1122,8 @@ impl CodexProvider {
                 UpstreamSendState::NotSent,
             ));
         }
-        crate::transport::diagnostics::evidence::record_request(
-            &context.trace(),
-            "provider.request.input",
-            generate.protocol_payload().body(),
-            "provider_input",
-            None,
-        );
+        let evidence =
+            crate::transport::diagnostics::evidence::record_input(&context.trace(), &generate);
         let mut upstream = encode_generate_payload(&generate, upstream_model.as_str())
             .map_err(map_request_error)?;
         gateway_protocol::anthropic::strip_foreign_reasoning_for_responses(upstream.body_mut());
@@ -1160,6 +1155,7 @@ impl CodexProvider {
             upstream_model.as_str(),
         )?;
         let mut upstream_request = processed.upstream;
+        upstream_request.input_evidence = evidence;
         // session-id 可能只是缓存路由键，历史归属必须沿用选号时解析的逻辑会话与调用方
         upstream_request.client_api_key_id = processed
             .session_affinity
@@ -1313,6 +1309,11 @@ impl CodexProvider {
             lease.account_id(),
             lease.installation_id(),
         );
+        upstream_request.correlation_scope = Some(crate::transport::response_scope(
+            context.client_api_key_ref().as_str(),
+            lease.account_id().as_str(),
+            &installation_id,
+        ));
         scope_request_to_account(&mut upstream_request, &installation_id, account_scope);
         // 父响应的可信关联只恢复此字段，不把首次 Guardian 请求的其他账号状态视为可信
         if guardian_role.is_some()

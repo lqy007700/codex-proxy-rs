@@ -2,7 +2,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use bytes::Bytes;
+use crate::transport::response_stream::{ResponseChunk, ResponseStream};
 use gateway_core::diagnostics::{TraceContext, diagnostic_json};
 use gateway_core::engine::response_control::{InFlightInterruptPolicy, ResponseControl};
 use serde_json::json;
@@ -136,7 +136,7 @@ pub(in crate::transport::websocket) async fn stream_websocket_response(
     Ok(CodexWebSocketStreamingExchange {
         routing_affinity: response_metadata.routing_affinity,
         websocket_connection_id,
-        body: Box::pin(body),
+        body: ResponseStream::new(body),
         turn_state: response_metadata.turn_state,
         set_cookie_headers: response_metadata.set_cookie_headers,
         rate_limit_headers: response_metadata.rate_limit_headers,
@@ -164,7 +164,7 @@ struct WebSocketStreamDelivery {
     trace: TraceContext,
     shutdown: CancellationToken,
     downstream_cancellation: Option<gateway_core::lifecycle::CancellationToken>,
-    tx: mpsc::Sender<Result<Bytes, CodexWebSocketExchangeError>>,
+    tx: mpsc::Sender<Result<ResponseChunk, CodexWebSocketExchangeError>>,
 }
 
 impl WebSocketStreamDelivery {
@@ -187,7 +187,7 @@ impl WebSocketStreamDelivery {
 
     async fn send(
         &self,
-        event: Result<Bytes, CodexWebSocketExchangeError>,
+        event: Result<ResponseChunk, CodexWebSocketExchangeError>,
     ) -> Result<(), StreamWebSocketDiscardReason> {
         // 终态与错误也可能被满队列阻塞，所有交付等待都必须响应取消和停机
         tokio::select! {
@@ -273,7 +273,7 @@ async fn forward_websocket_response_stream(state: WebSocketStreamForwardState) {
         let raw = match message {
             tungstenite::Message::Text(text) => {
                 first_reply.take();
-                text.to_string()
+                text
             }
             tungstenite::Message::Binary(bytes) => {
                 trace.capture("upstream.binary", &bytes);
@@ -331,8 +331,7 @@ async fn forward_websocket_response_stream(state: WebSocketStreamForwardState) {
             }
             _ => continue,
         };
-        trace.capture("upstream.event", raw.as_bytes());
-        let reduced = match reduce_websocket_event(&raw, &mut metadata, &mut continuation) {
+        let reduced = match reduce_websocket_event(&raw, trace, &mut metadata, &mut continuation) {
             Ok(reduced) => reduced,
             Err(error) => {
                 let observation =
@@ -364,7 +363,7 @@ async fn forward_websocket_response_stream(state: WebSocketStreamForwardState) {
         if let Some(model) = metadata.response_metadata.effective_model.as_ref() {
             response_metadata_updates.lock().await.reported_model = Some(model.clone());
         }
-        let terminal = match reduced.action {
+        let (terminal, parsed) = match reduced.action {
             ExchangeAction::RateLimits(rate_limits) => {
                 let observation = crate::transport::CodexRateLimitObservation {
                     rate_limits,
@@ -373,9 +372,10 @@ async fn forward_websocket_response_stream(state: WebSocketStreamForwardState) {
                 rate_limit_updates.lock().await.push(observation);
                 continue;
             }
-            ExchangeAction::Forward { terminal } => terminal,
+            ExchangeAction::Forward { terminal, parsed } => (terminal, parsed),
             ExchangeAction::Ignore => continue,
         };
+        let frame = ResponseChunk::websocket(raw, parsed);
         if let Some(terminal) = terminal {
             trace.record(
                 "upstream.terminal",
@@ -405,10 +405,10 @@ async fn forward_websocket_response_stream(state: WebSocketStreamForwardState) {
                 }
             }
             // 先归还续接状态或释放 socket，终态交付不能延迟资源收尾
-            let _ = delivery.send(Ok(Bytes::from(raw))).await;
+            let _ = delivery.send(Ok(frame)).await;
             return;
         }
-        if let Err(reason) = delivery.send(Ok(Bytes::from(raw))).await {
+        if let Err(reason) = delivery.send(Ok(frame)).await {
             discard_stream_websocket(websocket, pool_return, reason).await;
             return;
         }

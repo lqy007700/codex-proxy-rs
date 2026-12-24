@@ -113,6 +113,11 @@ pub struct PrivacyRuleOutcome {
 
 /// 已编译策略随快照冻结，调用方提供独立的本次出站副本
 pub trait CompiledPrivacyPolicy: fmt::Debug + Send + Sync {
+    /// 只有能确认规则不会改写指定顶层字段时，出站编码才可临时借用这些字段
+    fn may_modify_fields(&self, _fields: &[&str]) -> bool {
+        true
+    }
+
     /// 返回配置摘要以允许 WS 历史续接，策略必须兼容匹配后生成的续接字段
     fn websocket_history_configuration_digest(&self) -> Option<[u8; 32]> {
         None

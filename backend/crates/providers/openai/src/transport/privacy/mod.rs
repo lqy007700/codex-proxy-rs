@@ -151,6 +151,16 @@ pub fn compile(
 }
 
 impl CompiledPrivacyPolicy for Policy {
+    fn may_modify_fields(&self, fields: &[&str]) -> bool {
+        self.enabled
+            && self
+                .rules
+                .iter()
+                .filter(|rule| rule.enabled)
+                .flat_map(|rule| &rule.steps)
+                .any(|step| carrier::may_modify_fields(step, fields))
+    }
+
     fn websocket_history_configuration_digest(&self) -> Option<[u8; 32]> {
         self.websocket_history_configuration_digest
     }

@@ -739,12 +739,7 @@ impl AccountSelector {
     ) -> Vec<&'a AccountCandidate> {
         candidates
             .iter()
-            .filter(|candidate| {
-                matches!(
-                    self.scheduling_blocker(candidate, context),
-                    None | Some(AccountSchedulingBlocker::ConcurrencyLimit)
-                )
-            })
+            .filter(|candidate| self.can_wait_for(candidate, context))
             .collect()
     }
 
@@ -921,6 +916,19 @@ impl AccountSelector {
 
     /// 只有本地并发可等待；账号权限、失效、额度与上游冷却仍立即排除
     #[must_use]
+    pub fn can_wait_for(
+        &self,
+        candidate: &AccountCandidate,
+        context: &AccountSelectionContext,
+    ) -> bool {
+        matches!(
+            self.scheduling_blocker(candidate, context),
+            None | Some(AccountSchedulingBlocker::ConcurrencyLimit)
+        )
+    }
+
+    /// 按排队优先级排列可等待的账号
+    #[must_use]
     pub fn wait_candidates(
         &self,
         candidates: &[AccountCandidate],
@@ -928,12 +936,7 @@ impl AccountSelector {
     ) -> Vec<ProviderAccountId> {
         let mut candidates = candidates
             .iter()
-            .filter(|candidate| {
-                matches!(
-                    self.scheduling_blocker(candidate, context),
-                    None | Some(AccountSchedulingBlocker::ConcurrencyLimit)
-                )
-            })
+            .filter(|candidate| self.can_wait_for(candidate, context))
             .collect::<Vec<_>>();
         candidates.sort_by_key(|candidate| {
             (

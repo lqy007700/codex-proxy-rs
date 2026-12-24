@@ -23,7 +23,7 @@ use crate::{
     ApiState,
     middleware::headers::encode_headers,
     openai::{
-        auth::{ClientKeyHeaders, authenticate_client, client_access_error_response},
+        auth::{authenticate_provider_client, client_access_error_response},
         middleware::RequestInput,
         responses::OpenAiRequestHeaders,
     },
@@ -52,7 +52,7 @@ async fn video(
     body: Bytes,
 ) -> Response {
     let service = state.openai();
-    let client = match authenticate_client(service, &headers, ClientKeyHeaders::Bearer).await {
+    let client = match authenticate_provider_client(service, &headers, "openai").await {
         Ok(client) => client,
         Err(error) => return client_access_error_response(error),
     };

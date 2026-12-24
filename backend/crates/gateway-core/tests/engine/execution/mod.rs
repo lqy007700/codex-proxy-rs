@@ -1994,6 +1994,39 @@ fn observation_service(
 }
 
 #[test]
+fn client_version_denial_stops_before_openai_and_does_not_fall_back() {
+    block_on(async {
+        let (service, observer, _owner) =
+            observation_service(ObservationProviderBehavior::CompleteWithUsage, false);
+        let mut execution = request(&service, ClientTransport::HttpJson);
+        let provider = ProviderKind::new("openai").unwrap();
+        let denial = GatewayError::new(GatewayErrorKind::InvalidRequest, "version rejected")
+            .with_client_access_error("invalid_request_error", "client_version_too_old");
+        execution.client = execution
+            .client
+            .with_provider_denial(Some((provider.clone(), denial)));
+        assert!(
+            !execution
+                .client
+                .catalog_scope()
+                .provider_kinds()
+                .contains(&provider)
+        );
+        let mut started = service.start(execution).await.unwrap();
+        assert!(matches!(
+            started.session.collect_uncommitted().await,
+            Err(EngineError::ClientAccess(error))
+                if error.client_access_code() == Some("client_version_too_old")
+        ));
+        started.session.detach_finalize().await;
+        let observations = observer.observations.lock().unwrap();
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0].outcome(), RequestObservationOutcome::Failed);
+        assert_eq!(observations[0].upstream_status_code(), None);
+    });
+}
+
+#[test]
 fn fallback_exhaustion_observation_uses_the_last_actual_provider_not_the_candidate_cursor() {
     block_on(async {
         let openai = Arc::new(ObservationProvider {

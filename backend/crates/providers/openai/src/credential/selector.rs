@@ -1582,11 +1582,16 @@ impl CodexCredentialSelector {
                         return Err(CredentialSelectionError::PolicyUnavailable);
                     }
                 };
-                let mut wait_candidates = AccountSelector.wait_candidates(&candidates, &context);
+                let can_wait_for = |id: &ProviderAccountId| {
+                    candidates.iter().any(|candidate| {
+                        candidate.account.id() == id
+                            && AccountSelector.can_wait_for(candidate, &context)
+                    })
+                };
                 if let Some(queued) = queued_account.as_ref() {
                     if waiting.can_try(queued) && selection.is_some() {
                         refresh_candidates = true;
-                    } else if follow_only || wait_candidates.contains(queued) {
+                    } else if follow_only || can_wait_for(queued) {
                         waiting
                             .wait(std::slice::from_ref(queued))
                             .await
@@ -1604,11 +1609,8 @@ impl CodexCredentialSelector {
                                 && manual_preference.is_none())
                             || pinned_account.is_some())
                         && queue_policy.max_waiting > 0
-                        && wait_candidates.contains(account)
+                        && can_wait_for(account)
                 });
-                if let Some(preferred) = preferred_wait {
-                    wait_candidates.retain(|account| account == preferred);
-                }
                 let capacity = AccountSelector.capacity_snapshot(&candidates, &context);
                 // 只约束内置调度；插件的显式选号保留原裁决和完整候选
                 // 首次绑定由任意会话请求原子认领；后代只在已有绑定时限制为跟随当前账号
@@ -1708,6 +1710,10 @@ impl CodexCredentialSelector {
                     if let Some(rejection) = permanent_wait_rejection {
                         return Err(CredentialSelectionError::QueueRejected(rejection));
                     }
+                    let wait_candidates = preferred_wait.map_or_else(
+                        || AccountSelector.wait_candidates(&candidates, &context),
+                        |preferred| vec![preferred.clone()],
+                    );
                     if !diagnostic && queue_policy.max_waiting > 0 && !wait_candidates.is_empty() {
                         let result = AccountSelector
                             .wait_for_capacity(

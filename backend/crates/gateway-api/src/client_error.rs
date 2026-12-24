@@ -129,14 +129,22 @@ pub(crate) fn capacity_error_for_client(data: &Value) -> Option<Value> {
 /// Gateway 错误的 OpenAI HTTP 表达
 pub fn gateway_error_response(error: &GatewayError) -> Response {
     let (status, default_type, default_code) = gateway_error_contract(error.kind());
-    let mut response = openai_error_response(
+    let (status, Json(mut body)) = openai_error_response(
         status,
         error.client_message(),
         error.client_error_type().unwrap_or(default_type),
         error.client_error_code().unwrap_or(default_code),
-    )
-    .into_response();
+    );
+    if let Some(rejection) = error.client_version_rejection() {
+        body["error"]["client"] = rejection.client.into();
+        body["error"]["current_version"] = json!(rejection.current);
+        body["error"]["min_version"] = json!(rejection.minimum);
+    }
+    let mut response = (status, Json(body)).into_response();
     response.extensions_mut().insert(error.clone());
+    if let Some(code) = error.client_access_code() {
+        response.extensions_mut().insert(AccessRejection(code));
+    }
     if let Some(delay) = error.retry_after()
         && let Ok(value) = HeaderValue::from_str(
             &delay

@@ -7,11 +7,13 @@ use axum::{
 use gateway_core::engine::{
     authentication::ClientAuthenticationRequest, execution::AuthenticatedClient,
 };
+use gateway_core::error::{GatewayError, GatewayErrorKind};
 use gateway_core::policy::{ClientVersionRejection, CodexClientKind, CodexClientVersion};
+use gateway_core::routing::{ProviderKind, RuntimeSnapshot};
 
 use super::{
     error::{
-        client_version_rejection_response, missing_client_api_key_response,
+        client_version_rejection_error, gateway_error_response, missing_client_api_key_response,
         runtime_unavailable_response,
     },
     service::OpenAiService,
@@ -91,13 +93,65 @@ pub(crate) async fn authenticate_client(
 ) -> Result<AuthenticatedClient, ClientAccessError> {
     let request = client_authentication_request(headers, accepted)?;
     let client = service.authenticate(request).await?;
-    if let Some(identified) = identify_codex_client(headers) {
-        client
-            .snapshot()
-            .min_codex_client_versions()
-            .enforce(identified.kind(), identified.version())?;
+    let Some(rejection) = version_rejection(client.snapshot(), headers) else {
+        return Ok(client);
+    };
+    // 多平台 Key 在实际选号时校验，避免误拦同一入口上的其他平台
+    let providers = client.policy().account_scope().provider_kinds();
+    if !matches!(accepted, ClientKeyHeaders::GenAi)
+        && providers.len() == 1
+        && providers.iter().any(|kind| kind.as_str() == "openai")
+    {
+        return Err(rejection.into());
+    }
+    let denial = providers
+        .iter()
+        .find(|kind| kind.as_str() == "openai")
+        .map(|kind| (kind.clone(), client_version_rejection_error(rejection)));
+    Ok(client.with_provider_denial(denial))
+}
+
+/// 固定平台的请求在读取正文或升级连接前检查版本
+pub(crate) async fn authenticate_provider_client(
+    service: &OpenAiService,
+    headers: &HeaderMap,
+    provider: &str,
+) -> Result<AuthenticatedClient, ClientAccessError> {
+    let request = client_authentication_request(headers, ClientKeyHeaders::Bearer)?;
+    let client = service.authenticate(request).await?;
+    if provider == "openai"
+        && let Some(rejection) = version_rejection(client.snapshot(), headers)
+    {
+        return Err(rejection.into());
     }
     Ok(client)
+}
+
+pub(crate) fn provider_denial(
+    snapshot: &RuntimeSnapshot,
+    headers: &HeaderMap,
+) -> Result<Option<(ProviderKind, GatewayError)>, GatewayError> {
+    let Some(rejection) = version_rejection(snapshot, headers) else {
+        return Ok(None);
+    };
+    let provider = ProviderKind::new("openai").map_err(|_| {
+        GatewayError::new(
+            GatewayErrorKind::Internal,
+            "OpenAI provider identifier is invalid.",
+        )
+    })?;
+    Ok(Some((provider, client_version_rejection_error(rejection))))
+}
+
+fn version_rejection(
+    snapshot: &RuntimeSnapshot,
+    headers: &HeaderMap,
+) -> Option<ClientVersionRejection> {
+    let identified = identify_codex_client(headers)?;
+    snapshot
+        .min_codex_client_versions()
+        .enforce(identified.kind(), identified.version())
+        .err()
 }
 
 /// 复用数据面入口认证计划，但不记录 Key 使用事实或执行推理准入
@@ -192,7 +246,7 @@ pub(crate) fn client_access_error_response(error: ClientAccessError) -> Response
                 min_version = %error.min(),
                 "Codex client version requirement rejected request"
             );
-            client_version_rejection_response(&error).into_response()
+            gateway_error_response(&client_version_rejection_error(error))
         }
     };
     response

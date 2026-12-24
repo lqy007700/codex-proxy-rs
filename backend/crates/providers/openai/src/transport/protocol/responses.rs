@@ -117,9 +117,12 @@ pub struct CodexResponsesRequest {
     pub client_user_agent: Option<String>,
     /// 已鉴权调用方与显式会话的组合摘要，约束连接内的历史续接
     pub client_api_key_id: Option<String>,
+    /// 选定账号后的出站标识作用域，与本地历史匹配键分离
+    pub(crate) correlation_scope: Option<String>,
     pub(crate) history_protocol: HistoryProtocol,
     pub(crate) string_digests: std::sync::Weak<gateway_protocol::request::StringDigests>,
-
+    pub(crate) input_evidence:
+        Option<std::sync::Arc<crate::transport::diagnostics::evidence::RequestEvidence>>,
     /// 是否偏好 WebSocket 传输
     pub use_websocket: bool,
     /// 是否强制 HTTP SSE
@@ -743,9 +746,10 @@ impl CodexResponsesRequest {
             client_ip: None,
             client_user_agent: None,
             client_api_key_id: None,
+            correlation_scope: None,
             history_protocol: HistoryProtocol::Responses,
             string_digests: std::sync::Weak::new(),
-
+            input_evidence: None,
             use_websocket: false,
             force_http_sse: false,
             turn_state: None,

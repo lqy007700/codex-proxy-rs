@@ -210,12 +210,16 @@ pub(super) async fn forward_response(
         return fail_body(connection, body, error, &request_id).await;
     }
     let mut delivery_validator = ResponsesDeliveryValidator::default();
-    if delivery_validator
-        .validate_websocket_frame(first.bytes(), first.transformed(), &validation)
-        .is_err()
-    {
-        return fail_body(connection, body, MiddlewareError::InvalidState, &request_id).await;
-    }
+    let first_check_created_id = match delivery_validator.validate_websocket_frame(
+        first.bytes(),
+        first.transformed(),
+        &validation,
+    ) {
+        Ok(check) => check,
+        Err(_) => {
+            return fail_body(connection, body, MiddlewareError::InvalidState, &request_id).await;
+        }
+    };
     if let Err(error) = body.commit_downstream(None).await {
         return fail_body(connection, body, error, &request_id).await;
     }
@@ -233,7 +237,7 @@ pub(super) async fn forward_response(
     let mut first_frame_written = false;
     let mut current = Some(first);
     let mut terminal_write = None;
-    let mut first_protocol_validated = true;
+    let mut first_protocol_validated = Some(first_check_created_id);
     loop {
         let frame = match current.take() {
             Some(frame) => frame,
@@ -295,14 +299,21 @@ pub(super) async fn forward_response(
         if terminal_write.is_some() || validate_frame(&frame).is_err() {
             return fail_body(connection, body, MiddlewareError::InvalidState, &request_id).await;
         }
-        if first_protocol_validated {
-            first_protocol_validated = false;
-        } else if delivery_validator
-            .validate_websocket_frame(frame.bytes(), frame.transformed(), &validation)
-            .is_err()
-        {
-            return fail_body(connection, body, MiddlewareError::InvalidState, &request_id).await;
-        }
+        let check_created_id = if let Some(check) = first_protocol_validated.take() {
+            check
+        } else {
+            match delivery_validator.validate_websocket_frame(
+                frame.bytes(),
+                frame.transformed(),
+                &validation,
+            ) {
+                Ok(check) => check,
+                Err(_) => {
+                    return fail_body(connection, body, MiddlewareError::InvalidState, &request_id)
+                        .await;
+                }
+            }
+        };
         let terminal = frame.terminal();
         let Ok(message) = Utf8Bytes::try_from(frame.into_bytes()) else {
             return fail_body(connection, body, MiddlewareError::InvalidState, &request_id).await;
@@ -313,7 +324,9 @@ pub(super) async fn forward_response(
             (true, true) => FramePhase::Terminal,
             (true, false) => FramePhase::Data,
         };
-        let created_id = super::interrupt::ResponseInterrupt::created_id(&message);
+        let created_id = check_created_id
+            .then(|| super::interrupt::ResponseInterrupt::created_id(&message))
+            .flatten();
         let Ok(write) = connection
             .send_text(message, WriteContext::request(&request_id, phase))
             .await

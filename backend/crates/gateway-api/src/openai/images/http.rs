@@ -19,7 +19,7 @@ use crate::ApiState;
 use crate::middleware::headers::encode_headers;
 use crate::openai::middleware::RequestInput;
 use crate::openai::{
-    auth::{authenticate_client, client_access_error_response},
+    auth::{authenticate_provider_client, client_access_error_response},
     endpoint::provider_endpoint_response,
     responses::{OpenAiRequestHeaders, request_client_context},
     router::{IMAGE_EDITS_PATH, IMAGE_GENERATIONS_PATH},
@@ -73,13 +73,7 @@ async fn handle_image_request(
     endpoint: &'static str,
 ) -> Response {
     let service = state.openai();
-    let client = match authenticate_client(
-        service,
-        &headers,
-        crate::openai::auth::ClientKeyHeaders::Bearer,
-    )
-    .await
-    {
+    let client = match authenticate_provider_client(service, &headers, "openai").await {
         Ok(client) => client,
         Err(error) => return client_access_error_response(error),
     };

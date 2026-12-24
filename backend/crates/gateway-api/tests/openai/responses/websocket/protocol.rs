@@ -124,3 +124,15 @@ fn latest_official_codex_response_create_fixture_decodes_unchanged() {
         .expect("fixture body")
     );
 }
+
+#[test]
+fn create_frame_uses_last_type_and_preserves_request_fields() {
+    let headers = OpenAiRequestHeaders::default();
+    let payload =
+        r#"{"type":"response.cancel","type":"response.create","model":"example","input":"hello"}"#;
+    let decoded = decode_response_create_with_context(payload, &headers).unwrap();
+    assert_eq!(decoded.metadata().requested_model(), "example");
+    assert!(
+        decode_response_create_with_context(r#"{"type":"response.cancel"}"#, &headers).is_err()
+    );
+}

@@ -77,3 +77,37 @@ fn responses_facts_keep_native_continuation_separate_from_history() {
     assert!(facts.native_continuation);
     assert!(!facts.tools && !facts.vision && !facts.reasoning && !facts.json_schema);
 }
+
+#[test]
+fn string_digests_skip_escaped_fragments_and_distinguish_equal_length_fields() {
+    use gateway_protocol::request::JsonBodyBuffer;
+    use sha2::{Digest, Sha256};
+
+    let fragment = "a".repeat(8192);
+    let suffix = "b".repeat(8192);
+    let escaped = format!("{fragment}\n\\\"{suffix}");
+    let fields = [
+        format!("0{fragment}x"),
+        format!("1{fragment}x"),
+        format!("0{fragment}y"),
+    ];
+    let wire = serde_json::json!([escaped, fields]).to_string();
+    for width in [1, 4096, 8195, wire.len()] {
+        let mut body = JsonBodyBuffer::default();
+        for chunk in wire.as_bytes().chunks(width) {
+            body.append(chunk, usize::MAX);
+        }
+        let (bytes, index) = body.finish();
+        assert_eq!(bytes, wire);
+        let index = index.unwrap();
+        for field in &fields {
+            assert_eq!(
+                index.lookup(field.as_bytes()),
+                Some(Sha256::digest(field.as_bytes()).into())
+            );
+        }
+        for skipped in [&escaped, &fragment, &suffix] {
+            assert_eq!(index.lookup(skipped.as_bytes()), None);
+        }
+    }
+}

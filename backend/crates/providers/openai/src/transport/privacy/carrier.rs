@@ -4,12 +4,26 @@ use gateway_core::settings::privacy::PrivacyScope;
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde_json::Value;
 
-use super::{Budget, changes::BodyChanges, rule::CompiledStep};
+use super::{Budget, changes::BodyChanges, rule::CompiledStep, selector::Segment};
 use crate::transport::automatic_context::{
     ContextTarget, locate_contexts, parse_xml, rewrite_git_context,
 };
 
 const METADATA_KEYS: &[&str] = &["turnMetadata", "turn_metadata", "x-codex-turn-metadata"];
+
+pub(super) fn may_modify_fields(step: &CompiledStep, fields: &[&str]) -> bool {
+    match step.rule.scope {
+        PrivacyScope::RequestHeader => false,
+        PrivacyScope::TurnMetadata => fields
+            .iter()
+            .any(|key| *key == "client_metadata" || METADATA_KEYS.contains(key)),
+        PrivacyScope::RequestBody => match step.path.first() {
+            Some(Segment::Key(key)) => fields.contains(&key.as_str()),
+            _ => true,
+        },
+        PrivacyScope::DesktopGitContext | PrivacyScope::EnvironmentText => true,
+    }
+}
 
 pub(super) fn prepare(
     rule: &CompiledStep,
@@ -41,9 +55,7 @@ pub(super) fn prepare(
         PrivacyScope::DesktopGitContext | PrivacyScope::EnvironmentText => {
             contexts.apply(rule, body, changes, budget)
         }
-        PrivacyScope::RequestBody => {
-            changes.stage(body, "", budget, |next, budget| rule.apply(next, budget))
-        }
+        PrivacyScope::RequestBody => rule.stage_body(body, changes, budget),
         PrivacyScope::RequestHeader => {
             let name = reqwest::header::HeaderName::from_bytes(rule.rule.selector.as_bytes())
                 .map_err(|_| "请求头名称无效")?;

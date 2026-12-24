@@ -54,6 +54,7 @@ enum AccountSelection {
 }
 
 pub(super) struct CoordinationExtensions {
+    provider_denial: Option<Arc<super::ProviderDenial>>,
     caller_identity: Option<crate::policy::CallerIdentity>,
     newapi_token_affinity: Option<NewApiTokenAffinity>,
     caller_token_name: Option<String>,
@@ -72,6 +73,14 @@ pub(super) struct CoordinationExtensions {
 }
 
 impl CoordinationExtensions {
+    pub(super) fn with_provider_denial(
+        mut self,
+        denial: Option<Arc<super::ProviderDenial>>,
+    ) -> Self {
+        self.provider_denial = denial;
+        self
+    }
+
     pub(super) fn with_caller_token_name(mut self, name: Option<String>) -> Self {
         self.caller_token_name = name;
         self
@@ -115,6 +124,7 @@ impl CoordinationExtensions {
     ) -> Self {
         Self {
             continuation,
+            provider_denial: None,
             caller_identity: None,
             newapi_token_affinity: None,
             caller_token_name: None,
@@ -279,6 +289,7 @@ where
         cancellation: CancellationToken,
     ) -> Result<ResponseExecutionSession<S>, EngineError> {
         let CoordinationExtensions {
+            provider_denial,
             caller_identity,
             newapi_token_affinity,
             caller_token_name,
@@ -388,6 +399,7 @@ where
             response_control,
             operation,
             plan,
+            provider_denial,
             request_policy,
             execution_effects,
             execution_effects_baseline,
@@ -547,6 +559,7 @@ pub struct ResponseExecutionSession<S: ?Sized> {
     response_control: Option<super::response_control::ResponseControl>,
     operation: Operation,
     plan: RoutingPlan,
+    provider_denial: Option<Arc<super::ProviderDenial>>,
     request_policy: Option<super::policy::RequestPolicyContext>,
     execution_effects: Option<Arc<ExecutionEffects>>,
     execution_effects_baseline: usize,
@@ -1151,6 +1164,12 @@ where
             .await?;
             return Err(EngineError::EmptyRoutingPlan);
         };
+        // 首次请求、续接和重试都按实际候选检查，拒绝时不触发上游故障重试
+        if let Some(denial) = &self.provider_denial
+            && candidate.provider() == &denial.provider
+        {
+            return Err(EngineError::ClientAccess(denial.error.clone()));
+        }
         let provider = self
             .engine
             .providers()
@@ -2619,17 +2638,15 @@ where
         event: &ProviderEvent,
         attempt: Option<WebSocketResponseAttempt>,
     ) {
-        let Some(observer) = self.request_observation.clone() else {
-            return;
-        };
-        let Some(wire) = event.wire_event().cloned() else {
-            return;
-        };
-        let Some(attempt) = attempt else {
+        let (Some(attempt), Some(observer), Some(wire)) = (
+            attempt,
+            self.request_observation.as_ref(),
+            event.wire_event(),
+        ) else {
             return;
         };
         self.websocket_observation_sequence = self.websocket_observation_sequence.saturating_add(1);
-        observer.websocket_response(attempt, self.websocket_observation_sequence, wire);
+        observer.websocket_response(attempt, self.websocket_observation_sequence, wire.clone());
     }
 
     fn prepare_continuation_retry(
@@ -2966,6 +2983,7 @@ where
         // 结算 I/O 可能继续等待，先冻结交付事实以保持终态与实际 HTTP 状态一致
         self.response_commit.finish();
         let (outcome, gateway_error) = match error {
+            EngineError::ClientAccess(error) => (ExecutionOutcome::Failed, error.clone()),
             EngineError::Cancelled => (
                 ExecutionOutcome::Cancelled,
                 GatewayError::new(
