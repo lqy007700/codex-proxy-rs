@@ -754,15 +754,24 @@ impl DefaultExecutionService {
     ) -> Result<ExecutionStartGuard, GatewayError> {
         let concurrency_wait_budget = ConcurrencyWaitBudget::default();
         let admission_started_at = Instant::now();
-        let admission = self
-            .acquire_client_admission(
-                &request.client,
-                request_id,
-                authorization.deadline_at,
-                authorization.cancellation.clone(),
-                &concurrency_wait_budget,
-            )
-            .await?;
+        // 取消监听覆盖整个准入循环，等待队首或复查预算时也要及时释放排队位置
+        let admission = {
+            let acquire = self
+                .acquire_client_admission(
+                    &request.client,
+                    request_id,
+                    authorization.deadline_at,
+                    authorization.cancellation.clone(),
+                    &concurrency_wait_budget,
+                )
+                .fuse();
+            let cancelled = authorization.cancellation.cancelled().fuse();
+            pin_mut!(acquire, cancelled);
+            select_biased! {
+                () = cancelled => return Err(GatewayError::new(GatewayErrorKind::Cancelled, "Request admission was cancelled.")),
+                result = acquire => result?,
+            }
+        };
         let admission_decision_ms = Some(duration_ms(admission_started_at.elapsed()));
         if let Some(budget) = &self.budget
             && let Err(error) = budget.admit(request.client.policy.key_id().clone()).await
@@ -933,10 +942,8 @@ impl DefaultExecutionService {
                 })
                 .fuse();
             let timeout = deadline_at.wait().fuse();
-            let cancelled = cancellation.cancelled().fuse();
-            pin_mut!(acquire, timeout, cancelled);
+            pin_mut!(acquire, timeout);
             let decision = select_biased! {
-                () = cancelled => return Err(GatewayError::new(GatewayErrorKind::Cancelled, "Request admission was cancelled.")),
                 result = acquire => result.map_err(|source| GatewayError::new(GatewayErrorKind::NoAvailableProvider, "Request admission is temporarily unavailable.").with_source(source))?,
                 _ = timeout => return Err(GatewayError::new(GatewayErrorKind::Timeout, "Request deadline elapsed.")),
             };

@@ -8,7 +8,7 @@ pub use source::ErrorSource;
 
 use std::fmt;
 use std::num::NonZeroU32;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use thiserror::Error;
@@ -566,10 +566,16 @@ struct ProviderErrorUpstreamValues {
 
 #[derive(Clone, Default)]
 struct ProviderErrorFailureObservation {
+    account_pool_quota: Option<AccountPoolQuotaExhaustion>,
     invalid_request_message: Option<&'static str>,
     unreachable_proxy: Option<crate::upstream::ProxyEndpoint>,
     continuation_unavailable_reason: Option<&'static str>,
     connection: Option<ProviderConnectionObservation>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct AccountPoolQuotaExhaustion {
+    pub(crate) reset_at: Option<SystemTime>,
 }
 
 #[derive(Clone)]
@@ -668,6 +674,24 @@ impl ProviderError {
     fn upstream_values_mut(&mut self) -> &mut ProviderErrorUpstreamValues {
         self.upstream_values
             .get_or_insert_with(|| Box::new(ProviderErrorUpstreamValues::default()))
+    }
+
+    /// 本地额度拒绝的客户端提示，独立于请求内恢复使用的冷却时间
+    #[must_use]
+    pub fn with_account_pool_quota_exhaustion(mut self, reset_at: Option<SystemTime>) -> Self {
+        self.failure_observation_mut().account_pool_quota =
+            Some(AccountPoolQuotaExhaustion { reset_at });
+        self
+    }
+
+    pub(crate) fn account_pool_quota_exhaustion(&self) -> Option<AccountPoolQuotaExhaustion> {
+        if self.kind == ProviderErrorKind::QuotaExhausted
+            && self.send_state == UpstreamSendState::NotSent
+        {
+            self.failure_observation.as_ref()?.account_pool_quota
+        } else {
+            None
+        }
     }
 
     /// 附加 Provider 建议的冷却时间
@@ -1386,6 +1410,7 @@ struct GatewayClientErrorDetails {
     version: Option<ClientVersionDetails>,
     code: Option<&'static str>,
     retry_after: Option<Duration>,
+    quota_reset_at: Option<SystemTime>,
 }
 
 impl GatewayError {
@@ -1472,6 +1497,12 @@ impl GatewayError {
             .and_then(|details| details.retry_after)
     }
 
+    /// 本地额度耗尽可公开的绝对重置时间
+    #[must_use]
+    pub fn quota_reset_at(&self) -> Option<SystemTime> {
+        self.client_details.as_ref()?.quota_reset_at
+    }
+
     /// 将 Provider 错误归一为客户端无关错误
     #[must_use]
     pub fn from_provider(error: &ProviderError) -> Self {
@@ -1552,10 +1583,19 @@ impl GatewayError {
                 "Upstream service is unavailable.",
             ),
         };
-        let gateway = match error.diagnostic() {
+        let mut gateway = match error.diagnostic() {
             Some(diagnostic) => gateway.with_diagnostic(diagnostic.clone()),
             None => gateway,
         };
+        if let Some(at) = error
+            .account_pool_quota_exhaustion()
+            .and_then(|quota| quota.reset_at)
+        {
+            gateway
+                .client_details
+                .get_or_insert_with(Default::default)
+                .quota_reset_at = Some(at);
+        }
         match error.client_visible_upstream_error() {
             Some(upstream) => gateway.with_client_visible_upstream_error(upstream.clone()),
             None => gateway,

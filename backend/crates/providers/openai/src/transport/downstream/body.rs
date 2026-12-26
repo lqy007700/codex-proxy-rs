@@ -59,9 +59,9 @@ pub(super) fn normalize_replayed_responses_input_ids(body: &mut Map<String, Valu
 
 /// Copilot 等客户端的缓存断点会触发 Codex invalid_parameter
 /// 只清理输入项和内容块的直属字段，待上游支持断点后移除此兼容
-pub(crate) fn normalize_codex_outbound_input(
+pub(in crate::transport) fn normalize_codex_outbound_input(
     body: &mut Map<String, Value>,
-    mut originals: Option<&mut Vec<(usize, Value)>>,
+    edits: &mut crate::transport::edits::BodyEdits,
 ) {
     const FIELD: &str = "prompt_cache_breakpoint";
     const PARTS: [&str; 2] = ["content", "output"];
@@ -72,22 +72,13 @@ pub(crate) fn normalize_codex_outbound_input(
         let Some(item) = item.as_object_mut() else {
             continue;
         };
-        // 借用输入时仅为发生改写的项保留原值，独立副本可以直接修改
-        if let Some(originals) = &mut originals {
-            let mut parts = PARTS
-                .into_iter()
-                .filter_map(|key| item.get(key)?.as_array())
-                .flatten();
-            if !item.contains_key(FIELD) && !parts.any(|part| part.get(FIELD).is_some()) {
-                continue;
-            }
-            originals.push((index, Value::Object(item.clone())));
-        }
-        item.shift_remove(FIELD);
+        edits.remove(item, FIELD, || format!("/input/{index}"));
         for key in PARTS {
             if let Some(Value::Array(parts)) = item.get_mut(key) {
-                for part in parts.iter_mut().filter_map(Value::as_object_mut) {
-                    part.shift_remove(FIELD);
+                for (part_index, part) in parts.iter_mut().enumerate() {
+                    if let Value::Object(part) = part {
+                        edits.remove(part, FIELD, || format!("/input/{index}/{key}/{part_index}"));
+                    }
                 }
             }
         }

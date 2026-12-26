@@ -1396,6 +1396,7 @@ fn project_quota(
         observed_at: snapshot.as_ref().map(GrokQuotaSnapshot::observed_at),
         refresh_token_expires_at,
         windows: vec![window],
+        weekly_recovery_pending: false,
         limit_reached: quota_exhausted,
         provider_data: None,
     }

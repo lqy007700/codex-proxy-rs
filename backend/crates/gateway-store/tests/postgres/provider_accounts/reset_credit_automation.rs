@@ -3,6 +3,7 @@
 use gateway_admin::{
     model::reset_credit_automation::{
         PendingResetCredit, PlannedResetCredit, ResetCreditAutomation, ResetCreditAutomationState,
+        ResetCreditWeeklyRecovery,
     },
     ports::reset_credit_automation::ResetCreditAutomationStore,
 };
@@ -30,6 +31,7 @@ fn plan(id: &str, pending: bool) -> ResetCreditAutomation {
             retry_at: Some(now + TimeDelta::minutes(1)),
             failures: 2,
             last_result: Some("retry".into()),
+            weekly_recovery: None,
         },
     }
 }
@@ -64,12 +66,26 @@ async fn replacing_identity_resets_plan_and_rejects_old_worker_results() {
         .insert_provider_account(account(id, "original-user"))
         .await
         .unwrap();
-    let original = plan(id, false);
+    let mut original = plan(id, false);
+    let confirmed_at = Utc::now();
+    original.state.weekly_recovery = Some(ResetCreditWeeklyRecovery {
+        confirmed_at,
+        next_check_at: confirmed_at + TimeDelta::seconds(10),
+    });
     store
         .save_reset_credit_automation(&original, None)
         .await
         .unwrap();
     let original = store.reset_credit_automation(id).await.unwrap().unwrap();
+    assert_eq!(
+        original
+            .state
+            .weekly_recovery
+            .as_ref()
+            .unwrap()
+            .confirmed_at,
+        confirmed_at
+    );
     repository
         .rotate_provider_account(rotation(id, 1, true))
         .await
@@ -82,6 +98,7 @@ async fn replacing_identity_resets_plan_and_rejects_old_worker_results() {
     assert!(current.state.retry_at.is_none());
     assert_eq!(current.state.failures, 0);
     assert!(current.state.last_result.is_none());
+    assert!(current.state.weekly_recovery.is_none());
     assert!(current.next_run_at <= Utc::now());
     assert!(
         store

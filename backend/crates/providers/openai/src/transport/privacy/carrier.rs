@@ -4,7 +4,12 @@ use gateway_core::settings::privacy::PrivacyScope;
 use reqwest::header::{HeaderMap, HeaderValue};
 use serde_json::Value;
 
-use super::{Budget, changes::BodyChanges, rule::CompiledStep, selector::Segment};
+use super::{
+    Budget,
+    changes::{BodyChanges, Change},
+    rule::CompiledStep,
+    selector::Segment,
+};
 use crate::transport::automatic_context::{
     ContextTarget, locate_contexts, parse_xml, rewrite_git_context,
 };
@@ -21,8 +26,14 @@ pub(super) fn may_modify_fields(step: &CompiledStep, fields: &[&str]) -> bool {
             Some(Segment::Key(key)) => fields.contains(&key.as_str()),
             _ => true,
         },
-        PrivacyScope::DesktopGitContext | PrivacyScope::EnvironmentText => true,
+        PrivacyScope::DesktopGitContext | PrivacyScope::EnvironmentText => {
+            fields.contains(&"input")
+        }
     }
+}
+
+pub(super) fn affects_contexts(step: &CompiledStep) -> bool {
+    step.rule.scope == PrivacyScope::RequestBody && may_modify_fields(step, &["input"])
 }
 
 pub(super) fn prepare(
@@ -37,16 +48,21 @@ pub(super) fn prepare(
     match rule.rule.scope {
         PrivacyScope::TurnMetadata => {
             let mut count = 0;
-            if let Some(raw) = turn_metadata {
-                count += metadata(rule, raw, budget)?;
+            if let Some(raw) = turn_metadata
+                && let Some((matches, next)) = metadata(rule, raw, budget)?
+            {
+                *raw = next;
+                count += matches;
             }
             for (name, value) in headers.iter_mut() {
                 if name == "x-codex-turn-metadata" {
-                    let mut raw = std::str::from_utf8(value.as_bytes())
-                        .map_err(|_| "metadata 请求头编码无效")?
-                        .to_owned();
-                    count += metadata(rule, &mut raw, budget)?;
-                    *value = HeaderValue::from_str(&raw).map_err(|_| "metadata 请求头编码无效")?;
+                    let raw = std::str::from_utf8(value.as_bytes())
+                        .map_err(|_| "metadata 请求头编码无效")?;
+                    if let Some((matches, next)) = metadata(rule, raw, budget)? {
+                        *value =
+                            HeaderValue::from_str(&next).map_err(|_| "metadata 请求头编码无效")?;
+                        count += matches;
+                    }
                 }
             }
             count += metadata_fields(rule, body, changes, budget)?;
@@ -55,7 +71,13 @@ pub(super) fn prepare(
         PrivacyScope::DesktopGitContext | PrivacyScope::EnvironmentText => {
             contexts.apply(rule, body, changes, budget)
         }
-        PrivacyScope::RequestBody => rule.stage_body(body, changes, budget),
+        PrivacyScope::RequestBody => {
+            let mut count = 0;
+            if let Some(change) = rule.select(body, budget, &mut count)? {
+                changes.push(String::new(), change);
+            }
+            Ok(count)
+        }
         PrivacyScope::RequestHeader => {
             let name = reqwest::header::HeaderName::from_bytes(rule.rule.selector.as_bytes())
                 .map_err(|_| "请求头名称无效")?;
@@ -74,9 +96,12 @@ pub(super) fn prepare(
             let mut count = 0;
             for index in (0..items.len()).rev() {
                 // 复用同一目标执行器，删除根标记只在请求头承载点解释
-                let removed = rule.apply_value(&mut items[index], budget, &mut count)?;
-                if removed {
-                    items.remove(index);
+                match rule.select(&items[index], budget, &mut count)? {
+                    Some(Change::Remove) => {
+                        items.remove(index);
+                    }
+                    Some(mut change) => change.swap(&mut items[index]),
+                    None => {}
                 }
             }
             if count == 0 {
@@ -107,14 +132,23 @@ fn metadata_fields(
     for prefix in ["", "/client_metadata"] {
         for key in METADATA_KEYS {
             let path = format!("{prefix}/{key}");
-            if body.pointer(&path).is_none() {
+            let Some(value) = body.pointer(&path) else {
                 continue;
+            };
+            match value {
+                Value::String(raw) => {
+                    if let Some((matches, next)) = metadata(rule, raw, budget)? {
+                        changes.push(path, Change::Replace(Value::String(next)));
+                        count += matches;
+                    }
+                }
+                Value::Object(_) => {
+                    if let Some(change) = rule.select(value, budget, &mut count)? {
+                        changes.push(path, change);
+                    }
+                }
+                _ => return Err("metadata 必须是 JSON 对象或编码后的字符串"),
             }
-            count += changes.stage(body, &path, budget, |next, budget| match next {
-                Value::String(raw) => metadata(rule, raw, budget),
-                Value::Object(_) => rule.apply(next, budget),
-                _ => Err("metadata 必须是 JSON 对象或编码后的字符串"),
-            })?;
         }
     }
     Ok(count)
@@ -122,24 +156,24 @@ fn metadata_fields(
 
 fn metadata(
     rule: &CompiledStep,
-    raw: &mut String,
+    raw: &str,
     budget: &mut Budget<'_>,
-) -> Result<usize, &'static str> {
+) -> Result<Option<(usize, String)>, &'static str> {
     budget.text(raw)?;
     let mut value: Value = serde_json::from_str(raw).map_err(|_| "metadata JSON 无法解析")?;
     if !value.is_object() {
         return Err("metadata 必须是对象");
     }
-    let count = rule.apply(&mut value, budget)?;
+    let count = rule.apply_decoded(&mut value, budget)?;
     if count > 0 {
         let encoded = crate::transport::request::serialize_ascii_turn_metadata(&value)
             .ok_or("metadata 无法编码")?;
         if encoded.len() > super::MAX_VALUE_BYTES {
             return Err("metadata 编码结果超出大小限制");
         }
-        *raw = encoded;
+        return Ok(Some((count, encoded)));
     }
-    Ok(count)
+    Ok(None)
 }
 
 #[derive(Default)]
@@ -163,7 +197,7 @@ impl ContextIndex {
             &mut self.environment
         };
         if targets.is_none() {
-            *targets = Some(locate_contexts(body, desktop, || budget.step())?);
+            *targets = Some(locate_contexts(body, desktop, || budget.check_cancelled())?);
         }
         let mut count = 0;
         for target in targets.iter().flatten() {
@@ -180,19 +214,20 @@ impl ContextIndex {
                 continue;
             }
             budget.text(text)?;
-            count += changes.stage(body, &target.path, budget, |next, budget| {
-                let Value::String(text) = next else {
-                    return Err("上下文必须是文本");
-                };
-                if desktop {
-                    budget.step()?;
-                    rewrite_git_context(text, super::MAX_VALUE_BYTES, |value| {
-                        rule.apply(value, budget)
-                    })
-                } else {
-                    environment(rule, text, budget)
-                }
-            })?;
+            let (next, matches) = if desktop {
+                budget.step()?;
+                let mut next = text.to_owned();
+                let matches = rewrite_git_context(&mut next, super::MAX_VALUE_BYTES, |value| {
+                    rule.apply_decoded(value, budget)
+                })?;
+                (next, matches)
+            } else {
+                environment(rule, text, budget)?
+            };
+            if matches > 0 {
+                changes.push(target.path.clone(), Change::Replace(Value::String(next)));
+            }
+            count += matches;
         }
         Ok(count)
     }
@@ -200,18 +235,19 @@ impl ContextIndex {
 
 fn environment(
     rule: &CompiledStep,
-    text: &mut String,
+    text: &str,
     budget: &mut Budget<'_>,
-) -> Result<usize, &'static str> {
+) -> Result<(String, usize), &'static str> {
     let before = xml_shape(text, budget)?;
-    let mut value = Value::String(text.clone());
-    let count = rule.apply(&mut value, budget)?;
-    let result = value.as_str().ok_or("环境上下文必须是文本")?;
-    if xml_shape(result, budget)? != before {
+    let mut value = Value::String(text.to_owned());
+    let count = rule.apply_decoded(&mut value, budget)?;
+    let Value::String(result) = value else {
+        return Err("环境上下文必须是文本");
+    };
+    if xml_shape(&result, budget)? != before {
         return Err("替换不能改变环境上下文包裹结构");
     }
-    *text = result.to_owned();
-    Ok(count)
+    Ok((result, count))
 }
 
 fn xml_shape(text: &str, budget: &mut Budget<'_>) -> Result<Vec<(String, usize)>, &'static str> {

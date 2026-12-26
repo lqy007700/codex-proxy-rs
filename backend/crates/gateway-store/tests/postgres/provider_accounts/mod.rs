@@ -23,8 +23,8 @@ use gateway_admin::{
         MutationActor, MutationContext, PageSize,
         accounts::{
             AccountListQuery, AccountRuntimeSnapshot, AccountSort, AccountSortField, AccountStatus,
-            AccountUsageWindowQuery, BatchUpdateAccounts, DeleteAccounts, SortDirection,
-            UpdateAccount,
+            AccountUsageWindowBasis, AccountUsageWindowQuery, BatchUpdateAccounts, DeleteAccounts,
+            SortDirection, UpdateAccount,
         },
         observability::TimeRange,
         provider_credentials::{
@@ -1077,26 +1077,29 @@ async fn terminal_admin_quota_window_usage_prefers_provider_total_and_falls_back
     .await
     .expect("separate provider total from fallback components");
     let mut usage = admin_account_store(&database.pool)
-        .load_account_usage_by_windows(&[
-            AccountUsageWindowQuery {
-                models: None,
-                account_id: "acct_quota_window".to_owned(),
-                key: "short".to_owned(),
-                range: TimeRange {
-                    start: now - TimeDelta::hours(1),
-                    end: now + TimeDelta::minutes(1),
+        .load_account_usage_by_windows(
+            &[
+                AccountUsageWindowQuery {
+                    models: None,
+                    account_id: "acct_quota_window".to_owned(),
+                    key: "short".to_owned(),
+                    range: TimeRange {
+                        start: now - TimeDelta::hours(1),
+                        end: now + TimeDelta::minutes(1),
+                    },
                 },
-            },
-            AccountUsageWindowQuery {
-                models: None,
-                account_id: "acct_quota_window".to_owned(),
-                key: "long".to_owned(),
-                range: TimeRange {
-                    start: now - TimeDelta::hours(7),
-                    end: now + TimeDelta::minutes(1),
+                AccountUsageWindowQuery {
+                    models: None,
+                    account_id: "acct_quota_window".to_owned(),
+                    key: "long".to_owned(),
+                    range: TimeRange {
+                        start: now - TimeDelta::hours(7),
+                        end: now + TimeDelta::minutes(1),
+                    },
                 },
-            },
-        ])
+            ],
+            AccountUsageWindowBasis::CompletedAt,
+        )
         .await
         .expect("load quota window usage");
     usage.sort_by(|left, right| left.key.cmp(&right.key));
@@ -1128,6 +1131,187 @@ async fn terminal_admin_quota_window_usage_prefers_provider_total_and_falls_back
     assert_eq!(usage[1].usage.models.len(), 1);
     assert_eq!(usage[1].usage.models[0].model, "gpt-window-recent");
     assert_eq!(usage[1].usage.models[0].total_tokens, Some(700));
+    database.close().await;
+}
+
+#[tokio::test]
+async fn terminal_admin_quota_windows_assign_crossing_requests_by_completion() {
+    let Some(database) = TestDatabase::create("quota_completion_boundaries").await else {
+        return;
+    };
+    PgProviderAccountRepository::new(database.pool.clone())
+        .insert_provider_account(account("acct_completion", "quota-completion"))
+        .await
+        .unwrap();
+    let start = chrono::DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap()
+        - TimeDelta::hours(3);
+    let end = start + TimeDelta::hours(1);
+    for (id, model, time, tokens, amount) in [
+        ("before", "gemini", start - TimeDelta::seconds(2), 5, "0.05"),
+        (
+            "first",
+            "gemini",
+            start - TimeDelta::seconds(1),
+            171,
+            "0.17",
+        ),
+        (
+            "inside",
+            "gemini",
+            start + TimeDelta::minutes(5),
+            10,
+            "0.10",
+        ),
+        ("end", "gemini", end - TimeDelta::seconds(1), 20, "0.20"),
+        (
+            "next-model",
+            "claude",
+            end - TimeDelta::milliseconds(43),
+            30,
+            "0.30",
+        ),
+        (
+            "spanning",
+            "gemini",
+            start - TimeDelta::minutes(1),
+            40,
+            "0.40",
+        ),
+        (
+            "failed",
+            "gemini",
+            start - TimeDelta::milliseconds(43),
+            50,
+            "0.50",
+        ),
+    ] {
+        seed_model_request(
+            &database.pool,
+            ModelRequestSeed {
+                request_id: id,
+                account_id: "acct_completion",
+                provider_kind: "antigravity",
+                model,
+                total_tokens: tokens,
+                cost_amount: amount,
+                started_at: time,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    sqlx::query("update model_requests set completed_at=$1 where id='spanning'")
+        .bind(end + TimeDelta::seconds(1))
+        .execute(&database.pool)
+        .await
+        .unwrap();
+    sqlx::query("update model_requests set outcome='failed',client_status_code=500,upstream_status_code=500 where id='failed'")
+        .execute(&database.pool).await.unwrap();
+    let window = |key: &str, start, end, models| AccountUsageWindowQuery {
+        account_id: "acct_completion".into(),
+        key: key.into(),
+        range: TimeRange { start, end },
+        models,
+    };
+    let windows = [
+        window("current", start, end, None),
+        window("next", end, end + TimeDelta::hours(1), None),
+        window("claude", start, end, Some(["claude".into()].into())),
+    ];
+    let store = admin_account_store(&database.pool);
+    let before = store
+        .load_account_usage_by_windows(&windows, AccountUsageWindowBasis::CompletedAt)
+        .await
+        .unwrap();
+    super::drain_analytics(&database.pool).await;
+    assert_eq!(
+        store
+            .load_account_usage_by_windows(&windows, AccountUsageWindowBasis::CompletedAt)
+            .await
+            .unwrap(),
+        before
+    );
+    let current = &before
+        .iter()
+        .find(|row| row.key == "current")
+        .unwrap()
+        .usage;
+    assert_eq!(
+        (current.request_count, current.total_tokens),
+        (2, Some(181))
+    );
+    assert_eq!(current.costs[0].amount.as_str(), "0.27");
+    assert_eq!(current.last_used_at, Some(start + TimeDelta::minutes(5)));
+    let history = store
+        .load_account_usage(TimeRange { start, end }, &["acct_completion".into()])
+        .await
+        .unwrap();
+    assert_eq!(
+        (history[0].request_count, history[0].total_tokens),
+        (3, Some(60))
+    );
+    let lifetime = store
+        .load_account_usage_by_windows(
+            std::slice::from_ref(&windows[0]),
+            AccountUsageWindowBasis::StartedAt,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            lifetime[0].usage.request_count,
+            lifetime[0].usage.total_tokens
+        ),
+        (3, Some(60))
+    );
+    assert_eq!(
+        current
+            .models
+            .iter()
+            .map(|model| model.model.as_str())
+            .collect::<Vec<_>>(),
+        ["gemini"]
+    );
+    let next = &before.iter().find(|row| row.key == "next").unwrap().usage;
+    assert_eq!((next.request_count, next.total_tokens), (3, Some(90)));
+    assert_eq!(next.costs[0].amount.as_str(), "0.9");
+    let claude = &before.iter().find(|row| row.key == "claude").unwrap().usage;
+    assert_eq!(
+        (
+            claude.request_count,
+            claude.total_tokens,
+            claude.costs.len()
+        ),
+        (0, Some(0), 0)
+    );
+    // 投影完成后再补写终态，窗口查询仍须立即使用最新完成时间
+    sqlx::query("update model_requests set completed_at=$1 where id='inside'")
+        .bind(end)
+        .execute(&database.pool)
+        .await
+        .unwrap();
+    let pending = store
+        .load_account_usage_by_windows(&windows, AccountUsageWindowBasis::CompletedAt)
+        .await
+        .unwrap();
+    let current = &pending
+        .iter()
+        .find(|row| row.key == "current")
+        .unwrap()
+        .usage;
+    assert_eq!(
+        (current.request_count, current.total_tokens),
+        (1, Some(171))
+    );
+    assert_eq!(current.last_used_at, Some(start - TimeDelta::seconds(1)));
+    super::drain_analytics(&database.pool).await;
+    assert_eq!(
+        store
+            .load_account_usage_by_windows(&windows, AccountUsageWindowBasis::CompletedAt)
+            .await
+            .unwrap(),
+        pending
+    );
     database.close().await;
 }
 
@@ -1183,15 +1367,18 @@ async fn terminal_admin_quota_window_usage_should_include_only_statusless_websoc
     .await
     .expect("make quota window requests statusless");
     let usage = admin_account_store(&database.pool)
-        .load_account_usage_by_windows(&[AccountUsageWindowQuery {
-            models: None,
-            account_id: "acct_quota_window_websocket".to_owned(),
-            key: "statusless".to_owned(),
-            range: TimeRange {
-                start: now - TimeDelta::hours(1),
-                end: now + TimeDelta::minutes(1),
-            },
-        }])
+        .load_account_usage_by_windows(
+            &[AccountUsageWindowQuery {
+                models: None,
+                account_id: "acct_quota_window_websocket".to_owned(),
+                key: "statusless".to_owned(),
+                range: TimeRange {
+                    start: now - TimeDelta::hours(1),
+                    end: now + TimeDelta::minutes(1),
+                },
+            }],
+            AccountUsageWindowBasis::CompletedAt,
+        )
         .await
         .expect("load statusless quota window usage");
     assert_eq!(

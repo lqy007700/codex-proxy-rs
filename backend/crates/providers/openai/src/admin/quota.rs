@@ -52,7 +52,7 @@ impl OpenAiAdminProvider {
                 let snapshot = if request.account.authentication_kind
                     == crate::credential::CODEX_AUTHENTICATION_KIND_API_KEY
                 {
-                    return Ok(empty_quota());
+                    return Ok(ProviderQuota::default());
                 } else {
                     observations
                         .as_ref()
@@ -67,7 +67,7 @@ impl OpenAiAdminProvider {
                 };
                 Ok(project_quota(
                     snapshot,
-                    request.account.quota.is_exhausted(),
+                    request.account.quota,
                     &request.account.quota_limits,
                 ))
             })

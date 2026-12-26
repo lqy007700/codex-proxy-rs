@@ -1,10 +1,10 @@
 //! Responses WebSocket 入站请求与下行事件的纯协议映射
 
-use crate::client_error::capacity_error_for_client;
+use crate::client_error::{apply_quota_retry_advice, capacity_error_for_client};
 
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use gateway_core::engine::EngineError;
-use gateway_core::error::ProviderErrorKind;
+use gateway_core::error::{GatewayError, ProviderErrorKind};
 use gateway_core::event::ProviderResponseHeader;
 use gateway_protocol::openai::{RETRY_AFTER_HEADERS, events::error_event_header};
 use serde_json::{Map, Value, json};
@@ -168,7 +168,6 @@ pub(super) fn initial_engine_error_event(
     response_headers: &[ProviderResponseHeader],
 ) -> String {
     let gateway = gateway_error_from_engine(error);
-    let (default_status, default_type, default_code) = gateway_error_contract(gateway.kind());
     let provider = match error {
         EngineError::Provider(provider) => Some(provider),
         _ => None,
@@ -199,14 +198,13 @@ pub(super) fn initial_engine_error_event(
         .is_some_and(|error| error.kind() == ProviderErrorKind::UpstreamCapacityUnavailable)
         && gateway.client_error_code() != Some("previous_response_not_found")
     {
-        StatusCode::SERVICE_UNAVAILABLE
+        Some(StatusCode::SERVICE_UNAVAILABLE)
     } else {
         upstream
             .map(|response| response.status())
             .or_else(|| provider.and_then(|error| error.upstream_status()))
             .and_then(|value| StatusCode::from_u16(value).ok())
             .filter(|value| !value.is_success() && !value.is_informational())
-            .unwrap_or(default_status)
     };
     // 无原响应关联头时使用 Provider 的失败事实；不能让旧会话 ID 遮住当前失败
     if !has_request_id(&headers)
@@ -218,15 +216,29 @@ pub(super) fn initial_engine_error_event(
         headers.insert("x-request-id".to_owned(), Value::String(value.to_owned()));
     }
     // 只桥接 Provider 已提取的结构化错误；原始 HTML/文本正文不成为安全 fallback 的 message
-    error_event(
-        status,
+    gateway_error_event(&gateway, status, request_id, headers)
+}
+
+pub(super) fn gateway_error_event(
+    gateway: &GatewayError,
+    status: Option<StatusCode>,
+    request_id: &str,
+    headers: Map<String, Value>,
+) -> String {
+    let (default_status, default_type, default_code) = gateway_error_contract(gateway.kind());
+    let mut event = error_event(
+        status.unwrap_or(default_status),
         gateway.client_error_type().unwrap_or(default_type),
         gateway.client_error_code().unwrap_or(default_code),
         gateway.client_message(),
         None,
         Some(request_id),
         headers,
-    )
+    );
+    if let Some(seconds) = apply_quota_retry_advice(gateway, &mut event["error"]) {
+        event["headers"]["retry-after"] = seconds.to_string().into();
+    }
+    event.to_string()
 }
 
 fn has_request_id(headers: &Map<String, Value>) -> bool {
@@ -241,7 +253,7 @@ pub(super) fn error_event(
     param: Option<&str>,
     request_id: Option<&str>,
     mut headers: Map<String, Value>,
-) -> String {
+) -> Value {
     let mut error = Map::new();
     error.insert("type".to_owned(), Value::String(error_type.to_owned()));
     error.insert("code".to_owned(), Value::String(code.to_owned()));
@@ -275,9 +287,7 @@ pub(super) fn error_event(
         event.insert("headers".to_owned(), Value::Object(headers));
     }
     let event = Value::Object(event);
-    capacity_error_for_client(&event)
-        .unwrap_or(event)
-        .to_string()
+    capacity_error_for_client(&event).unwrap_or(event)
 }
 
 pub(super) fn connection_limit_event() -> String {
@@ -290,4 +300,5 @@ pub(super) fn connection_limit_event() -> String {
         None,
         Map::new(),
     )
+    .to_string()
 }

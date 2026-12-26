@@ -38,7 +38,7 @@ use gateway_admin::ports::provider::{ProviderAdmin, ProviderAdminError, Provider
 use gateway_core::account::{
     CredentialCasUpdateParts, CredentialRevision, LoadedCredential, NewProviderAccount,
     OpaqueProviderData, PlaintextCredential, ProviderAccount, ProviderAccountId,
-    ProviderAccountStore,
+    ProviderAccountStore, QuotaState,
 };
 use gateway_core::error::StoreErrorKind;
 use gateway_core::metering::Money;
@@ -855,7 +855,7 @@ impl ProviderAdmin for OpenAiAdminProvider {
             if refresh {
                 return Err(provider_admin_error(ProviderAdminErrorKind::Unsupported));
             }
-            return Ok(empty_quota());
+            return Ok(ProviderQuota::default());
         }
         let snapshot = if refresh {
             let snapshot = Some(
@@ -874,7 +874,7 @@ impl ProviderAdmin for OpenAiAdminProvider {
         };
         Ok(project_quota(
             snapshot,
-            account.quota().is_exhausted(),
+            account.quota(),
             account.quota_limits(),
         ))
     }
@@ -1217,6 +1217,7 @@ fn rotation_secret(document: ProviderDocument) -> Result<CodexOAuthSecret, Provi
         serde_json::from_value(Value::Object(document.into_provider_data().into_inner()))
             .map_err(|_| provider_admin_error(ProviderAdminErrorKind::Invalid))?;
     Ok(CodexOAuthSecret {
+        pat_fedramp: false,
         access_token: SecretString::from(document.access_token),
         refresh_token: document.refresh_token.map(SecretString::from),
         id_token: document.id_token.map(SecretString::from),
@@ -1317,36 +1318,18 @@ fn account_matches_record(account: &ProviderAccount, record: &AccountRecord) -> 
         && account.authentication_kind() == record.authentication_kind
 }
 
-fn empty_quota() -> ProviderQuota {
-    ProviderQuota {
-        paused_windows: Vec::new(),
-        credits: None,
-        plan_type: None,
-        plan_type_display: None,
-        observed_at: None,
-        refresh_token_expires_at: None,
-        windows: Vec::new(),
-        limit_reached: false,
-        provider_data: None,
-    }
-}
-
 fn project_quota(
     snapshot: Option<CodexAccountQuotaSnapshot>,
-    exhausted: bool,
+    state: QuotaState,
     limits: &gateway_core::account::AccountQuotaLimits,
 ) -> ProviderQuota {
-    let mut quota = snapshot
-        .map(|snapshot| project_quota_snapshot(snapshot, limits))
-        .unwrap_or_else(empty_quota);
-    quota.limit_reached = exhausted;
-    quota
-}
-
-fn project_quota_snapshot(
-    snapshot: CodexAccountQuotaSnapshot,
-    limits: &gateway_core::account::AccountQuotaLimits,
-) -> ProviderQuota {
+    let limit_reached = state.is_exhausted();
+    let Some(snapshot) = snapshot else {
+        return ProviderQuota {
+            limit_reached,
+            ..Default::default()
+        };
+    };
     let mut provider_data = Map::new();
     provider_data.insert(
         "remaining_percent".to_owned(),
@@ -1383,9 +1366,6 @@ fn project_quota_snapshot(
             provider_data: None,
         })
         .collect();
-    // 快照级 limit_reached 只看滚动后的窗口触顶：顶层标记是观测事实，不能
-    // 在窗口全部过期后继续维持限流
-    let limit_reached = quota_windows_limit_reached(&windows);
     ProviderQuota {
         paused_windows: snapshot
             .limit_usage()
@@ -1402,6 +1382,7 @@ fn project_quota_snapshot(
             unlimited: credits.unlimited,
             balance: credits.balance.clone(),
         }),
+        weekly_recovery_pending: snapshot.weekly_recovery_pending(state),
         limit_reached,
         provider_data: Some(ProviderDocument::new(OpaqueProviderData::new(
             provider_data,
@@ -1498,10 +1479,6 @@ fn should_project_quota_window(window: &CodexQuotaWindow) -> bool {
         || window.reset_at().is_some()
         || window.used_percent().is_some_and(|used| used > 0.0)
         || window.limit_reached()
-}
-
-fn quota_windows_limit_reached(windows: &[ProviderQuotaWindow]) -> bool {
-    windows.iter().any(|window| window.limit_reached)
 }
 
 const fn quota_group(kind: CodexQuotaWindowKind) -> &'static str {

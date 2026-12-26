@@ -23,7 +23,9 @@ use thiserror::Error;
 
 use super::recovery_log::{CodexOAuthRecoveryOperation, record_oauth_recovery};
 use super::repository::{CodexCredentialRepository, CredentialRepositoryError};
-use super::token_client::{RefreshFailure, RefreshUpstreamFailure, TokenPair, TokenRefresher};
+use super::token_client::{
+    RefreshFailure, RefreshReason, RefreshUpstreamFailure, TokenPair, TokenRefresher,
+};
 use super::types::{CodexOAuthSecret, parse_access_token_expiration};
 
 const PROVIDER_NAME: &str = "openai";
@@ -140,6 +142,21 @@ impl<'a> RefreshFailureContext<'a> {
 pub struct DueCodexCredential {
     pub account: ProviderAccount,
     pub secret: CodexOAuthSecret,
+}
+
+impl DueCodexCredential {
+    fn refresh_reason(&self, now: SystemTime) -> RefreshReason {
+        // 模型 401 或额度 token_revoked 会把本地到期时刻提前至拒绝时刻
+        if let Some(expires_at) = self.account.access_token_expires_at()
+            && expires_at <= now
+            && let Some(jwt_expiry) =
+                parse_access_token_expiration(self.secret.access_token.expose_secret())
+            && SystemTime::from(jwt_expiry) > expires_at
+        {
+            return RefreshReason::UnauthorizedRecovery;
+        }
+        RefreshReason::ProactiveExpiry
+    }
 }
 
 impl std::fmt::Debug for DueCodexCredential {
@@ -304,7 +321,11 @@ impl CodexCredentialRefreshService {
         let observed_at = SystemTime::now();
         let refresh_result = self
             .refresher
-            .refresh_with_proxy(refresh_token.expose_secret(), due.account.outbound_proxy())
+            .refresh_with_proxy(
+                refresh_token.expose_secret(),
+                due.refresh_reason(observed_at),
+                due.account.outbound_proxy(),
+            )
             .await;
         if let Err(failure) = &refresh_result {
             super::diagnostics::record_refresh_failure(
@@ -499,11 +520,13 @@ impl CodexCredentialRefreshService {
             access_token: current_access_token,
             refresh_token: current_refresh_token,
             id_token: current_id_token,
+            ..
         } = due.secret;
         let refresh_token = rotated_refresh_token
             .map(SecretString::from)
             .or(current_refresh_token);
         let secret = CodexOAuthSecret {
+            pat_fedramp: false,
             access_token: access_token
                 .map(SecretString::from)
                 .unwrap_or(current_access_token),

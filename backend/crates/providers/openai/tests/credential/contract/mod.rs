@@ -566,7 +566,8 @@ fn selector_rejects_quota_exhaustion_observed_after_selection() {
         state: QuotaState::allowed(SystemTime::now()),
     }))
     .expect("initial quota observation");
-    store.on_credential_load(Arc::new(|store, id, count| {
+    let reset = SystemTime::now() + Duration::from_secs(3600);
+    store.on_credential_load(Arc::new(move |store, id, count| {
         Box::pin(async move {
             if count == 1 {
                 let account = store.account(id.as_str()).expect("account");
@@ -577,7 +578,7 @@ fn selector_rejects_quota_exhaustion_observed_after_selection() {
                         state: QuotaState::exhausted(
                             QuotaEvidence::UsageLimitReached,
                             SystemTime::now(),
-                            None,
+                            Some(reset),
                         ),
                     })
                     .await?;
@@ -596,7 +597,10 @@ fn selector_rejects_quota_exhaustion_observed_after_selection() {
     }))
     .expect_err("quota exhaustion must still invalidate the selected snapshot");
 
-    assert!(matches!(error, CredentialSelectionError::QuotaExhausted));
+    assert!(matches!(
+        error,
+        CredentialSelectionError::QuotaExhausted { reset_at: Some(at) } if at == reset
+    ));
     assert_eq!(store.credential_loads(), 1);
     assert!(leases.requests.lock().expect("lease requests").is_empty());
 }
@@ -1731,7 +1735,10 @@ fn native_continuation_surfaces_the_original_accounts_quota_status_to_the_coordi
         )
         .expect_err("the selector must surface the unavailable native account");
 
-    assert!(matches!(error, CredentialSelectionError::QuotaExhausted));
+    assert!(matches!(
+        error,
+        CredentialSelectionError::QuotaExhausted { reset_at: None }
+    ));
 }
 
 #[test]
@@ -1802,7 +1809,10 @@ fn native_continuation_surfaces_the_original_accounts_quota_signal_to_the_coordi
         )
         .expect_err("the selector must surface the quota-limited native account");
 
-    assert!(matches!(error, CredentialSelectionError::QuotaExhausted));
+    assert!(matches!(
+        error,
+        CredentialSelectionError::QuotaExhausted { reset_at: None }
+    ));
 }
 
 #[test]

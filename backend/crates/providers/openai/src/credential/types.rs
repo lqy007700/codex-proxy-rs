@@ -30,11 +30,16 @@ pub struct CodexOAuthSecret {
     pub access_token: SecretString,
     pub refresh_token: Option<SecretString>,
     pub id_token: Option<SecretString>,
+    /// 仅接受 PAT 的 whoami 验证结果
+    pub pat_fedramp: bool,
 }
 
 impl CodexOAuthSecret {
     /// 托管 OAuth 使用所选账号的 ID token；外部 ChatGPT token 可以只有 access token
-    pub(crate) fn has_fedramp_routing_claim(&self) -> bool {
+    pub(super) fn fedramp_routing(&self) -> bool {
+        if self.access_token.expose_secret().starts_with("at-") {
+            return self.pat_fedramp;
+        }
         let token = self.id_token.as_ref().unwrap_or(&self.access_token);
         decode_jwt_payload::<IdClaims>(token.expose_secret())
             .ok()
@@ -366,6 +371,8 @@ pub struct CodexOAuthCredentialData {
     pub principal: Option<CodexCredentialPrincipal>,
     pub installation_id: String,
     pub access_token: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pat_fedramp: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -376,6 +383,26 @@ pub struct CodexOAuthCredentialData {
     pub oauth_scope: Option<String>,
     #[serde(default)]
     pub cookies: Vec<CodexCookie>,
+}
+
+impl CodexOAuthCredentialData {
+    /// 同一 PAT 可沿用已验证的路由，轮换路径不继承已失效的验证结果
+    pub(super) fn replace_tokens(&mut self, secret: &CodexOAuthSecret) -> bool {
+        let unchanged = self.access_token == *secret.access_token.expose_secret();
+        if !unchanged {
+            self.pat_fedramp = false;
+            self.access_token = secret.access_token.expose_secret().to_owned();
+        }
+        self.refresh_token = secret
+            .refresh_token
+            .as_ref()
+            .map(|value| value.expose_secret().to_owned());
+        self.id_token = secret
+            .id_token
+            .as_ref()
+            .map(|value| value.expose_secret().to_owned());
+        unchanged
+    }
 }
 
 impl fmt::Debug for CodexOAuthCredentialData {

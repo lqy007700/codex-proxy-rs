@@ -63,6 +63,7 @@ pub(crate) struct MemoryAccountStore {
         >,
     >,
     quota_reads: AtomicUsize,
+    fail_quota_reads: AtomicBool,
     next_quota_read: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     account_reads: AtomicUsize,
     provider_list_reads: AtomicUsize,
@@ -160,13 +161,25 @@ impl MemoryAccountStore {
         transport: provider_openai::credential::ResponsesTransport,
         protocol: provider_openai::credential::ApiKeyProtocol,
     ) {
+        self.seed_api_key_with_secret(id, base_url, transport, protocol, "sk-api-test-only")
+            .await;
+    }
+
+    pub(crate) async fn seed_api_key_with_secret(
+        &self,
+        id: &str,
+        base_url: String,
+        transport: provider_openai::credential::ResponsesTransport,
+        protocol: provider_openai::credential::ApiKeyProtocol,
+        api_key: &str,
+    ) {
         let credential = provider_openai::credential::CodexCredentialCodec::encode_complete(
             provider_openai::credential::CodexCredentialData::ApiKey(
                 provider_openai::credential::ApiKeyCredentialData {
                     schema_version: 1,
                     installation_id: uuid::Uuid::new_v4().to_string(),
                     base_url,
-                    api_key: "sk-api-test-only".to_owned(),
+                    api_key: api_key.to_owned(),
                     protocol,
                     transport,
                 },
@@ -302,6 +315,10 @@ impl MemoryAccountStore {
 
     pub(crate) fn quota_reads(&self) -> usize {
         self.quota_reads.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn fail_quota_reads(&self) {
+        self.fail_quota_reads.store(true, Ordering::SeqCst);
     }
 
     pub(crate) fn has_quota(&self, id: &str) -> bool {
@@ -630,6 +647,9 @@ impl ProviderAccountStore for MemoryAccountStore {
         accounts: &[ProviderAccountId],
     ) -> Result<Vec<QuotaObservation>, StoreError> {
         self.quota_reads.fetch_add(1, Ordering::SeqCst);
+        if self.fail_quota_reads.load(Ordering::SeqCst) {
+            return Err(store_error(StoreErrorKind::InvalidData));
+        }
         let result = {
             let stored = self.accounts.lock().expect("account store lock");
             accounts
@@ -2029,6 +2049,7 @@ pub(crate) fn runtime_policy() -> Arc<dyn ProviderRuntimePolicyPort> {
 
 pub(crate) fn secret(access_token: &str) -> CodexOAuthSecret {
     CodexOAuthSecret {
+        pat_fedramp: false,
         access_token: SecretString::from(access_token.to_owned()),
         refresh_token: Some(SecretString::from(format!("rt-{access_token}"))),
         id_token: None,

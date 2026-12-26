@@ -650,12 +650,16 @@ async fn initial_continuation_recovery_delivers_the_official_client_replay_signa
 
 #[tokio::test]
 async fn locally_exhausted_account_pool_sends_one_official_usage_limit_error() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let reset = SystemTime::now() + std::time::Duration::from_secs(3600);
     let provider = ProviderError::new(
         ProviderErrorKind::QuotaExhausted,
         UpstreamSendState::NotSent,
     )
+    .with_account_pool_quota_exhaustion(Some(reset))
     .with_client_visible_upstream_error(ClientVisibleUpstreamError::new(
-        "All eligible accounts have exhausted their quota.",
+        "The usage limit has been reached.",
         Some("usage_limit_reached".to_owned()),
         Some("usage_limit_reached".to_owned()),
     ));
@@ -663,4 +667,11 @@ async fn locally_exhausted_account_pool_sends_one_official_usage_limit_error() {
     assert_eq!(error["status"], 429);
     assert_eq!(error["error"]["type"], "usage_limit_reached");
     assert_eq!(error["error"]["code"], "usage_limit_reached");
+    assert_eq!(
+        error["error"]["resets_at"],
+        reset.duration_since(UNIX_EPOCH).unwrap().as_secs()
+    );
+    let seconds = error["error"]["resets_in_seconds"].as_u64().unwrap();
+    assert!((1..=3600).contains(&seconds));
+    assert_eq!(error["headers"]["retry-after"], seconds.to_string());
 }

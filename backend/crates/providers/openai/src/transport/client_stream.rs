@@ -87,10 +87,7 @@ impl CodexBackendClient {
         }
         // 在异步压缩与发送前归还借用字段，重试只读取原始请求
         let (body, trace) = {
-            let mut projection = BodyProjection::new(
-                upstream_request,
-                self.privacy.as_ref().map(|(policy, ..)| policy.as_ref()),
-            );
+            let mut projection = BodyProjection::new(upstream_request);
             // 下游非流式响应由 API 层收集，Codex 上游始终要求 SSE
             projection.body["stream"] = serde_json::Value::Bool(true);
             profile.apply_response_identity(&mut projection.body);
@@ -109,13 +106,17 @@ impl CodexBackendClient {
                     .then_some(projection.original.guardian_role)
                     .flatten(),
             );
-            self.apply_privacy(&mut projection.body, &mut headers)?;
+            self.apply_privacy(
+                &mut projection.body,
+                &mut headers,
+                Some(&mut projection.restore_privacy),
+            )?;
             if self.protocol == OpenAiUpstreamProtocol::Codex
                 && let Some(body) = projection.body.as_object_mut()
             {
                 crate::transport::downstream::normalize_codex_outbound_input(
                     body,
-                    projection.original_items.as_mut(),
+                    &mut projection.input_edits,
                 );
             }
             let trace = context
@@ -305,10 +306,7 @@ impl CodexBackendClient {
         let WebSocketProjection {
             projection,
             frame: websocket_request,
-        } = &mut WebSocketProjection::new(
-            request,
-            self.privacy.as_ref().map(|(policy, ..)| policy.as_ref()),
-        );
+        } = &mut WebSocketProjection::new(request);
         let request = &*projection.original;
         let context = context.with_request(request);
         project_websocket_request(websocket_request, &initial_start_ms);
@@ -375,13 +373,17 @@ impl CodexBackendClient {
         if keep_git_history {
             super::correlation::omit_git_session_ids(&mut body);
         }
-        let privacy_result = self.apply_privacy(&mut body, &mut headers);
+        let privacy_result = self.apply_privacy(
+            &mut body,
+            &mut headers,
+            Some(&mut projection.restore_privacy),
+        );
         if privacy_result.is_ok()
             && let (Some(history_body), Some(original)) = (&mut history, original_headers.as_ref())
         {
             // 保留实际出站的清理顺序；其他改写不一致时放弃记录，避免误用匹配结果
             let local = match_headers.get_or_insert_with(|| original.clone());
-            let applied = self.apply_privacy(history_body, local);
+            let applied = self.apply_privacy(history_body, local, None);
             let compatible = applied.is_ok()
                 && local.iter().chain(headers.iter()).all(|(name, _)| {
                     name == "x-codex-turn-metadata" || local.get_all(name) == headers.get_all(name)
@@ -398,8 +400,14 @@ impl CodexBackendClient {
                 match_headers = None;
             }
         }
-        // 正文已归当前请求所有，移回对象避免再次复制完整对话
-        let serde_json::Value::Object(body) = body else {
+        // 即使拒绝请求，也先归还借用的正文供投影撤销改写
+        let serde_json::Value::Object(fields) = body else {
+            if let Some(restore) = projection.restore_privacy.take() {
+                restore(&mut body);
+                if let serde_json::Value::Object(fields) = body {
+                    *websocket_request.body_mut() = fields;
+                }
+            }
             privacy_result?;
             return Err(CodexClientError::Privacy(
                 gateway_core::settings::privacy::PrivacyError {
@@ -408,7 +416,7 @@ impl CodexBackendClient {
                 },
             ));
         };
-        *websocket_request.body_mut() = body;
+        *websocket_request.body_mut() = fields;
         privacy_result?;
         let trace = context.trace.cloned().unwrap_or_default();
         let record_body = |stage, request: &CodexResponsesRequest| {
@@ -425,7 +433,7 @@ impl CodexBackendClient {
             if self.protocol == OpenAiUpstreamProtocol::Codex {
                 crate::transport::downstream::normalize_codex_outbound_input(
                     frame.body_mut(),
-                    projection.original_items.as_mut(),
+                    &mut projection.input_edits,
                 );
             }
         };

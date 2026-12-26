@@ -104,11 +104,29 @@ async fn privacy_json_endpoints_preserve_untouched_bytes_and_rewrite_matched_bod
         .await;
     let provider = provider_with_base_url(&store, server.uri());
     let raw = Bytes::from_static(
-        br#"{ "id":"search", "workspaces":{"/private":{}}, "future":1, "future":2 }"#,
+        br#"{ "id":"search", "workspaces":{"/private":{"first":1,"second":2}}, "future":1, "future":2 }"#,
     );
-    for change_body in [false, true] {
+    for (change_body, cancel_edits) in [(false, false), (false, true), (true, false)] {
         let mut config = outbound_policy(false);
         config.rules.truncate(1);
+        if cancel_edits {
+            for value in [3, 2] {
+                let mut set = rule(
+                    PrivacyScope::RequestBody,
+                    "$.future",
+                    PrivacyAction::SetValue,
+                );
+                set.steps[0].value = json!(value);
+                config.rules[0].steps.extend(set.steps);
+            }
+            let mut reorder = rule(
+                PrivacyScope::RequestBody,
+                r#"$.workspaces["/private"]"#,
+                PrivacyAction::SetValue,
+            );
+            reorder.steps[0].value = json!({"second":2,"first":1});
+            config.rules[0].steps.extend(reorder.steps);
+        }
         if change_body {
             let mut remove = rule(
                 PrivacyScope::RequestBody,
@@ -287,6 +305,249 @@ async fn privacy_rewrites_websocket_handshake_and_frame_once() {
         .unwrap();
     while let Some(event) = stream.next().await {
         event.unwrap();
+    }
+    captured.await.unwrap();
+}
+
+#[tokio::test]
+async fn privacy_large_images_are_sanitized_once_on_websocket_size_fallback() {
+    const IMAGE_BYTES: usize = 9 * 1024 * 1024;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let captured = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut websocket =
+            crate::transport::accept_codex_test_websocket_with(socket, |request, response| {
+                assert_metadata_filtered(
+                    request.headers()["x-codex-turn-metadata"].to_str().unwrap(),
+                    false,
+                );
+                response.headers_mut().insert(
+                    "x-codex-websocket-max-message-bytes",
+                    "16777216".parse().unwrap(),
+                );
+            })
+            .await;
+        while let Some(Ok(message)) = websocket.next().await {
+            assert!(!message.is_text());
+        }
+        let (mut http, _) = listener.accept().await.unwrap();
+        let request = crate::transport::read_http_request_with_body(&mut http).await;
+        let separator = request
+            .windows(4)
+            .position(|bytes| bytes == b"\r\n\r\n")
+            .unwrap();
+        let headers = std::str::from_utf8(&request[..separator]).unwrap();
+        let metadata = headers
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("x-codex-turn-metadata"))
+            .unwrap()
+            .1
+            .trim();
+        assert_metadata_filtered(metadata, false);
+        let body: Value = serde_json::from_reader(
+            zstd::stream::read::Decoder::new(&request[separator + 4..]).unwrap(),
+        )
+        .unwrap();
+        let item = &body["input"][0];
+        assert!(item.get("private").is_none());
+        assert!(item.get("prompt_cache_breakpoint").is_none());
+        let parts = item["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 5);
+        assert_eq!(parts[0]["text"], "hellohello");
+        for part in &parts[1..] {
+            assert!(part.get("prompt_cache_breakpoint").is_none());
+            assert_eq!(
+                part["image_url"]
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix("data:image/png;base64,")
+                    .unwrap()
+                    .len(),
+                IMAGE_BYTES
+            );
+        }
+        http.write_all(format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            CAPTURE_COMPLETED_SSE.len(), CAPTURE_COMPLETED_SSE,
+        ).as_bytes()).await.unwrap();
+    });
+    let store = Arc::new(MemoryAccountStore::default());
+    let account = "acct_provider_contract";
+    create_account(&store, account).await;
+    let provider = provider_with_base_url(&store, format!("http://{address}"));
+    let Operation::Generate(template) = metadata_operation() else {
+        unreachable!()
+    };
+    let mut body = template.protocol_payload().body().clone();
+    let mut parts = vec![json!({"type":"input_text","text":"hello"})];
+    for _ in 0..4 {
+        let url = format!("data:image/png;base64,{}", "A".repeat(IMAGE_BYTES));
+        parts.push(json!({"type":"input_image","image_url":url,"prompt_cache_breakpoint":null}));
+    }
+    body.insert(
+        "input".into(),
+        json!([{
+            "role":"user","private":true,"content":parts,"prompt_cache_breakpoint":null
+        }]),
+    );
+    body.insert("stream".into(), json!(true));
+    body.insert("store".into(), json!(false));
+    let request = GenerateRequest::from_protocol_payload(
+        ProtocolPayload::json_object("openai", body).unwrap(),
+    )
+    .with_provider_session_state(
+        ProviderSessionState::new(
+            "openai",
+            Map::from_iter([
+                ("account_id".into(), json!(account)),
+                ("conversation_id".into(), json!("privacy-large")),
+                ("continuation_scope".into(), json!("persisted")),
+            ]),
+        )
+        .unwrap(),
+    );
+    let mut config = outbound_policy(true);
+    config.rules[0].steps.extend(
+        rule(
+            PrivacyScope::RequestBody,
+            "$.input[*].private",
+            PrivacyAction::RemoveField,
+        )
+        .steps,
+    );
+    let mut stream = provider
+        .execute(
+            planned_request("openai", Operation::Generate(request)),
+            privacy_context(&config, false),
+        )
+        .await
+        .unwrap();
+    // 创建流时只声明首选传输，轮询后才握手并按实际帧大小决定是否回退
+    assert_eq!(stream.metadata().transport().as_str(), "websocket");
+    let mut actual = None;
+    while let Some(event) = stream.next().await {
+        if let Some(observation) = event.unwrap().response_observation() {
+            actual = Some(observation.transport().as_str().to_owned());
+        }
+    }
+    assert_eq!(actual.as_deref(), Some("http_sse"));
+    captured.await.unwrap();
+}
+
+#[tokio::test]
+async fn pooled_websocket_delta_falls_back_with_full_history_and_one_metadata_edit() {
+    let store = Arc::new(MemoryAccountStore::default());
+    let account = "acct_provider_contract";
+    create_account(&store, account).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let history = json!([{"role":"user","content":"first"},{"role":"user","content":"next"}]);
+    let expected = history.clone();
+    let captured = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut ws = crate::transport::accept_codex_test_websocket(socket).await;
+        let first = ws.next().await.unwrap().unwrap().into_text().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&first).unwrap()["input"],
+            json!([expected[0]])
+        );
+        ws.send(Message::Text(
+            json!({"type":"response.completed","response":{
+                "id":"resp_baseline","model":"gpt-5.4","status":"completed","output":[]
+            }})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let delta = ws.next().await.unwrap().unwrap().into_text().unwrap();
+        let delta: Value = serde_json::from_str(&delta).unwrap();
+        assert_eq!(delta["previous_response_id"], "resp_baseline");
+        assert_eq!(delta["input"], json!([expected[1]]));
+        ws.close(Some(CloseFrame {
+            code: CloseCode::Size,
+            reason: "message too big".into(),
+        }))
+        .await
+        .unwrap();
+        let (mut http, _) = listener.accept().await.unwrap();
+        let raw = crate::transport::read_http_request_with_body(&mut http).await;
+        let offset = raw
+            .windows(4)
+            .position(|bytes| bytes == b"\r\n\r\n")
+            .unwrap()
+            + 4;
+        let body: Value =
+            serde_json::from_reader(zstd::stream::read::Decoder::new(&raw[offset..]).unwrap())
+                .unwrap();
+        assert_eq!(body["input"], expected);
+        assert!(body.get("previous_response_id").is_none());
+        for request in [&delta, &body] {
+            let metadata: Value = serde_json::from_str(
+                request["client_metadata"]["x-codex-turn-metadata"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(metadata["label"], "onceonce");
+        }
+        http.write_all(format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            CAPTURE_COMPLETED_SSE.len(), CAPTURE_COMPLETED_SSE,
+        ).as_bytes()).await.unwrap();
+    });
+    // 正文规则禁止自动增量，使用可重复命中的 metadata 规则验证回退不会叠加改写
+    let mut edit = rule(
+        PrivacyScope::TurnMetadata,
+        "$.label",
+        PrivacyAction::RegexReplace,
+    );
+    edit.steps[0].pattern = Some("once".into());
+    edit.steps[0].replacement = "onceonce".into();
+    let config = policy(vec![edit]);
+    let provider = provider_with_base_url(&store, format!("http://{address}"));
+    for count in 1..=2 {
+        let body = json!({
+            "model":"gpt-5.4","stream":true,"store":false,"input":&history.as_array().unwrap()[..count],
+            "client_metadata":{"x-codex-turn-metadata":json!({"label":"once"}).to_string()}
+        });
+        // 池键来自已保存的会话，增量历史还要求客户端明确提供相同的逻辑线程
+        let request = GenerateRequest::from_protocol_payload(
+            ProtocolPayload::json_object("openai", body.as_object().unwrap().clone())
+                .unwrap()
+                .with_context(Map::from_iter([
+                    ("session_id".into(), json!("privacy-delta")),
+                    ("thread_id".into(), json!("privacy-delta")),
+                ])),
+        )
+        .with_provider_session_state(
+            ProviderSessionState::new(
+                "openai",
+                Map::from_iter([
+                    ("account_id".into(), json!(account)),
+                    ("conversation_id".into(), json!("privacy-delta")),
+                    ("continuation_scope".into(), json!("persisted")),
+                ]),
+            )
+            .unwrap(),
+        );
+        let mut stream = provider
+            .clone()
+            .execute(
+                planned_request("openai", Operation::Generate(request)),
+                privacy_context(&config, false),
+            )
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(10), async {
+            while let Some(event) = stream.next().await {
+                event.unwrap();
+            }
+        })
+        .await
+        .unwrap();
     }
     captured.await.unwrap();
 }

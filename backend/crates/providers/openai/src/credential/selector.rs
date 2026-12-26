@@ -558,9 +558,6 @@ impl CodexCredentialSelector {
         };
         let eligibility = request.attempt.account_eligibility();
         let diagnostic = eligibility.bypasses_local_eligibility();
-        let binding_key = request
-            .session_affinity_key
-            .filter(|_| !diagnostic && !request.attempt.caller_identity().is_unidentified());
         let affinity_mode = request
             .attempt
             .account_selection_policy()
@@ -666,6 +663,15 @@ impl CodexCredentialSelector {
             return Err(CredentialSelectionError::NoEligibleCredential);
         }
         let pinned_account = required_account.or_else(|| continuation_account.clone());
+        let header_preference = request
+            .session_affinity_observation
+            .is_some_and(CodexSessionAffinity::is_header_preference);
+        // 固定账号不依赖头部提示，也不应把指定账号写成普通请求的偏好
+        let binding_key = request.session_affinity_key.filter(|_| {
+            !diagnostic
+                && !request.attempt.caller_identity().is_unidentified()
+                && (!header_preference || pinned_account.is_none())
+        });
         // 只复用普通新链的原生候选观测，恢复阶段与账号级模型路由沿用完整实时读取
         let projection_key = match (model, request.attempt.account_scope()) {
             (CodexSelectionModel::Requested(model), Some(scope))
@@ -1518,8 +1524,19 @@ impl CodexCredentialSelector {
                     && follow_only
                     && pinned_account.is_none()
                     && let Some(account) = binding.as_ref().map(ProviderSessionBinding::account_id)
-                    && !account_ids.contains(account)
                 {
+                    if let Some(candidate) = candidates
+                        .iter()
+                        .find(|candidate| candidate.account.id() == account)
+                    {
+                        return if candidate.account.quota_paused() {
+                            CredentialSelectionError::IneligibleSessionAccountTimeout(
+                                "The parent session's account is paused by its quota limit.",
+                            )
+                        } else {
+                            CredentialSelectionError::QueueRejected(rejection)
+                        };
+                    }
                     // 沿用选号的冻结模型权限，账号不在当前授权范围时只返回通用原因
                     let account_model = model.for_account(request.attempt, account);
                     let model_denied = account_model.model().is_some()
@@ -1747,17 +1764,15 @@ impl CodexCredentialSelector {
                     }
                     // 只判断本次账号范围；空池、认证失效和租约失败不能伪装成额度耗尽
                     // 策略排除与临时容量阻塞分开，保留繁忙账号的可恢复语义
-                    let mut statuses = candidates
-                        .iter()
-                        .filter(|candidate| {
-                            !context.excluded_accounts.contains(candidate.account.id())
-                        })
-                        .map(|candidate| {
-                            candidate
-                                .account
-                                .status_projection(context.now, candidate.signals.cooldown)
-                                .status
-                        });
+                    let remaining = candidates.iter().filter(|candidate| {
+                        !context.excluded_accounts.contains(candidate.account.id())
+                    });
+                    let mut statuses = remaining.clone().map(|candidate| {
+                        candidate
+                            .account
+                            .status_projection(context.now, candidate.signals.cooldown)
+                            .status
+                    });
                     let quota_exhausted = !diagnostic
                         && statuses.next() == Some(AccountStatus::QuotaExhausted)
                         && statuses.all(|status| status == AccountStatus::QuotaExhausted);
@@ -1766,7 +1781,13 @@ impl CodexCredentialSelector {
                             retry_after: shortest_retry,
                         })
                     } else if quota_exhausted {
-                        Err(CredentialSelectionError::QuotaExhausted)
+                        let reset_at = remaining
+                            .filter_map(|candidate| {
+                                self.quota.exhausted_reset_at(&candidate.account)
+                            })
+                            .filter(|at| *at > context.now)
+                            .min();
+                        Err(CredentialSelectionError::QuotaExhausted { reset_at })
                     } else if cyber_policy_scope
                         .as_ref()
                         .and_then(|scope| scope.state.as_ref())
@@ -2275,9 +2296,7 @@ impl CodexCredentialSelector {
                                 "toAccountId": account.id().as_str(), "reason": reason,
                             }));
                         }
-                        if let Some(key) = request.session_affinity_key.filter(|_| {
-                            !diagnostic && !request.attempt.caller_identity().is_unidentified()
-                        }) {
+                        if let Some(key) = binding_key {
                             self.observe_session(
                                 key,
                                 ProviderAffinityScope::Session,
@@ -2303,9 +2322,7 @@ impl CodexCredentialSelector {
                                 "reason": reason.map(AffinityEscapeReason::as_str),
                             }));
                         }
-                        let preference_only = manual_preference.is_none()
-                            && affinity_observation
-                                .is_some_and(CodexSessionAffinity::is_header_preference);
+                        let preference_only = manual_preference.is_none() && header_preference;
                         let affinity_telemetry = affinity.telemetry(account.id(), preference_only);
                         tracing::info!(
                             request_id = %request.attempt.request_id(),
@@ -2364,10 +2381,7 @@ impl CodexCredentialSelector {
                             affinity_telemetry,
                             // 恢复选号已校验原会话，但不认领或迁移根绑定；正文改写成其他
                             // 会话时仍由 validate_translated_selection 重新执行亲和复验
-                            admitted_session: request
-                                .session_affinity_key
-                                .filter(|_| !diagnostic)
-                                .cloned(),
+                            admitted_session: binding_key.filter(|_| !header_preference).cloned(),
                             capacity: capacity.map(AccountCapacitySnapshot::with_acquired_request),
                             _guard: guard,
                         });
@@ -2384,10 +2398,11 @@ impl CodexCredentialSelector {
         account_id: &ProviderAccountId,
         account: Option<&ProviderAccount>,
     ) -> Option<&'static str> {
-        if !attempt.account_scope().is_some_and(|scope| {
-            scope.allows(account_id)
-                && scope.scheduling_role(account_id)
-                    == Some(gateway_core::account::AccountSchedulingRole::Regular)
+        // 请求级过滤可以临时借号，目录移除、Key 分组失权或账号用途变更才允许迁移
+        if attempt.account_scope().is_some_and(|scope| {
+            scope.excluded_by_client_groups(account_id)
+                || scope.scheduling_role(account_id)
+                    != Some(gateway_core::account::AccountSchedulingRole::Regular)
         }) {
             return Some("account_out_of_scope");
         }
@@ -3208,7 +3223,7 @@ pub enum CredentialSelectionError {
     #[error("upstream safety policy temporarily excludes accounts for this session")]
     SessionPolicyRestricted,
     #[error("all eligible Codex accounts have exhausted their quota")]
-    QuotaExhausted,
+    QuotaExhausted { reset_at: Option<SystemTime> },
     #[error("Codex account capacity is unavailable")]
     CapacityUnavailable { retry_after: Option<Duration> },
     #[error("Codex account data is invalid")]

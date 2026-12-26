@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{TimeZone as _, Utc};
 use futures::TryStreamExt as _;
 use gateway_core::account::ProviderAccountId;
@@ -60,6 +61,7 @@ async fn service(
             .build()
             .expect("client"),
         server.uri(),
+        crate::support::runtime_policy(),
     );
     (store, service)
 }
@@ -121,6 +123,17 @@ async fn profile_statistics_uses_one_profile_request_and_preserves_official_fiel
         .profile_statistics(account.id())
         .await
         .expect("profile statistics");
+
+    let runtime = store
+        .repository()
+        .load_runtime_credential(&account)
+        .await
+        .unwrap();
+    let requests = server.received_requests().await.unwrap();
+    let headers = &requests[0].headers;
+    assert_eq!(headers["oai-did"], runtime.installation_id);
+    assert_eq!(headers["x-openai-web-frontend"], "codex_webview");
+    assert!(!headers.contains_key("oai-app-brand"));
 
     assert_eq!(statistics.display_name.as_deref(), Some("Ada"));
     assert_eq!(statistics.username.as_deref(), Some("ada"));
@@ -206,9 +219,17 @@ async fn profile_avatar_reuses_cached_source_with_the_accounts_rotated_token() {
         .profile_statistics(account.id())
         .await
         .expect("profile statistics");
+    let claims = URL_SAFE_NO_PAD.encode(
+        json!({
+            "https://api.openai.com/auth": {"chatgpt_account_is_fedramp": true}
+        })
+        .to_string(),
+    );
+    let jwt = format!("header.{claims}.signature");
+    let rotated = secret(&jwt);
     store
         .repository()
-        .rotate_refreshed_oauth_secret(&account, secret("rotated-avatar-token"), None, None)
+        .rotate_refreshed_oauth_secret(&account, rotated, None, None)
         .await
         .expect("rotate avatar account token");
     let avatar = service
@@ -232,9 +253,12 @@ async fn profile_avatar_reuses_cached_source_with_the_accounts_rotated_token() {
     assert_eq!(body, b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>");
     assert_eq!(
         avatar_request.headers["authorization"],
-        "Bearer rotated-avatar-token"
+        format!("Bearer {jwt}")
     );
     assert!(!avatar_request.headers.contains_key("cookie"));
+    assert!(!avatar_request.headers.contains_key("oai-did"));
+    assert!(!avatar_request.headers.contains_key("x-openai-web-frontend"));
+    assert_eq!(avatar_request.headers["x-openai-fedramp"], "true");
     assert_eq!(
         avatar_request.headers["chatgpt-account-id"],
         "chatgpt-acct_profile_avatar"

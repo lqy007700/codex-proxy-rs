@@ -52,10 +52,10 @@ use crate::transport::profile::CodexWireProfileState;
 use crate::transport::protocol::responses::CodexResponsesRequest;
 use crate::transport::{
     CodexBackendClient, CodexBackendStreamingResponse, CodexClientError,
-    CodexRateLimitResetCredits, CodexRateLimitResetCreditsConsumeResult, CodexRequestContext,
+    CodexRateLimitResetCredits, CodexRateLimitResetCreditsConsumeResult,
 };
 
-use super::codec::CodexRuntimeCredential;
+use super::account_request::AccountRequestIdentity;
 use super::repository::{CodexCredentialRepository, CredentialRepositoryError};
 use document::{
     DEFAULT_CODEX_LIMIT_ID, RateLimitSnapshotsByLimitId, normalize_quota_window_placeholders,
@@ -141,7 +141,7 @@ pub struct CodexWarmupSummary {
 
 #[derive(Debug, Error)]
 pub enum CodexCredentialQuotaError {
-    #[error("Codex warmup client profile is unavailable")]
+    #[error("Codex quota client profile is unavailable")]
     Profile(#[source] gateway_core::error::ErrorSource),
     #[error("Codex quota response is invalid")]
     InvalidCredentialData,
@@ -190,11 +190,6 @@ pub struct CodexCredentialQuotaService {
 /// 首查随机延迟采样器：每次调用为一个账号返回独立随机延迟
 #[doc(hidden)]
 pub type CodexInitialSyncDelays = Arc<dyn Fn() -> Duration + Send + Sync>;
-
-struct PreparedCodexRuntimeCredential {
-    account: ProviderAccount,
-    credential: CodexRuntimeCredential,
-}
 
 fn access_token_is_current(account: &ProviderAccount, now: SystemTime) -> bool {
     account

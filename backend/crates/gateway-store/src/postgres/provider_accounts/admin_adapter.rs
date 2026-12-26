@@ -95,6 +95,7 @@ impl PgAdminAccountStore {
     async fn usage_by_windows(
         &self,
         windows: &[AccountUsageWindowQuery],
+        basis: AccountUsageWindowBasis,
     ) -> AdminStoreResult<Vec<AccountUsageWindowResult>> {
         if windows.is_empty() {
             return Ok(Vec::new());
@@ -118,8 +119,12 @@ impl PgAdminAccountStore {
                 &self.pool,
                 "load account usage windows",
                 |mut connection| async move {
-                    crate::postgres::observability::account_usage_windows(&mut connection, windows)
-                        .await
+                    crate::postgres::observability::account_usage_windows(
+                        &mut connection,
+                        windows,
+                        basis,
+                    )
+                    .await
                 },
             )
             .await
@@ -581,8 +586,9 @@ impl AccountStore for PgAdminAccountStore {
     async fn load_account_usage_by_windows(
         &self,
         windows: &[AccountUsageWindowQuery],
+        basis: AccountUsageWindowBasis,
     ) -> AdminStoreResult<Vec<AccountUsageWindowResult>> {
-        self.usage_by_windows(windows).await
+        self.usage_by_windows(windows, basis).await
     }
 
     async fn load_quota_forecast_history(

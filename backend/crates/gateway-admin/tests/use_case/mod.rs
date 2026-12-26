@@ -39,8 +39,9 @@ use gateway_admin::{
         },
         accounts::{
             AccountListQuery, AccountPage, AccountRuntimeSnapshot, AccountUpdateResult,
-            AccountUsage, AccountUsageWindowQuery, AccountUsageWindowResult, AccountsUpdateResult,
-            BatchUpdateAccounts, DeleteAccounts, UpdateAccount,
+            AccountUsage, AccountUsageWindowBasis, AccountUsageWindowQuery,
+            AccountUsageWindowResult, AccountsUpdateResult, BatchUpdateAccounts, DeleteAccounts,
+            UpdateAccount,
         },
         auth::{AdminAuditEvent, AuthSession},
         client_distribution::CodexDesktopWindowsDownloads,
@@ -489,6 +490,7 @@ impl AccountStore for UnavailableStore {
     async fn load_account_usage_by_windows(
         &self,
         _: &[AccountUsageWindowQuery],
+        _: AccountUsageWindowBasis,
     ) -> AdminStoreResult<Vec<AccountUsageWindowResult>> {
         Err(unavailable("account quota window usage"))
     }

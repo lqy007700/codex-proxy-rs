@@ -1477,6 +1477,48 @@ async fn streaming_error_after_initial_keepalive_should_be_a_terminal_sse_failur
 }
 
 #[tokio::test(start_paused = true)]
+async fn exhausted_pool_keeps_the_reset_hint_after_sse_keepalive() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let reset = SystemTime::now() + Duration::from_secs(3600);
+    let failure = ProviderError::new(
+        ProviderErrorKind::QuotaExhausted,
+        UpstreamSendState::NotSent,
+    )
+    .with_account_pool_quota_exhaustion(Some(reset))
+    .with_client_visible_upstream_error(ClientVisibleUpstreamError::new(
+        "The usage limit has been reached.",
+        Some("usage_limit_reached".to_owned()),
+        Some("usage_limit_reached".to_owned()),
+    ));
+    let session = FakeSession::streaming(
+        Arc::new(Trace::default()),
+        vec![NextStep::DelayedError(
+            Duration::from_secs(30),
+            EngineError::Provider(failure),
+        )],
+    );
+    let response = stream_execution_response(Box::new(session), None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert!(bytes.starts_with(b": keep-alive\n\n"));
+    let events = parse_sse_events(std::str::from_utf8(&bytes).unwrap()).unwrap();
+    let failed = events
+        .iter()
+        .find(|event| event.event.as_deref() == Some("response.failed"))
+        .unwrap();
+    let payload: Value = serde_json::from_str(&failed.data).unwrap();
+    let detail = &payload["response"]["error"];
+    assert_eq!(detail["type"], "usage_limit_reached");
+    assert_eq!(
+        detail["resets_at"],
+        reset.duration_since(UNIX_EPOCH).unwrap().as_secs()
+    );
+    let seconds = detail["resets_in_seconds"].as_u64().unwrap();
+    assert_eq!(detail["headers"]["retry-after"], seconds.to_string());
+}
+
+#[tokio::test(start_paused = true)]
 async fn streaming_late_upstream_error_should_preserve_extended_error_fields() {
     for code in ["misalignment_policy_violation", "invalid_encrypted_content"] {
         let mut error = json!({
@@ -2522,6 +2564,45 @@ async fn streaming_capacity_error_after_commit_offers_client_retry() {
         assert_eq!(failed["response"]["error"]["message"], "busy");
         assert_eq!(text.matches("event: response.failed").count(), 1);
         assert!(text.ends_with("data: [DONE]\n\n"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn disconnect_during_failed_commit_preserves_the_original_finalization() {
+    for streaming in [true, false] {
+        let trace = Arc::new(Trace::default());
+        let finalization = NextStep::DelayedError(Duration::from_secs(2), EngineError::Cancelled);
+        let session = if streaming {
+            FakeSession::streaming(
+                trace.clone(),
+                vec![
+                    NextStep::Event(delivery(started(), CommitRequirement::CommitBeforeDelivery)),
+                    finalization,
+                ],
+            )
+        } else {
+            let mut session = FakeSession::buffered(trace.clone(), vec![started(), completed()]);
+            session.next = VecDeque::from([finalization]);
+            session
+        }
+        .with_commit_failure();
+        // 模拟提交失败后的清理尚未完成时客户端断开，丢弃路由 future
+        let response = async move {
+            if streaming {
+                stream_execution_response(Box::new(session), None).await
+            } else {
+                collect_execution_response(Box::new(session)).await
+            }
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), response)
+                .await
+                .is_err()
+        );
+        assert_eq!(trace.snapshot().last(), Some(&"wait_error"));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(trace.snapshot().last(), Some(&"next_error"));
+        assert_eq!(trace.detached_finalizations(), 1);
     }
 }
 

@@ -282,7 +282,10 @@ async fn aggregate_import_and_signed_correction_survive_native_rebuild_without_s
             .unwrap();
         assert_eq!(filtered.requests.request_count, 81);
         use gateway_admin::{
-            model::{accounts::AccountUsageWindowQuery, observability::TimeRange},
+            model::{
+                accounts::{AccountUsageWindowBasis, AccountUsageWindowQuery},
+                observability::TimeRange,
+            },
             ports::store::AccountStore,
         };
         let windows = [AccountUsageWindowQuery {
@@ -295,7 +298,7 @@ async fn aggregate_import_and_signed_correction_survive_native_rebuild_without_s
             },
         }];
         let usage = super::admin_account_store(&db.pool)
-            .load_account_usage_by_windows(&windows)
+            .load_account_usage_by_windows(&windows, AccountUsageWindowBasis::CompletedAt)
             .await
             .unwrap();
         assert_eq!(usage[0].usage.request_count, 81);

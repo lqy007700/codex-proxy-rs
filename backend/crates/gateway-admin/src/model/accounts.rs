@@ -200,6 +200,13 @@ pub struct AccountUsage {
     pub models: Vec<AccountModelUsage>,
 }
 
+/// 本机请求归入用量窗口所使用的时间，外部贡献沿用来源时间
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountUsageWindowBasis {
+    StartedAt,
+    CompletedAt,
+}
+
 /// 某个账号在调用方指定时间窗口内的本地用量查询
 ///
 /// `key` 只用于把聚合结果关联回调用方的窗口，不承载 Provider 私有语义

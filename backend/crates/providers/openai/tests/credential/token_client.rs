@@ -2,7 +2,7 @@
 
 use provider_openai::credential::token_client::{
     AuthorizationCodeExchangeError, AuthorizationCodeExchanger, AuthorizationCodeGrant,
-    OpenAiTokenClient, RefreshFailure, TokenClientConfig, TokenRefresher,
+    OpenAiTokenClient, RefreshFailure, RefreshReason, TokenClientConfig, TokenRefresher,
 };
 use secrecy::{ExposeSecret, SecretString};
 use wiremock::matchers::{method, path};
@@ -29,7 +29,7 @@ async fn refresh_and_code_exchange_use_the_selected_account_proxy() {
     for (proxy, expected) in [(&proxy_a, "exit-a-access"), (&proxy_b, "exit-b-access")] {
         let proxy = gateway_core::account::OutboundProxy::parse(&proxy.uri()).unwrap();
         let refreshed = client
-            .refresh_with_proxy("initial-refresh", Some(&proxy))
+            .refresh_with_proxy("initial-refresh", RefreshReason::Forced, Some(&proxy))
             .await
             .unwrap();
         assert_eq!(refreshed.access_token.as_deref(), Some(expected));
@@ -67,6 +67,7 @@ async fn refresh_tracks_the_online_profile_without_contaminating_code_exchange()
             token_endpoint: format!("{}/oauth/token", server.uri()),
         },
         profile.clone(),
+        crate::support::runtime_policy(),
     )
     .expect("production auth transport");
     for (core, desktop, build) in [
@@ -81,7 +82,10 @@ async fn refresh_tracks_the_online_profile_without_contaminating_code_exchange()
                 verified_at: chrono::Utc::now(),
             },
         );
-        client.refresh("audit-refresh").await.expect("refresh");
+        client
+            .refresh("audit-refresh", RefreshReason::Forced)
+            .await
+            .expect("refresh");
         client
             .exchange_authorization_code(AuthorizationCodeGrant {
                 code: SecretString::from("audit-code"),
@@ -127,6 +131,7 @@ fn client(server: &MockServer) -> OpenAiTokenClient {
             token_endpoint: format!("{}/oauth/token", server.uri()),
         },
         provider_openai::transport::profile::CodexWireProfileState::new(Default::default()),
+        crate::support::runtime_policy(),
     )
 }
 
@@ -150,7 +155,7 @@ async fn oversized_chunked_oauth_response_should_fail_closed_and_redact_body() {
         .await;
 
     let failure = client(&server)
-        .refresh("refresh-secret-request-marker")
+        .refresh("refresh-secret-request-marker", RefreshReason::Forced)
         .await
         .expect_err("oversized response must fail closed before body classification");
     let diagnostic = format!("{failure:?} {failure}");
@@ -179,7 +184,7 @@ async fn bounded_oauth_response_should_parse_the_official_rotated_token_fields()
         .await;
 
     let tokens = client(&server)
-        .refresh("refresh-initial")
+        .refresh("refresh-initial", RefreshReason::Forced)
         .await
         .expect("bounded response");
 
@@ -202,7 +207,7 @@ async fn refresh_response_should_reject_a_malformed_rotated_id_token() {
         .await;
 
     let failure = client(&server)
-        .refresh("refresh-initial")
+        .refresh("refresh-initial", RefreshReason::Forced)
         .await
         .expect_err("malformed ID token must not replace the stored token set");
 
@@ -223,7 +228,7 @@ async fn refresh_response_should_allow_all_rotated_tokens_to_be_omitted() {
         .await;
 
     let tokens = client(&server)
-        .refresh("refresh-initial")
+        .refresh("refresh-initial", RefreshReason::Forced)
         .await
         .expect("official refresh response fields are optional");
 
@@ -247,7 +252,7 @@ async fn refresh_response_keeps_the_upstream_rotated_token_verbatim() {
         .await;
 
     let tokens = client(&server)
-        .refresh("refresh-initial")
+        .refresh("refresh-initial", RefreshReason::Forced)
         .await
         .expect("upstream response is accepted");
 
@@ -269,7 +274,7 @@ async fn refresh_should_exchange_the_official_json_fields() {
         .await;
 
     client(&server)
-        .refresh("refresh secret")
+        .refresh("refresh secret", RefreshReason::Forced)
         .await
         .expect("refresh succeeds");
     let requests = server.received_requests().await.expect("received request");
@@ -281,7 +286,8 @@ async fn refresh_should_exchange_the_official_json_fields() {
         serde_json::json!({
             "client_id": "test-public-client",
             "grant_type": "refresh_token",
-            "refresh_token": "refresh secret"
+            "refresh_token": "refresh secret",
+            "refresh_reason": "forced"
         })
     );
     assert_eq!(
@@ -395,6 +401,7 @@ async fn authorization_code_response_timeouts_remain_ambiguous_without_exposing_
                 token_endpoint: format!("http://{address}/oauth/token?PRIVATE_URL_MARKER"),
             },
             provider_openai::transport::profile::CodexWireProfileState::new(Default::default()),
+            crate::support::runtime_policy(),
         );
         let error = client
             .exchange_authorization_code(AuthorizationCodeGrant {
@@ -636,7 +643,7 @@ async fn refresh_failure(status: u16, body: &str) -> RefreshFailure {
         .await;
 
     client(&server)
-        .refresh("refresh-secret")
+        .refresh("refresh-secret", RefreshReason::Forced)
         .await
         .expect_err("refresh must fail")
 }
@@ -650,7 +657,7 @@ async fn oauth_failure_retains_unknown_code_and_redacts_token_material() {
             "access_token":"PRIVATE_ACCESS_OUTPUT", "nested":[{"id_token":"PRIVATE_ID_OUTPUT"}, {"refresh_token":"PRIVATE_SECOND_OUTPUT"}]
         }))).mount(&server).await;
     let error = client(&server)
-        .refresh("PRIVATE_REFRESH_INPUT")
+        .refresh("PRIVATE_REFRESH_INPUT", RefreshReason::Forced)
         .await
         .unwrap_err();
     assert_eq!(error.classification(), "transport-ambiguous");
@@ -674,7 +681,10 @@ async fn malformed_success_retains_json_source_without_retaining_token_body() {
         )
         .mount(&server)
         .await;
-    let error = client(&server).refresh("refresh").await.unwrap_err();
+    let error = client(&server)
+        .refresh("refresh", RefreshReason::Forced)
+        .await
+        .unwrap_err();
     let source = error
         .source()
         .unwrap()

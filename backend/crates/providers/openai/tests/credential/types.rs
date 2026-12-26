@@ -10,6 +10,7 @@ use secrecy::SecretString;
 #[test]
 fn oauth_secret_debug_redacts_every_token() {
     let secret = CodexOAuthSecret {
+        pat_fedramp: false,
         access_token: SecretString::from("access-private"),
         refresh_token: Some(SecretString::from("refresh-private")),
         id_token: Some(SecretString::from("id-private")),
@@ -41,6 +42,7 @@ fn account_profile_debug_redacts_identity_fields() {
 #[test]
 fn plaintext_provider_schema_round_trips_dynamic_cookie_data() {
     let data = CodexCredentialData::OAuth(CodexOAuthCredentialData {
+        pat_fedramp: false,
         transport: provider_openai::credential::ResponsesTransport::PreferWebsocket,
         schema_version: 1,
         oauth_identity_changed: false,
@@ -65,9 +67,11 @@ fn plaintext_provider_schema_round_trips_dynamic_cookie_data() {
         }],
     });
     let encoded = serde_json::to_value(&data).expect("serialize provider JSON");
+    assert!(encoded.get("pat_fedramp").is_none());
     let decoded: CodexCredentialData =
         serde_json::from_value(encoded).expect("deserialize provider JSON");
     assert_eq!(decoded.oauth().expect("OAuth data").schema_version, 1);
+    assert!(!decoded.oauth().unwrap().pat_fedramp);
     assert_eq!(decoded.cookies()[0].name, "oai-did");
     assert!(!format!("{decoded:?}").contains("cookie-private"));
 }

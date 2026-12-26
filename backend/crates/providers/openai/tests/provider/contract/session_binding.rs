@@ -734,6 +734,93 @@ async fn strict_child_waits_for_a_paused_owner_without_claiming_another_account(
 }
 
 #[tokio::test]
+async fn strict_child_reports_quota_pause_on_timeout_and_follows_a_migrated_root() {
+    use gateway_core::concurrency::ConcurrencyQueuePolicy;
+    use gateway_core::provider_ports::ProviderAffinityScope;
+
+    let store = Arc::new(MemoryAccountStore::default());
+    let primary = ProviderAccountId::new("acct_subagent_a").unwrap();
+    let spare = ProviderAccountId::new("acct_subagent_b").unwrap();
+    create_account(&store, primary.as_str()).await;
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let leases = Arc::new(TestLeaseCoordinator::default());
+    let server = MockServer::start().await;
+    let provider = provider_with_affinity_and_base_url_and_leases(
+        &store,
+        affinity.clone(),
+        server.uri(),
+        leases.clone(),
+    );
+    let root = |id| {
+        provider.clone().execute(
+            planned_request("openai", turn_request("root", id)),
+            context(id, CancellationToken::new()),
+        )
+    };
+    let child = |id, queue_timeout| {
+        provider.clone().execute(
+            planned_request(
+                "openai",
+                Operation::Generate(generate_with_session_context("root", Some("child"), None)),
+            ),
+            context_with_affinity_policy(
+                id,
+                contract_account_scope(),
+                account_policy().with_queue(ConcurrencyQueuePolicy {
+                    max_waiting: 1,
+                    timeout: queue_timeout,
+                }),
+            ),
+        )
+    };
+    drop(root("req_pause_seed").await.unwrap());
+    create_account(&store, spare.as_str()).await;
+    store.set_quota_limits(
+        primary.as_str(),
+        serde_json::from_value(json!({"codex:18000s":95})).unwrap(),
+    );
+    store.set_quota_paused(primary.as_str(), true);
+
+    let error = child("req_paused_timeout", Duration::from_millis(120))
+        .await
+        .err()
+        .expect("the child must wait for its parent");
+    assert_eq!(error.kind(), ProviderErrorKind::ConcurrencyQueueTimeout);
+    assert_eq!(error.send_state(), UpstreamSendState::NotSent);
+    assert!(error.retry_is_prohibited());
+    assert!(
+        gateway_core::error::GatewayError::from_provider(&error)
+            .client_message()
+            .contains("paused by its quota limit")
+    );
+    assert_eq!(leases.requests.lock().unwrap().len(), 1);
+    assert_eq!(
+        affinity
+            .binding_for_scope(ProviderAffinityScope::Session)
+            .1
+            .account_id(),
+        &primary
+    );
+
+    let mut pending = Box::pin(child("req_paused_migrate", Duration::from_secs(3)));
+    assert!(
+        timeout(Duration::from_millis(100), pending.as_mut())
+            .await
+            .is_err()
+    );
+    let migrated = root("req_pause_root_migrate").await.unwrap();
+    assert_eq!(migrated.metadata().provider_account_id(), &spare);
+    drop(migrated);
+    let child = timeout(Duration::from_secs(2), pending)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(child.metadata().provider_account_id(), &spare);
+    assert_eq!(affinity.binding_count(), 1);
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn descendant_images_wait_for_the_owner_even_when_ordinary_queues_are_disabled() {
     let store = Arc::new(MemoryAccountStore::default());
     create_account(&store, "acct_subagent_a").await;
@@ -958,6 +1045,7 @@ async fn child_binding_respects_filtered_delegation_and_explicit_plugin_choices(
         ("pick", AccountAffinity::Strict),
         ("filter", AccountAffinity::Strict),
         ("filter", AccountAffinity::Preferred),
+        ("reject_paused", AccountAffinity::Strict),
     ] {
         let store = Arc::new(MemoryAccountStore::default());
         create_account(&store, "acct_subagent_a").await;
@@ -981,6 +1069,13 @@ async fn child_binding_respects_filtered_delegation_and_explicit_plugin_choices(
                 .unwrap(),
         );
         create_account(&store, "acct_subagent_b").await;
+        if choice == "reject_paused" {
+            store.set_quota_limits(
+                "acct_subagent_a",
+                serde_json::from_value(json!({"codex:18000s":95})).unwrap(),
+            );
+            store.set_quota_paused("acct_subagent_a", true);
+        }
         leases
             .busy_accounts
             .lock()
@@ -998,6 +1093,9 @@ async fn child_binding_respects_filtered_delegation_and_explicit_plugin_choices(
                         gateway_core::engine::policy::AccountScheduleDecision::DelegateFiltered(
                             BTreeSet::from([ProviderAccountId::new("acct_subagent_a").unwrap()]),
                         )
+                    }
+                    "reject_paused" => {
+                        gateway_core::engine::policy::AccountScheduleDecision::Reject
                     }
                     _ => gateway_core::engine::policy::AccountScheduleDecision::Delegate,
                 },
@@ -1027,12 +1125,12 @@ async fn child_binding_respects_filtered_delegation_and_explicit_plugin_choices(
             ),
             attempt,
         ));
-        if choice == "filter" && mode == AccountAffinity::Strict {
+        if matches!(choice, "filter" | "reject_paused") && mode == AccountAffinity::Strict {
             let error = timeout(Duration::from_secs(2), pending)
                 .await
                 .unwrap()
                 .err()
-                .expect("excluded child owner must be terminal");
+                .expect("explicit policy denial must be terminal");
             assert_eq!(error.kind(), ProviderErrorKind::RequestPolicyDenied);
             assert_eq!(
                 error.send_state(),
@@ -1307,6 +1405,15 @@ fn context_with_affinity_policy(
     scope: Arc<FrozenAccountScope>,
     policy: gateway_core::account::AccountSelectionPolicy,
 ) -> AttemptContext {
+    affinity_attempt(request_id, scope, policy, None)
+}
+
+fn affinity_attempt(
+    request_id: &str,
+    scope: Arc<FrozenAccountScope>,
+    policy: gateway_core::account::AccountSelectionPolicy,
+    required: Option<ProviderAccountId>,
+) -> AttemptContext {
     AttemptContext::new(
         RequestAttemptContext::new(
             ModelRequestId::new(request_id).unwrap(),
@@ -1315,7 +1422,7 @@ fn context_with_affinity_policy(
         NonZeroU32::MIN,
         SystemTime::now() + Duration::from_secs(5),
         policy,
-        AccountAttemptContext::new(BTreeSet::new(), None, None).with_account_scope(scope),
+        AccountAttemptContext::new(BTreeSet::new(), required, None).with_account_scope(scope),
         None,
         CancellationToken::new(),
     )
@@ -1447,6 +1554,85 @@ async fn header_preferences_respect_native_sessions_mode_and_caller_scope() {
             .unwrap(),
         proxied
     );
+}
+
+#[tokio::test]
+async fn header_preference_reselects_after_account_loss_without_using_pinned_probes() {
+    use gateway_core::account::AccountAffinity::{Preferred, Strict};
+    use gateway_core::provider_ports::ProviderAffinityScope;
+
+    for mode in [Preferred, Strict] {
+        let store = Arc::new(MemoryAccountStore::default());
+        let primary = ProviderAccountId::new("acct_subagent_a").unwrap();
+        let spare = ProviderAccountId::new("acct_subagent_b").unwrap();
+        create_account(&store, primary.as_str()).await;
+        let affinity = Arc::new(MemorySessionAffinity::default());
+        let provider = provider_with_affinity(&store, affinity.clone());
+        let payload = ProtocolPayload::json_object(
+            "openai",
+            Map::from_iter([("input".into(), json!("hello"))]),
+        )
+        .unwrap()
+        .with_context(Map::from_iter([(
+            "opaque_request_headers".into(),
+            json!([["X-Session-ID", STANDARD.encode("shared-hint")]]),
+        )]));
+        let select = async |id, required| {
+            provider
+                .clone()
+                .execute(
+                    planned_request(
+                        "openai",
+                        Operation::Generate(GenerateRequest::from_protocol_payload(
+                            payload.clone(),
+                        )),
+                    ),
+                    affinity_attempt(
+                        id,
+                        contract_account_scope(),
+                        account_policy().with_openai_account_affinity(mode),
+                        required,
+                    ),
+                )
+                .await
+                .unwrap()
+                .metadata()
+                .provider_account_id()
+                .clone()
+        };
+        assert_eq!(
+            select("req_hint_probe_first", Some(primary.clone())).await,
+            primary
+        );
+        assert!(affinity.lookup_keys().is_empty());
+        assert_eq!(affinity.binding_count(), 0);
+        assert!(affinity.observations_snapshot().is_empty());
+        assert_eq!(select("req_hint_seed", None).await, primary);
+
+        create_account(&store, spare.as_str()).await;
+        store.set_enabled(&primary, false).await.unwrap();
+        let lookup_count = affinity.lookup_keys().len();
+        assert_eq!(
+            select("req_hint_probe_spare", Some(spare.clone())).await,
+            spare
+        );
+        assert_eq!(affinity.lookup_keys().len(), lookup_count);
+        assert_eq!(
+            affinity
+                .binding_for_scope(ProviderAffinityScope::Session)
+                .1
+                .account_id(),
+            &primary
+        );
+        assert_eq!(select("req_hint_reselect", None).await, spare);
+        assert_eq!(
+            affinity
+                .binding_for_scope(ProviderAffinityScope::Session)
+                .1
+                .account_id(),
+            &spare
+        );
+    }
 }
 
 #[tokio::test]
@@ -1989,6 +2175,88 @@ async fn preferred_spillover_uses_selected_credentials_on_the_wire() {
     );
     assert_eq!(affinity.binding_count(), 1);
     server.verify().await;
+}
+
+#[tokio::test]
+async fn preferred_session_migrates_only_when_the_last_authorized_group_is_lost() {
+    use gateway_core::account::AccountAffinity::Preferred;
+    use gateway_core::provider_ports::ProviderAffinityScope;
+    use gateway_core::routing::{AccountGroupId, RoutingGroupSnapshot};
+
+    let store = Arc::new(MemoryAccountStore::default());
+    let primary = ProviderAccountId::new("acct_subagent_a").unwrap();
+    let spare = ProviderAccountId::new("acct_subagent_b").unwrap();
+    create_account(&store, primary.as_str()).await;
+    let affinity = Arc::new(MemorySessionAffinity::default());
+    let provider = provider_with_affinity(&store, affinity.clone());
+    let openai = ProviderKind::new("openai").unwrap();
+    let first = AccountGroupId::new("grp_11111111111111111111111111111111").unwrap();
+    let shared = AccountGroupId::new("grp_22222222222222222222222222222222").unwrap();
+    let other = AccountGroupId::new("grp_33333333333333333333333333333333").unwrap();
+    let key = ClientRoutingScope::restricted(
+        vec![
+            RoutingGroupSnapshot::new(first.clone(), "First".into()),
+            RoutingGroupSnapshot::new(shared.clone(), "Shared".into()),
+        ],
+        [first.clone(), shared.clone()].into(),
+        [openai.clone()].into(),
+    )
+    .unwrap();
+    let scope = |group: &AccountGroupId| {
+        FrozenAccountScope::new(
+            Arc::new(RuntimeAccountDirectory::new(BTreeMap::from([
+                (
+                    primary.clone(),
+                    RuntimeAccount::new(openai.clone(), [group.clone()].into()),
+                ),
+                (
+                    spare.clone(),
+                    RuntimeAccount::new(openai.clone(), [first.clone()].into()),
+                ),
+            ]))),
+            key.clone(),
+        )
+    };
+    let select = async |id, scope| {
+        provider
+            .clone()
+            .execute(
+                planned_request("openai", turn_request("root", id)),
+                context_with_affinity_policy(
+                    id,
+                    Arc::new(scope),
+                    account_policy().with_openai_account_affinity(Preferred),
+                ),
+            )
+            .await
+            .unwrap()
+            .metadata()
+            .provider_account_id()
+            .clone()
+    };
+    assert_eq!(select("req_group_seed", scope(&first)).await, primary);
+    create_account(&store, spare.as_str()).await;
+    assert_eq!(
+        select(
+            "req_group_filtered",
+            scope(&shared).excluding_account(primary.clone())
+        )
+        .await,
+        spare
+    );
+    assert_eq!(
+        select("req_group_still_allowed", scope(&shared)).await,
+        primary
+    );
+    assert_eq!(select("req_group_access_lost", scope(&other)).await, spare);
+    assert_eq!(
+        affinity
+            .binding_for_scope(ProviderAffinityScope::Session)
+            .1
+            .account_id(),
+        &spare
+    );
+    assert_eq!(select("req_group_restored", scope(&first)).await, spare);
 }
 
 #[tokio::test]

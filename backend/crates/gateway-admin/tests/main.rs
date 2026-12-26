@@ -120,6 +120,7 @@ fn representative_quota_should_prefer_short_window_and_highest_usage() {
             quota_window("shortTerm", Some(18_000), Some(30.0)),
             quota_window("shortTerm", Some(14_400), Some(45.0)),
         ],
+        weekly_recovery_pending: false,
         limit_reached: false,
         provider_data: None,
     };
@@ -142,6 +143,7 @@ fn representative_quota_should_prefer_account_wide_window_over_model_specific_wi
             model_specific,
             quota_window("shortTerm", Some(604_800), Some(5.0)),
         ],
+        weekly_recovery_pending: false,
         limit_reached: false,
         provider_data: None,
     };
@@ -193,6 +195,7 @@ fn rolling_daily_usage_is_displayed_without_becoming_a_weekly_or_monthly_forecas
             local_usage: Some(usage),
             provider_data: None,
         }],
+        weekly_recovery_pending: false,
         limit_reached: false,
         provider_data: None,
     };
@@ -230,6 +233,7 @@ fn exhausted_quota_should_preserve_observed_percentages_without_fabricating_full
             quota_window("weekly", Some(604_800), Some(16.0)),
             quota_window("monthly", Some(2_592_000), None),
         ],
+        weekly_recovery_pending: false,
         limit_reached: true,
         provider_data: None,
     };
@@ -256,6 +260,7 @@ fn exhausted_quota_should_preserve_the_provider_identified_reached_window() {
         observed_at: None,
         refresh_token_expires_at: None,
         windows: vec![reached, quota_window("shortTerm", Some(18_000), Some(95.0))],
+        weekly_recovery_pending: false,
         limit_reached: true,
         provider_data: None,
     };

@@ -29,7 +29,8 @@ use super::{
         ConnectionEvent, FramePhase, ResponsesWebSocketConnection, WriteContext, WriteOutcome,
     },
     protocol::{
-        error_event, initial_engine_error_event, is_response_create, response_metadata_event,
+        error_event, gateway_error_event, initial_engine_error_event, is_response_create,
+        response_metadata_event,
     },
 };
 
@@ -662,15 +663,11 @@ impl WebSocketExecutionBody {
     }
 
     fn push_gateway_error(&mut self, error: GatewayError) {
-        let (status, default_type, default_code) = gateway_error_contract(error.kind());
         self.pending.push_back(MiddlewareFrame::new(
-            Bytes::from(error_event(
-                status,
-                error.client_error_type().unwrap_or(default_type),
-                error.client_error_code().unwrap_or(default_code),
-                error.client_message(),
+            Bytes::from(gateway_error_event(
+                &error,
                 None,
-                Some(&self.request_id),
+                &self.request_id,
                 serde_json::Map::new(),
             )),
             MiddlewareFraming::JsonDocument,
@@ -740,17 +737,8 @@ pub(super) async fn send_gateway_error(
     error: &GatewayError,
     request_id: &Arc<str>,
 ) -> ForwardOutcome {
-    let (status, default_type, default_code) = gateway_error_contract(error.kind());
-    send_error(
-        connection,
-        status,
-        error.client_error_type().unwrap_or(default_type),
-        error.client_error_code().unwrap_or(default_code),
-        error.client_message(),
-        None,
-        request_id,
-    )
-    .await
+    let message = gateway_error_event(error, None, request_id, serde_json::Map::new());
+    send_error_message(connection, message, request_id).await
 }
 
 pub(super) async fn send_protocol_error(
@@ -789,7 +777,16 @@ async fn send_error(
         param,
         Some(request_id),
         serde_json::Map::new(),
-    );
+    )
+    .to_string();
+    send_error_message(connection, message, request_id).await
+}
+
+async fn send_error_message(
+    connection: &mut ResponsesWebSocketConnection,
+    message: String,
+    request_id: &Arc<str>,
+) -> ForwardOutcome {
     if connection
         .send_text(
             message,

@@ -542,6 +542,20 @@ impl FrozenAccountScope {
         Arc::make_mut(&mut self.excluded_account_ids).extend(accounts);
     }
 
+    /// 判断目录中账号是否失去 Key 启用分组的授权，与本次请求的过滤无关
+    #[must_use]
+    pub fn excluded_by_client_groups(&self, account_id: &ProviderAccountId) -> bool {
+        let ClientRoutingScope::Restricted {
+            enabled_group_ids, ..
+        } = &self.client_scope
+        else {
+            return false;
+        };
+        self.directory
+            .account(account_id)
+            .is_some_and(|account| account.group_ids().is_disjoint(enabled_group_ids))
+    }
+
     #[must_use]
     pub fn allows(&self, account_id: &ProviderAccountId) -> bool {
         self.allows_with_policy(account_id, |_| true)

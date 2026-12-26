@@ -3103,6 +3103,214 @@ async fn exhausted_account_pool_returns_usage_limit_before_http_or_websocket_net
         let detail = error.client_visible_upstream_error().expect("quota detail");
         assert_eq!(detail.error_type(), Some("usage_limit_reached"));
         assert_eq!(detail.code(), Some("usage_limit_reached"));
+        assert_eq!(
+            gateway_core::error::GatewayError::from_provider(&error).quota_reset_at(),
+            None
+        );
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn exhausted_pool_reports_the_earliest_complete_reset_in_each_recovery_stage() {
+    use gateway_core::account::AccountSchedulingRole::{Fallback, Regular};
+    use gateway_core::engine::recovery::AccountRecoveryStage;
+
+    let store = Arc::new(MemoryAccountStore::default());
+    let server = MockServer::start().await;
+    let (provider, quota) = provider_and_quota_with_affinity_and_base_url_and_leases(
+        &store,
+        Arc::new(MemorySessionAffinity::default()),
+        server.uri(),
+        Arc::new(TestLeaseCoordinator::default()),
+        0,
+    );
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let at = |seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(now + seconds);
+    let mut accounts = BTreeMap::new();
+    for (id, role, short, short_used, weekly_used, weekly_reset) in [
+        (
+            "acct_provider_contract",
+            Regular,
+            60,
+            100,
+            100,
+            Some(now + 7200),
+        ),
+        ("acct_scope_new", Regular, 3600, 100, 40, Some(now + 7200)),
+        ("acct_scope_old", Regular, 120, 40, 40, Some(now + 7200)),
+        ("acct_scope_same", Regular, 180, 100, 100, None),
+        (
+            "acct_fallback_reset",
+            Fallback,
+            900,
+            100,
+            40,
+            Some(now + 7200),
+        ),
+        ("acct_outside_scope", Regular, 30, 100, 40, Some(now + 7200)),
+    ] {
+        create_account(&store, id).await;
+        store.set_scheduling_role(id, role);
+        let account = store.account(id).unwrap();
+        if id != "acct_outside_scope" {
+            accounts.insert(
+                account.id().clone(),
+                RuntimeAccount::new(ProviderKind::new("openai").unwrap(), BTreeSet::new())
+                    .with_scheduling_role(role),
+            );
+        }
+        if id == "acct_provider_contract" {
+            store
+                .apply_quota_access(QuotaAccessChange {
+                    account_id: account.id().clone(),
+                    expected_revision: account.revision(),
+                    state: QuotaState::exhausted(
+                        QuotaEvidence::UsageLimitReached,
+                        SystemTime::now(),
+                        Some(at(short)),
+                    ),
+                })
+                .await
+                .unwrap();
+        }
+        let mut weekly = json!({"used_percent": weekly_used, "limit_window_seconds": 604800});
+        if let Some(reset) = weekly_reset {
+            weekly["reset_at"] = reset.into();
+        }
+        let _usage = Mock::given(method("GET"))
+            .and(path("/api/codex/usage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "rate_limit": {
+                    "allowed": false,
+                    "primary_window": {"used_percent": short_used, "limit_window_seconds": 18000, "reset_at": now + short},
+                    "secondary_window": weekly
+                }
+            })))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        quota.refresh_account(account.id()).await.unwrap();
+        assert_eq!(
+            store.account(id).unwrap().quota().reset_at(),
+            Some(at(short))
+        );
+    }
+
+    let scope = Arc::new(FrozenAccountScope::new(
+        Arc::new(RuntimeAccountDirectory::new(accounts)),
+        ClientRoutingScope::all_accounts(),
+    ));
+    // 热缓存和重新读取持久化事实都必须按当前阶段聚合，不改变后台复查时间
+    for provider in [provider, provider_with_base_url(&store, server.uri())] {
+        for (stage, reset) in [
+            (AccountRecoveryStage::Initial, 3600),
+            (
+                AccountRecoveryStage::OtherAccounts {
+                    initial: ProviderAccountId::new("acct_scope_new").unwrap(),
+                    after: None,
+                },
+                7200,
+            ),
+            (AccountRecoveryStage::Fallback, 900),
+        ] {
+            let attempt = AttemptContext::new(
+                RequestAttemptContext::new(
+                    ModelRequestId::new("req_pool_reset").unwrap(),
+                    ClientApiKeyId::new("key_openai_contract").unwrap(),
+                ),
+                NonZeroU32::MIN,
+                SystemTime::now() + Duration::from_secs(30),
+                account_policy(),
+                AccountAttemptContext::new(BTreeSet::new(), None, None)
+                    .with_account_scope(Arc::clone(&scope))
+                    .with_recovery_stage(stage),
+                None,
+                CancellationToken::new(),
+            );
+            let Err(error) = Arc::clone(&provider)
+                .execute(
+                    planned_request("openai", http_generate_operation()),
+                    attempt,
+                )
+                .await
+            else {
+                panic!("exhausted pool must fail before acquiring an upstream stream");
+            };
+            assert_eq!(error.kind(), ProviderErrorKind::QuotaExhausted);
+            assert_eq!(error.retry_after(), None);
+            let gateway = gateway_core::error::GatewayError::from_provider(&error);
+            assert_eq!(gateway.quota_reset_at(), Some(at(reset)));
+        }
+    }
+    // 读取快照失败时，不能把短窗口的复查时间当成两个窗口都恢复的时间
+    store.fail_quota_reads();
+    let Err(error) = provider_with_base_url(&store, server.uri())
+        .execute(
+            planned_request("openai", http_generate_operation()),
+            context("req_missing_windows", CancellationToken::new()),
+        )
+        .await
+    else {
+        panic!("quota exhaustion must still block selection");
+    };
+    assert_eq!(error.kind(), ProviderErrorKind::QuotaExhausted);
+    assert_eq!(
+        gateway_core::error::GatewayError::from_provider(&error).quota_reset_at(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn cold_pool_needs_a_reset_for_the_explicitly_denied_weekly_window() {
+    let now = SystemTime::now();
+    let seconds = now
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let server = MockServer::start().await;
+    for weekly_reset in [None, Some(seconds + 7200)] {
+        let store = Arc::new(MemoryAccountStore::default());
+        let id = "acct_provider_contract";
+        create_account(&store, id).await;
+        let account = store.account(id).unwrap();
+        // 模拟推理明确拒绝周窗口，但本地百分比还未更新，也没有本轮后台复查记录
+        let mut weekly = json!({"used_percent": 95, "limit_window_seconds": 604800});
+        if let Some(reset) = weekly_reset {
+            weekly["reset_at"] = reset.into();
+        }
+        store.compare_and_swap_quota(QuotaObservation {
+            quota_pause: None,
+            expected_connection: None,
+            plan_type: None,
+            account_id: account.id().clone(),
+            expected_revision: account.revision(),
+            quota: OpaqueProviderData::new(Map::from_iter([("rate_limit".into(), json!({
+                "allowed": false,
+                "primary_window": {"used_percent": 100, "limit_window_seconds": 18000, "reset_at": seconds + 300},
+                "secondary_window": weekly
+            }))])),
+            observed_at: now,
+            state: QuotaState::exhausted(QuotaEvidence::UsageLimitReached, now, None)
+                .with_limit_window_minutes(Some(10080)),
+        }).await.unwrap();
+        let Err(error) = provider_with_base_url(&store, server.uri())
+            .execute(
+                planned_request("openai", http_generate_operation()),
+                context("req_weekly_reset", CancellationToken::new()),
+            )
+            .await
+        else {
+            panic!("the denied account must not be selected");
+        };
+        assert_eq!(error.kind(), ProviderErrorKind::QuotaExhausted);
+        assert_eq!(
+            gateway_core::error::GatewayError::from_provider(&error).quota_reset_at(),
+            weekly_reset.map(|reset| SystemTime::UNIX_EPOCH + Duration::from_secs(reset))
+        );
     }
     assert!(server.received_requests().await.unwrap().is_empty());
 }
@@ -12552,21 +12760,30 @@ fn generate_with_downstream_headers() -> Operation {
 
 #[tokio::test]
 async fn api_key_default_http_uses_own_prefix_plain_json_and_only_own_authentication() {
-    for prefix in ["", "/v1", "/custom/v2"] {
+    for (prefix, key, fedramp) in [
+        ("", "sk-api-test-only", false),
+        ("/v1", "sk-api-test-only", false),
+        ("/custom/v2", "sk-api-test-only", false),
+        ("/v1", "sk-proj-fedramp-test", true),
+        ("/v1", "sk-proj-FedRAMP-test", false),
+        ("/v1", "sk-proj-fedrampish-test", false),
+    ] {
         let upstream = MockServer::start().await;
         let oauth = MockServer::start().await;
         let store = Arc::new(MemoryAccountStore::default());
         store
-            .seed_api_key(
+            .seed_api_key_with_secret(
                 "acct_provider_contract",
                 format!("{}{prefix}", upstream.uri()),
                 provider_openai::credential::ResponsesTransport::Http,
+                provider_openai::credential::ApiKeyProtocol::Responses,
+                key,
             )
             .await;
         Mock::given(method("GET"))
             .and(path(format!("{prefix}/models")))
             .and(query_param("client_version", "0.144.0"))
-            .and(header("authorization", "Bearer sk-api-test-only"))
+            .and(header("authorization", format!("Bearer {key}")))
             .respond_with(
                 ResponseTemplate::new(200).set_body_json(json!({"data":[{"id":"gpt-5.4"}]})),
             )
@@ -12575,7 +12792,7 @@ async fn api_key_default_http_uses_own_prefix_plain_json_and_only_own_authentica
             .await;
         Mock::given(method("POST"))
             .and(path(format!("{prefix}/responses")))
-            .and(header("authorization", "Bearer sk-api-test-only"))
+            .and(header("authorization", format!("Bearer {key}")))
             .respond_with(
                 ResponseTemplate::new(200).set_body_raw(CAPTURE_COMPLETED_SSE, "text/event-stream"),
             )
@@ -12622,6 +12839,13 @@ async fn api_key_default_http_uses_own_prefix_plain_json_and_only_own_authentica
         quota.synchronize().await.expect("skip API account quota");
         assert!(oauth.received_requests().await.unwrap().is_empty());
         let requests = upstream.received_requests().await.unwrap();
+        for request in &requests {
+            let values = request.headers.get_all("x-openai-fedramp");
+            assert_eq!(values.iter().count(), usize::from(fedramp));
+            if fedramp {
+                assert_eq!(request.headers["x-openai-fedramp"], "true");
+            }
+        }
         let request = requests
             .iter()
             .find(|request| request.method == "POST")
@@ -12660,7 +12884,7 @@ async fn api_key_default_http_uses_own_prefix_plain_json_and_only_own_authentica
             assert_eq!(model_request.url.query(), Some("client_version=0.144.0"));
             assert_eq!(
                 model_request.headers["authorization"],
-                "Bearer sk-api-test-only"
+                format!("Bearer {key}")
             );
             assert_eq!(
                 model_request.headers["user-agent"],
@@ -12835,10 +13059,12 @@ async fn api_key_websocket_uses_api_path_and_bearer_without_oauth_identity() {
     let base = format!("http://{}/custom/v2", listener.local_addr().unwrap());
     let store = Arc::new(MemoryAccountStore::default());
     store
-        .seed_api_key(
+        .seed_api_key_with_secret(
             "acct_provider_contract",
             base,
             provider_openai::credential::ResponsesTransport::PreferWebsocket,
+            provider_openai::credential::ApiKeyProtocol::Responses,
+            "sk-svcacct-fedramp-test",
         )
         .await;
     let server = tokio::spawn(async move {
@@ -12848,8 +13074,9 @@ async fn api_key_websocket_uses_api_path_and_bearer_without_oauth_identity() {
                 assert_eq!(request.uri().path(), "/custom/v2/responses");
                 assert_eq!(
                     request.headers()["authorization"],
-                    "Bearer sk-api-test-only"
+                    "Bearer sk-svcacct-fedramp-test"
                 );
+                assert_eq!(request.headers()["x-openai-fedramp"], "true");
                 assert!(!request.headers().contains_key("chatgpt-account-id"));
                 assert!(!request.headers().contains_key("cookie"));
                 assert_eq!(request.headers()["originator"], "codex_cli_rs");

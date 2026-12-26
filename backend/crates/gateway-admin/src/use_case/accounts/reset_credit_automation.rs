@@ -151,6 +151,7 @@ impl DefaultAccountsService {
                     retry_at: None,
                     failures: 0,
                     last_result: None,
+                    weekly_recovery: None,
                 },
             });
         if record.enabled != enabled {
@@ -304,34 +305,67 @@ impl DefaultAccountsService {
         self.save_automation(record, None).await
     }
 
+    async fn reset_credit_quota(
+        &self,
+        account_id: &ProviderAccountId,
+        refresh: bool,
+    ) -> Result<ProviderQuota, AdminError> {
+        let (_, provider) = self.provider_for_account(account_id).await?;
+        provider
+            .quota(ProviderQuotaRequest {
+                account_id: account_id.clone(),
+                refresh,
+                rolling_usage: None,
+            })
+            .await
+            .map_err(|error| map_provider_error(error, "reset-credit weekly quota"))
+    }
+
     async fn weekly_reset_credit_gate(
         &self,
         account_id: &ProviderAccountId,
         max_remaining: u32,
     ) -> Result<Option<&'static str>, AdminError> {
-        let (_, provider) = self.provider_for_account(account_id).await?;
-        let quota = provider
-            .quota(ProviderQuotaRequest {
-                account_id: account_id.clone(),
-                refresh: true,
-                rolling_usage: None,
-            })
-            .await
-            .map_err(|error| map_provider_error(error, "reset-credit weekly quota"))?;
-        // 复用账号周窗口归属，不把短期、月度或模型专属桶当作剩余周额度
-        let remaining = quota
-            .usage_windows()
-            .find(|(_, period)| *period == AccountUsagePeriod::Weekly)
-            .and_then(|(window, _)| window.used_percent)
-            .filter(|used| used.is_finite())
-            .map(|used| 100.0 - used.clamp(0.0, 100.0));
-        Ok(match remaining {
+        let quota = self.reset_credit_quota(account_id, true).await?;
+        Ok(match weekly_remaining(&quota) {
             Some(remaining) if remaining > f64::from(max_remaining) => {
                 Some("weekly_quota_above_threshold")
             }
             Some(_) => None,
             None => Some("weekly_quota_unavailable"),
         })
+    }
+
+    async fn observe_weekly_recovery(
+        &self,
+        account_id: &ProviderAccountId,
+        state: &mut ResetCreditAutomationState,
+        refresh: bool,
+    ) -> bool {
+        let Some(recovery) = &state.weekly_recovery else {
+            return false;
+        };
+        match self.reset_credit_quota(account_id, refresh).await {
+            Ok(quota)
+                if quota
+                    .observed_at
+                    .is_some_and(|at| at > recovery.confirmed_at)
+                    && !quota.weekly_recovery_pending
+                    && weekly_remaining(&quota).is_some_and(|remaining| remaining > 0.0) =>
+            {
+                state.weekly_recovery = None;
+                true
+            }
+            Ok(_) => false,
+            Err(error) => {
+                tracing::warn!(
+                    account_id = account_id.as_str(),
+                    error_kind = error.kind().as_str(),
+                    "重置卡周额度复查失败"
+                );
+                false
+            }
+        }
     }
 
     pub(super) async fn reconcile_automation(
@@ -377,6 +411,17 @@ impl DefaultAccountsService {
             record.state.pending = None;
             record.state.retry_at = None;
             record.state.last_result = Some("expired_unknown".to_owned());
+        }
+        if record.state.pending.is_none()
+            && let Some(recovery) = &record.state.weekly_recovery
+        {
+            // 提前唤醒只读本地快照，保留已经排定的主动复查时间
+            let refresh = recovery.next_check_at <= now;
+            self.observe_weekly_recovery(account_id, &mut record.state, refresh)
+                .await;
+            if refresh && let Some(recovery) = &mut record.state.weekly_recovery {
+                recovery.next_check_at = next_recovery_check(recovery.confirmed_at, Utc::now());
+            }
         }
         if record.state.retry_at.is_some_and(|retry| retry > now) {
             reschedule(&mut record, lead, now);
@@ -489,11 +534,23 @@ impl DefaultAccountsService {
                 } else {
                     "not_redeemed".to_owned()
                 });
-                reschedule(&mut record, lead, Utc::now());
+                let now = Utc::now();
+                if confirmed {
+                    record.state.weekly_recovery = Some(ResetCreditWeeklyRecovery {
+                        confirmed_at: now,
+                        next_check_at: next_recovery_check(now, now),
+                    });
+                }
+                reschedule(&mut record, lead, now);
                 // 已确认的结果先落盘，再刷新额度；观测失败不能重放已完成的消费
                 self.save_automation(&mut record, None).await?;
-                if confirmed {
-                    let _ = self.quota(account_id, true).await;
+                if confirmed
+                    && self
+                        .observe_weekly_recovery(account_id, &mut record.state, true)
+                        .await
+                {
+                    reschedule(&mut record, lead, Utc::now());
+                    self.save_automation(&mut record, None).await?;
                 }
             }
             Err(error) => {
@@ -504,6 +561,25 @@ impl DefaultAccountsService {
         }
         Ok(())
     }
+}
+
+fn weekly_remaining(quota: &ProviderQuota) -> Option<f64> {
+    // 复用账号周窗口归属，不把短期、月度或模型专属桶当作剩余周额度
+    quota
+        .usage_windows()
+        .find(|(_, period)| *period == AccountUsagePeriod::Weekly)
+        .and_then(|(window, _)| window.used_percent)
+        .filter(|used| used.is_finite())
+        .map(|used| 100.0 - used.clamp(0.0, 100.0))
+}
+
+// 按消费确认时间计算，错过多个检查点时不补发请求
+fn next_recovery_check(confirmed_at: DateTime<Utc>, now: DateTime<Utc>) -> DateTime<Utc> {
+    [10, 30, 60, 120]
+        .into_iter()
+        .map(|seconds| confirmed_at + chrono::Duration::seconds(seconds))
+        .find(|at| *at > now)
+        .unwrap_or_else(|| now + chrono::Duration::minutes(5))
 }
 
 /// 当地次日随机发现时间；随机数由调用者提供，结果持久化后不会因重启重抽
@@ -546,7 +622,7 @@ fn next_consumption(record: &ResetCreditAutomation, lead_minutes: u32) -> Option
 }
 
 fn reschedule(record: &mut ResetCreditAutomation, lead_minutes: u32, now: DateTime<Utc>) {
-    record.next_run_at = if let Some(retry) = record.state.retry_at {
+    let next_run_at = if let Some(retry) = record.state.retry_at {
         retry
     } else if record.state.pending.is_some() {
         now
@@ -554,5 +630,9 @@ fn reschedule(record: &mut ResetCreditAutomation, lead_minutes: u32, now: DateTi
         next_consumption(record, lead_minutes).map_or(record.state.next_discovery_at, |due| {
             due.min(record.state.next_discovery_at)
         })
+    };
+    record.next_run_at = match &record.state.weekly_recovery {
+        Some(recovery) if record.state.pending.is_none() => next_run_at.min(recovery.next_check_at),
+        _ => next_run_at,
     };
 }

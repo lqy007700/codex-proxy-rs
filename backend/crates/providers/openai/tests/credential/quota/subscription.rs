@@ -7,6 +7,11 @@ async fn quota_refresh_and_background_synchronize_do_not_query_subscription() {
     let store = Arc::new(MemoryAccountStore::default());
     create_account(&store, "acct_quota_without_subscription").await;
     let account = store.account("acct_quota_without_subscription").unwrap();
+    let identity = store
+        .repository()
+        .load_runtime_credential(&account)
+        .await
+        .unwrap();
     let server = MockServer::start().await;
     Mock::given(path("/backend-api/subscriptions"))
         .respond_with(ResponseTemplate::new(500))
@@ -14,6 +19,9 @@ async fn quota_refresh_and_background_synchronize_do_not_query_subscription() {
         .mount(&server)
         .await;
     Mock::given(path("/api/codex/usage"))
+        .and(header("oai-did", identity.installation_id))
+        .and(header("oai-app-brand", "chatgpt"))
+        .and(header("x-openai-codex-pricing-chooser", "1"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "rate_limit": {
                 "allowed": true,

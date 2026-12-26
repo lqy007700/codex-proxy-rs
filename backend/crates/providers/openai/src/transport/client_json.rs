@@ -108,14 +108,20 @@ impl CodexBackendClient {
         let body = if self.privacy.is_some() {
             let mut value: serde_json::Value =
                 serde_json::from_slice(&body).map_err(CodexClientError::RequestBodyEncode)?;
-            let original = value.clone();
-            self.apply_privacy(&mut value, &mut headers)?;
-            if value == original {
-                body
+            let mut restore = None;
+            self.apply_privacy(&mut value, &mut headers, Some(&mut restore))?;
+            if let Some(restore) = restore {
+                let edited =
+                    serde_json::to_vec(&value).map_err(CodexClientError::RequestBodyEncode)?;
+                restore(&mut value);
+                // 多步改写可能互相抵消，保留未变化的原始空白及重复字段
+                if matches_encoded_json(&value, &edited) {
+                    body
+                } else {
+                    Bytes::from(edited)
+                }
             } else {
-                bytes::Bytes::from(
-                    serde_json::to_vec(&value).map_err(CodexClientError::RequestBodyEncode)?,
-                )
+                body
             }
         } else {
             body
@@ -200,4 +206,66 @@ impl CodexBackendClient {
             transport_metrics,
         })
     }
+}
+
+/// 对照已编码的结果，不为原始图片或媒体请求再分配一份完整正文
+fn matches_encoded_json(original: &serde_json::Value, encoded: &[u8]) -> bool {
+    struct Compare<'a>(&'a [u8]);
+    impl std::io::Write for Compare<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .strip_prefix(bytes)
+                .ok_or_else(|| std::io::Error::other("JSON differs"))?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Compare<'_> {
+        fn consume(&mut self, byte: u8) -> bool {
+            let Some(rest) = self.0.strip_prefix(&[byte]) else {
+                return false;
+            };
+            self.0 = rest;
+            true
+        }
+
+        // 输入只来自上面的 to_vec，对象键唯一且没有空白。按编码顺序查原值，
+        // 允许多步改写只改变键顺序，图片等字符串则直接逐段比较编码结果
+        fn matches(&mut self, value: &serde_json::Value) -> bool {
+            match value {
+                serde_json::Value::Object(fields) => {
+                    self.consume(b'{')
+                        && (0..fields.len()).all(|index| {
+                            if index > 0 && !self.consume(b',') {
+                                return false;
+                            }
+                            let mut keys =
+                                serde_json::Deserializer::from_slice(self.0).into_iter::<String>();
+                            let Some(Ok(key)) = keys.next() else {
+                                return false;
+                            };
+                            self.0 = &self.0[keys.byte_offset()..];
+                            self.consume(b':')
+                                && fields.get(&key).is_some_and(|field| self.matches(field))
+                        })
+                        && self.consume(b'}')
+                }
+                serde_json::Value::Array(items) => {
+                    self.consume(b'[')
+                        && items.iter().enumerate().all(|(index, item)| {
+                            (index == 0 || self.consume(b',')) && self.matches(item)
+                        })
+                        && self.consume(b']')
+                }
+                _ => serde_json::to_writer(self, value).is_ok(),
+            }
+        }
+    }
+
+    let mut writer = Compare(encoded);
+    writer.matches(original) && writer.0.is_empty()
 }

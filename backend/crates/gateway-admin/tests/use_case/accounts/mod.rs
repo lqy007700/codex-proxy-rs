@@ -33,8 +33,9 @@ use gateway_admin::{
         accounts::{
             AccountConnectionTestEvent, AccountListQuery, AccountPage, AccountPageItem,
             AccountRecord, AccountRuntimeSnapshot, AccountSummary, AccountUpdateResult,
-            AccountUsage, AccountUsageWindowQuery, AccountUsageWindowResult, AccountsUpdateResult,
-            BatchUpdateAccounts, DeleteAccounts, UpdateAccount,
+            AccountUsage, AccountUsageWindowBasis, AccountUsageWindowQuery,
+            AccountUsageWindowResult, AccountsUpdateResult, BatchUpdateAccounts, DeleteAccounts,
+            UpdateAccount,
         },
         observability::TimeRange,
         provider_credentials::{
@@ -938,6 +939,7 @@ impl AccountStore for FakeAccountStore {
     async fn load_account_usage_by_windows(
         &self,
         windows: &[AccountUsageWindowQuery],
+        _: AccountUsageWindowBasis,
     ) -> AdminStoreResult<Vec<AccountUsageWindowResult>> {
         *self
             .quota_window_queries
@@ -2099,6 +2101,7 @@ async fn accounts_list_should_degrade_quota_failure_to_empty_window_without_drop
             local_usage: None,
             provider_data: None,
         }],
+        weekly_recovery_pending: false,
         limit_reached: false,
         provider_data: None,
     });
@@ -2229,6 +2232,7 @@ async fn accounts_list_should_not_derive_rate_limited_from_provider_quota_view()
             local_usage: None,
             provider_data: None,
         }],
+        weekly_recovery_pending: false,
         limit_reached: true,
         provider_data: None,
     });
@@ -2278,6 +2282,7 @@ async fn accounts_list_should_not_derive_exhaustion_from_provider_quota_view() {
             local_usage: None,
             provider_data: None,
         }],
+        weekly_recovery_pending: false,
         limit_reached: true,
         provider_data: None,
     });
@@ -2789,6 +2794,7 @@ async fn accounts_list_should_attach_local_usage_to_quota_windows() {
             local_usage: None,
             provider_data: None,
         }],
+        weekly_recovery_pending: false,
         limit_reached: false,
         provider_data: None,
     });
@@ -2966,6 +2972,7 @@ async fn accounts_list_should_not_attach_account_usage_to_model_specific_quota_w
                 provider_data: None,
             },
         ],
+        weekly_recovery_pending: false,
         limit_reached: false,
         provider_data: None,
     });
@@ -3227,6 +3234,7 @@ fn empty_quota() -> ProviderQuota {
         observed_at: None,
         refresh_token_expires_at: None,
         windows: Vec::new(),
+        weekly_recovery_pending: false,
         limit_reached: false,
         provider_data: None,
     }

@@ -60,6 +60,7 @@ pub(super) async fn reset_for_identity_replacement(
             retry_at: None,
             failures: 0,
             last_result: None,
+            weekly_recovery: None,
         },
     };
     sqlx::query("update provider_accounts set reset_credit_automation_json = $2, reset_credit_next_run_at = $3 where id = $1")

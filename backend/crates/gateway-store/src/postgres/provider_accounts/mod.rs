@@ -12,9 +12,9 @@ use gateway_admin::{
             AccountGroupFilter, AccountImportSettings, AccountListQuery as AdminAccountListQuery,
             AccountPage, AccountPageItem, AccountRecord, AccountSort as AdminAccountSort,
             AccountSortField as AdminAccountSortField, AccountSummary, AccountUpdateResult,
-            AccountUsage, AccountUsageWindowQuery, AccountUsageWindowResult, AccountsUpdateResult,
-            BatchUpdateAccounts, DeleteAccounts, SortDirection as AdminSortDirection,
-            UpdateAccount,
+            AccountUsage, AccountUsageWindowBasis, AccountUsageWindowQuery,
+            AccountUsageWindowResult, AccountsUpdateResult, BatchUpdateAccounts, DeleteAccounts,
+            SortDirection as AdminSortDirection, UpdateAccount,
         },
         observability::TimeRange,
         provider_credentials::{

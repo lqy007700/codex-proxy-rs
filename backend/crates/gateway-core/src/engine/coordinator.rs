@@ -443,6 +443,7 @@ where
             finalized_at: None,
             image_generation_requested,
             last_retryable_failure: None,
+            account_pool_quota_resets: Vec::new(),
             last_retryable_failure_events: Vec::new(),
             last_observed_provider: None,
             pending_terminal_failure: None,
@@ -522,9 +523,18 @@ struct PendingAttemptRetry {
     account: Option<crate::account::ProviderAccountId>,
     transport: AttemptTransport,
     delay: Duration,
+    delay_started_at: Option<Instant>,
     transport_recovery: bool,
     request_recovery: bool,
     reserve_connection_rotation: bool,
+}
+
+impl PendingAttemptRetry {
+    // 只有真正开始等待才计时，读取被中断后只等待剩余时间
+    fn remaining_delay(&mut self) -> Duration {
+        let started = self.delay_started_at.get_or_insert_with(Instant::now);
+        self.delay.saturating_sub(started.elapsed())
+    }
 }
 
 /// API 可逐事件消费的 Core 执行会话
@@ -629,6 +639,7 @@ pub struct ResponseExecutionSession<S: ?Sized> {
     image_generation_requested: bool,
     /// 最近一次为无感恢复而被丢弃的原始上游错误；只在后续空选路时成为终态
     last_retryable_failure: Option<ProviderError>,
+    account_pool_quota_resets: Vec<SystemTime>,
     /// 与 `last_retryable_failure` 同属一个 attempt 的原始失败批次
     last_retryable_failure_events: Vec<ProviderEvent>,
     last_observed_provider: Option<crate::identity::ProviderKind>,
@@ -1105,7 +1116,7 @@ where
     }
 
     async fn prepare_attempt(&mut self) -> Result<Option<PullOutcome>, EngineError> {
-        let pending_retry = self.pending_retry.take();
+        let pending_retry = &self.pending_retry;
         let is_transport_recovery = pending_retry
             .as_ref()
             .is_some_and(|retry| retry.transport_recovery);
@@ -1124,16 +1135,18 @@ where
         {
             return Err(EngineError::EmptyRoutingPlan);
         }
-        if let Some(recovery) = pending_retry.as_ref()
-            && !recovery.delay.is_zero()
-        {
+        let remaining_delay = self
+            .pending_retry
+            .as_mut()
+            .map_or(Duration::ZERO, PendingAttemptRetry::remaining_delay);
+        if !remaining_delay.is_zero() {
             let deadline = self
                 .connection_budget
                 .startup_remaining()
                 .map_or(self.deadline, |remaining| {
                     self.deadline.min(SystemTime::now() + remaining)
                 });
-            match poll_retry_delay(recovery.delay, self.cancellation.clone(), deadline).await {
+            match poll_retry_delay(remaining_delay, self.cancellation.clone(), deadline).await {
                 RetryDelayBoundary::Elapsed => {}
                 RetryDelayBoundary::Cancelled => {
                     self.finish_interruption(&EngineError::Cancelled).await?;
@@ -1217,10 +1230,9 @@ where
             .checked_add(1)
             .and_then(NonZeroU32::new)
             .ok_or(EngineError::EmptyRoutingPlan)?;
-        // 请求局部恢复钉选在此被一次性消费，只绑定本次 replay attempt；
-        // 外部 required_account 每次 attempt 都重新生效
-        let (pinned_account, attempt_transport) = if let Some(recovery) = pending_retry {
-            (recovery.account, recovery.transport)
+        // 等 Provider 准备完成再消费恢复约束，避免下游打断读取时丢失绑定和传输策略
+        let (pinned_account, attempt_transport) = if let Some(recovery) = &self.pending_retry {
+            (recovery.account.clone(), recovery.transport)
         } else {
             match &self.account_selection {
                 AccountSelection::Diagnostic(target) => {
@@ -1228,7 +1240,7 @@ where
                 }
                 AccountSelection::Scheduled(_) => (
                     self.recovery_account
-                        .take()
+                        .clone()
                         .or_else(|| self.account_selection.required_account().cloned()),
                     self.connection_rotation
                         .as_ref()
@@ -1371,6 +1383,8 @@ where
             self.deadline,
         )
         .await;
+        self.pending_retry = None;
+        self.recovery_account = None;
         let stream = match provider_boundary {
             ProviderBoundary::Cancelled => {
                 self.finish_interruption(&EngineError::Cancelled).await?;
@@ -1404,6 +1418,10 @@ where
                         } else {
                             self.last_retryable_failure = Some(original);
                         }
+                    }
+                    let pool_quota_exhausted = error.account_pool_quota_exhaustion();
+                    if let Some(at) = pool_quota_exhausted.and_then(|quota| quota.reset_at) {
+                        self.account_pool_quota_resets.push(at);
                     }
                     let target_admitted = self.newapi_token_target_admitted();
                     let connection_fallback = !target_admitted
@@ -1608,6 +1626,17 @@ where
                     ) && error.send_state() == UpstreamSendState::NotSent)
                     {
                         self.record_provider_failure(candidate.provider().clone());
+                    }
+                    if pool_quota_exhausted.is_some() {
+                        // 前一候选的额度可能已重置，以交付时仍有效的最早提示为准
+                        let now = SystemTime::now();
+                        let reset_at = self
+                            .account_pool_quota_resets
+                            .iter()
+                            .copied()
+                            .filter(|at| *at > now)
+                            .min();
+                        error = error.with_account_pool_quota_exhaustion(reset_at);
                     }
                     self.finish_provider_error(&error).await?;
                     return Err(provider_engine_error(error));
@@ -2458,6 +2487,7 @@ where
                         current.transport
                     },
                     delay: Duration::ZERO,
+                    delay_started_at: None,
                     transport_recovery: false,
                     request_recovery: true,
                     reserve_connection_rotation: false,
@@ -2474,6 +2504,7 @@ where
                     account: Some(current.metadata.provider_account_id().clone()),
                     transport: current.transport,
                     delay,
+                    delay_started_at: None,
                     request_recovery: false,
                     transport_recovery: false,
                     reserve_connection_rotation: false,
@@ -2483,6 +2514,7 @@ where
                     account: Some(current.metadata.provider_account_id().clone()),
                     transport,
                     delay,
+                    delay_started_at: None,
                     request_recovery: false,
                     transport_recovery: true,
                     reserve_connection_rotation,
@@ -2499,6 +2531,7 @@ where
                     account: Some(account),
                     transport,
                     delay,
+                    delay_started_at: None,
                     request_recovery: false,
                     transport_recovery: true,
                     reserve_connection_rotation: false,
@@ -2521,6 +2554,7 @@ where
                         account: None,
                         transport: AttemptTransport::Default,
                         delay,
+                        delay_started_at: None,
                         request_recovery: false,
                         transport_recovery: false,
                         reserve_connection_rotation: false,

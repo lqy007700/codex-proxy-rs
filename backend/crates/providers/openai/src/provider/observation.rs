@@ -892,15 +892,16 @@ fn selection_failure(error: &CredentialSelectionError) -> ProviderError {
             ProviderErrorKind::NoEligibleAccount,
             UpstreamSendState::NotSent,
         ),
-        CredentialSelectionError::QuotaExhausted => provider_error(
+        CredentialSelectionError::QuotaExhausted { reset_at } => provider_error(
             ProviderErrorKind::QuotaExhausted,
             UpstreamSendState::NotSent,
         )
         .with_client_visible_upstream_error(ClientVisibleUpstreamError::new(
-            "All eligible accounts have exhausted their quota.",
+            "The usage limit has been reached.",
             Some("usage_limit_reached".to_owned()),
             Some("usage_limit_reached".to_owned()),
-        )),
+        ))
+        .with_account_pool_quota_exhaustion(*reset_at),
         CredentialSelectionError::AccountSnapshotChanged => provider_error(
             ProviderErrorKind::ProviderInfrastructureUnavailable,
             UpstreamSendState::NotSent,

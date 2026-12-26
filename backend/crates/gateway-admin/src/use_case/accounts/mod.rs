@@ -24,8 +24,8 @@ use crate::{
         accounts::{
             AccountConnectionTestEvent, AccountConnectionTestEventStream, AccountListQuery,
             AccountModelTest, AccountModelTestDetail, AccountModelTestKind, AccountPageItem,
-            AccountUpdateResult, AccountUsage, AccountUsageWindowQuery, AccountsUpdateResult,
-            BatchUpdateAccounts, UpdateAccount,
+            AccountUpdateResult, AccountUsage, AccountUsageWindowBasis, AccountUsageWindowQuery,
+            AccountsUpdateResult, BatchUpdateAccounts, UpdateAccount,
         },
         observability::TimeRange,
         provider_credentials::{
@@ -392,7 +392,7 @@ impl DefaultAccountsService {
         }
         let usage_by_window = self
             .accounts
-            .load_account_usage_by_windows(&windows)
+            .load_account_usage_by_windows(&windows, AccountUsageWindowBasis::CompletedAt)
             .await
             .map_err(|error| map_store_error(error, "quota window usage"))?
             .into_iter()
@@ -437,7 +437,7 @@ impl DefaultAccountsService {
         }
         usage.extend(
             self.accounts
-                .load_account_usage_by_windows(&windows)
+                .load_account_usage_by_windows(&windows, AccountUsageWindowBasis::StartedAt)
                 .await
                 .map_err(|error| map_store_error(error, "API Key account usage"))?
                 .into_iter()

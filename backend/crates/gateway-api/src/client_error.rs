@@ -140,25 +140,41 @@ pub fn gateway_error_response(error: &GatewayError) -> Response {
         body["error"]["current_version"] = json!(rejection.current);
         body["error"]["min_version"] = json!(rejection.minimum);
     }
+    let retry_after = apply_quota_retry_advice(error, &mut body["error"])
+        .or_else(|| error.retry_after().map(retry_after_seconds));
     let mut response = (status, Json(body)).into_response();
     response.extensions_mut().insert(error.clone());
     if let Some(code) = error.client_access_code() {
         response.extensions_mut().insert(AccessRejection(code));
     }
-    if let Some(delay) = error.retry_after()
-        && let Ok(value) = HeaderValue::from_str(
-            &delay
-                .as_secs()
-                .saturating_add(u64::from(delay.subsec_nanos() > 0))
-                .max(1)
-                .to_string(),
-        )
-    {
+    if let Some(seconds) = retry_after {
         response
             .headers_mut()
-            .insert(axum::http::header::RETRY_AFTER, value);
+            .insert(axum::http::header::RETRY_AFTER, HeaderValue::from(seconds));
     }
     response
+}
+
+/// HTTP 和 WS 共用绝对重置时间及向上取整的剩余秒数
+pub(crate) fn apply_quota_retry_advice(error: &GatewayError, detail: &mut Value) -> Option<u64> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let at = error.quota_reset_at()?;
+    let delay = at.duration_since(SystemTime::now()).ok()?;
+    if delay.is_zero() {
+        return None;
+    }
+    let seconds = retry_after_seconds(delay);
+    detail["resets_at"] = at.duration_since(UNIX_EPOCH).ok()?.as_secs().into();
+    detail["resets_in_seconds"] = seconds.into();
+    Some(seconds)
+}
+
+fn retry_after_seconds(delay: std::time::Duration) -> u64 {
+    delay
+        .as_secs()
+        .saturating_add(u64::from(delay.subsec_nanos() > 0))
+        .max(1)
 }
 
 /// Gateway 错误稳定映射，供 HTTP、SSE 和 WebSocket 共用

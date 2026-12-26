@@ -59,7 +59,10 @@ async fn quota_windows_reconcile_moved_requests_and_pending_deletions_without_wa
         },
     ];
     let store = admin_account_store(&database.pool);
-    let before = store.load_account_usage_by_windows(&windows).await.unwrap();
+    let before = store
+        .load_account_usage_by_windows(&windows, AccountUsageWindowBasis::CompletedAt)
+        .await
+        .unwrap();
     let initial = before.iter().find(|usage| usage.key == "old").unwrap();
     assert_eq!(initial.usage.total_tokens, Some(34));
     assert_eq!(initial.usage.cached_input_tokens, None);
@@ -86,7 +89,10 @@ async fn quota_windows_reconcile_moved_requests_and_pending_deletions_without_wa
 
     sqlx::query("update model_requests set provider_account_ref='acct_usage_after',upstream_model_id='new-model',total_tokens=null,input_tokens=7,output_tokens=8,cached_input_tokens=0,cost_amount=4.75,started_at=$1,completed_at=$1+interval '1 minute',downstream_committed_at=$1+interval '1 minute',recovery_lease_expires_at=$1+interval '2 minutes' where id='usage_moves'")
         .bind(start+TimeDelta::minutes(70)).execute(&database.pool).await.unwrap();
-    let changed = store.load_account_usage_by_windows(&windows).await.unwrap();
+    let changed = store
+        .load_account_usage_by_windows(&windows, AccountUsageWindowBasis::CompletedAt)
+        .await
+        .unwrap();
     let old = changed.iter().find(|usage| usage.key == "old").unwrap();
     let new = changed.iter().find(|usage| usage.key == "new").unwrap();
     assert_eq!(old.usage.request_count, 1);
@@ -135,7 +141,7 @@ async fn quota_windows_reconcile_moved_requests_and_pending_deletions_without_wa
     }
 
     // 独立源表真值不经过同一汇总代码，防止仅比较两个相同错误的读取分支
-    let truth:(i64,i64,String)=sqlx::query_as("select count(*)::bigint,sum(coalesce(total_tokens,input_tokens+output_tokens))::bigint,sum(cost_amount)::text from model_requests where provider_account_ref='acct_usage_after' and started_at >= $1 and started_at < $2")
+    let truth:(i64,i64,String)=sqlx::query_as("select count(*)::bigint,sum(coalesce(total_tokens,input_tokens+output_tokens))::bigint,sum(cost_amount)::text from model_requests where provider_account_ref='acct_usage_after' and completed_at >= $1 and completed_at < $2")
         .bind(windows[1].range.start).bind(windows[1].range.end).fetch_one(&database.pool).await.unwrap();
     assert_eq!(truth.0, new.usage.request_count as i64);
     assert_eq!(truth.1, new.usage.total_tokens.unwrap() as i64);
@@ -147,7 +153,10 @@ async fn quota_windows_reconcile_moved_requests_and_pending_deletions_without_wa
         .execute(&database.pool)
         .await
         .unwrap();
-    let deleted = store.load_account_usage_by_windows(&windows).await.unwrap();
+    let deleted = store
+        .load_account_usage_by_windows(&windows, AccountUsageWindowBasis::CompletedAt)
+        .await
+        .unwrap();
     let old = deleted.iter().find(|usage| usage.key == "old").unwrap();
     assert_eq!(old.usage.request_count, 0);
     assert_eq!(old.usage.last_used_at, None);
@@ -231,7 +240,10 @@ async fn model_success_rates_preserve_usage_across_source_summary_and_pending_re
         },
     ];
     let store = admin_account_store(&database.pool);
-    let source = store.load_account_usage_by_windows(&windows).await.unwrap();
+    let source = store
+        .load_account_usage_by_windows(&windows, AccountUsageWindowBasis::CompletedAt)
+        .await
+        .unwrap();
     for result in &source {
         let usage = &result.usage;
         assert_eq!((usage.request_count, usage.total_tokens), (2, Some(22)));
@@ -283,7 +295,10 @@ async fn model_success_rates_preserve_usage_across_source_summary_and_pending_re
     }
 
     assert_eq!(
-        store.load_account_usage_by_windows(&windows).await.unwrap(),
+        store
+            .load_account_usage_by_windows(&windows, AccountUsageWindowBasis::CompletedAt)
+            .await
+            .unwrap(),
         source
     );
     let rolling = store
@@ -308,7 +323,10 @@ async fn model_success_rates_preserve_usage_across_source_summary_and_pending_re
         .execute(&database.pool)
         .await
         .unwrap();
-    let cleaned = store.load_account_usage_by_windows(&windows).await.unwrap();
+    let cleaned = store
+        .load_account_usage_by_windows(&windows, AccountUsageWindowBasis::CompletedAt)
+        .await
+        .unwrap();
     let rolling = store
         .load_account_usage(windows[0].range, &["acct_health".to_owned()])
         .await
@@ -336,7 +354,10 @@ async fn model_success_rates_preserve_usage_across_source_summary_and_pending_re
     // 旧事实仍为取消 499，新源版本改为 200；撤销必须与已过滤桶及新 MetricState 相同口径
     sqlx::query("update model_requests set client_status_code=200 where id in ('health_cancelled','health_only_cancelled')")
         .execute(&database.pool).await.unwrap();
-    let pending = store.load_account_usage_by_windows(&windows).await.unwrap();
+    let pending = store
+        .load_account_usage_by_windows(&windows, AccountUsageWindowBasis::CompletedAt)
+        .await
+        .unwrap();
     for result in &pending {
         assert_eq!(
             (result.usage.request_count, result.usage.total_tokens),
@@ -363,7 +384,10 @@ async fn model_success_rates_preserve_usage_across_source_summary_and_pending_re
     }
     drain_analytics(&database.pool).await;
     assert_eq!(
-        store.load_account_usage_by_windows(&windows).await.unwrap(),
+        store
+            .load_account_usage_by_windows(&windows, AccountUsageWindowBasis::CompletedAt)
+            .await
+            .unwrap(),
         pending
     );
     database.close().await;
@@ -406,7 +430,7 @@ async fn quota_window_filters_usage_by_upstream_model() {
         },
     };
     let usage = admin_account_store(&database.pool)
-        .load_account_usage_by_windows(&[window])
+        .load_account_usage_by_windows(&[window], AccountUsageWindowBasis::CompletedAt)
         .await
         .unwrap();
     assert_eq!(usage[0].usage.request_count, 1);

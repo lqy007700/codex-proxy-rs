@@ -111,9 +111,12 @@ pub struct PrivacyRuleOutcome {
     pub reason: Option<String>,
 }
 
-/// 已编译策略随快照冻结，调用方提供独立的本次出站副本
+/// 出站序列化结束后由调用方恢复临时借用的正文，闭包持有本次改写的原值
+pub type PrivacyBodyRestore = Box<dyn FnOnce(&mut Value) + Send + Sync>;
+
+/// 已编译策略随快照冻结
 pub trait CompiledPrivacyPolicy: fmt::Debug + Send + Sync {
-    /// 只有能确认规则不会改写指定顶层字段时，出站编码才可临时借用这些字段
+    /// 策略是否可能改写指定的顶层字段
     fn may_modify_fields(&self, _fields: &[&str]) -> bool {
         true
     }
@@ -128,6 +131,21 @@ pub trait CompiledPrivacyPolicy: fmt::Debug + Send + Sync {
         false
     }
 
+    /// 临时借用请求正文时，即使后续规则拒绝请求，也必须能还原已提交的改写
+    fn apply_projected(
+        &self,
+        body: &mut Value,
+        headers: &mut http::HeaderMap,
+        session_scope: Option<&str>,
+        cancelled: &dyn Fn() -> bool,
+        restore: &mut Option<PrivacyBodyRestore>,
+    ) -> Result<Vec<PrivacyRuleOutcome>, PrivacyError> {
+        let original = body.clone();
+        *restore = Some(Box::new(move |body| *body = original));
+        self.apply(body, headers, &mut None, session_scope, cancelled)
+    }
+
+    /// 会话作用域由调用方冻结，不能从已改写的出站身份重新派生
     fn apply(
         &self,
         body: &mut Value,

@@ -28,6 +28,7 @@ fn plan(expires_at: chrono::DateTime<Utc>) -> ResetCreditAutomation {
             retry_at: None,
             failures: 0,
             last_result: None,
+            weekly_recovery: None,
         },
     }
 }
@@ -555,6 +556,103 @@ fn advance_retry(store: &FakeAccountStore) {
         .unwrap()
         .state
         .retry_at = Some(Utc::now() - TimeDelta::seconds(1));
+}
+
+#[tokio::test]
+async fn automation_rechecks_weekly_quota_after_last_card_across_restart() {
+    let provider = FakeProviderAdmin::new("openai", events());
+    let store = FakeAccountStore::new("openai", events());
+    schedule_due_credit(&provider, &store);
+    *provider.quota_failure.lock().unwrap() = Some(ProviderAdminErrorKind::Unavailable);
+    let id = ProviderAccountId::new("acct_test").unwrap();
+    let services = threshold_services(provider.clone(), store.clone(), None).await;
+    services
+        .accounts()
+        .reconcile_reset_credit_automation(id.clone())
+        .await
+        .unwrap();
+    let saved = || store.automations.lock().unwrap()["acct_test"].clone();
+    let waiting = saved();
+    let recovery = waiting.state.weekly_recovery.unwrap();
+    assert!(waiting.state.credits.is_empty());
+    assert!(waiting.state.pending.is_none());
+    assert_eq!(waiting.state.last_result.as_deref(), Some("reset"));
+    assert_eq!(
+        waiting.next_run_at,
+        recovery.confirmed_at + TimeDelta::seconds(10)
+    );
+
+    let restarted = threshold_services(provider.clone(), store.clone(), None).await;
+    let accounts = restarted.accounts();
+    // 用卡前的缓存即使显示有余额也不能作为恢复证据
+    provider.set_quota(ProviderQuota {
+        observed_at: Some(recovery.confirmed_at),
+        ..weekly_quota(18.0)
+    });
+    accounts
+        .reconcile_reset_credit_automation(id.clone())
+        .await
+        .unwrap();
+    assert_eq!(saved().next_run_at, waiting.next_run_at);
+
+    for (elapsed, used, pending, next) in [
+        (11, 100.0, true, Some(30)),
+        (31, 18.0, true, Some(60)),
+        (61, 18.0, false, Some(120)),
+        (121, 18.0, true, Some(421)),
+        (422, 18.0, false, None),
+    ] {
+        let now = Utc::now();
+        let confirmed_at = now - TimeDelta::seconds(elapsed);
+        {
+            let mut plans = store.automations.lock().unwrap();
+            let record = plans.get_mut("acct_test").unwrap();
+            let recovery = record.state.weekly_recovery.as_mut().unwrap();
+            recovery.confirmed_at = confirmed_at;
+            recovery.next_check_at = now - TimeDelta::seconds(1);
+        }
+        provider.set_quota(ProviderQuota {
+            observed_at: Some(now),
+            weekly_recovery_pending: pending,
+            // 周额度恢复后，短窗口仍可能让账号显示耗尽
+            limit_reached: true,
+            ..weekly_quota(used)
+        });
+        if elapsed == 61 {
+            *provider.quota_failure.lock().unwrap() = Some(ProviderAdminErrorKind::Unavailable);
+        }
+        accounts
+            .reconcile_reset_credit_automation(id.clone())
+            .await
+            .unwrap();
+        let record = saved();
+        assert_eq!(record.state.last_result.as_deref(), Some("reset"));
+        if let Some(next) = next {
+            let target = confirmed_at + TimeDelta::seconds(next);
+            if elapsed < 120 {
+                assert_eq!(record.next_run_at, target);
+            } else {
+                assert!(record.next_run_at >= target);
+                assert!(record.next_run_at <= Utc::now() + TimeDelta::minutes(5));
+            }
+            assert_eq!(
+                record.state.weekly_recovery.unwrap().next_check_at,
+                record.next_run_at
+            );
+        } else {
+            assert!(record.state.weekly_recovery.is_none());
+            assert_eq!(record.next_run_at, record.state.next_discovery_at);
+        }
+    }
+    assert_eq!(provider.reset_credit_commands().len(), 1);
+    assert_eq!(
+        provider
+            .quota_requests()
+            .iter()
+            .map(|request| request.refresh)
+            .collect::<Vec<_>>(),
+        [true, false, true, true, true, true, true]
+    );
 }
 
 #[tokio::test]

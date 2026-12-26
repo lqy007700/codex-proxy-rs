@@ -356,6 +356,7 @@ async fn reset_credit_automation_persists_pending_checks_cas_and_follows_account
             retry_at: Some(now + TimeDelta::seconds(30)),
             failures: 1,
             last_result: Some("pending".into()),
+            weekly_recovery: None,
         },
     };
     let context = MutationContext {

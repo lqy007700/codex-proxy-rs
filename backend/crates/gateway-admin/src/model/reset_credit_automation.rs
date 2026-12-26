@@ -16,6 +16,12 @@ pub struct PendingResetCredit {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResetCreditWeeklyRecovery {
+    pub confirmed_at: DateTime<Utc>,
+    pub next_check_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResetCreditAutomationState {
     pub next_discovery_at: DateTime<Utc>,
     pub credits: Vec<PlannedResetCredit>,
@@ -23,6 +29,8 @@ pub struct ResetCreditAutomationState {
     pub retry_at: Option<DateTime<Utc>>,
     pub failures: u32,
     pub last_result: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weekly_recovery: Option<ResetCreditWeeklyRecovery>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

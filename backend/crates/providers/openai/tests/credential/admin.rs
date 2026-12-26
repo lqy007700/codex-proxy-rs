@@ -9,9 +9,10 @@ use std::{
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{TimeZone as _, Utc};
+use gateway_core::account::ProviderAccountStore as _;
 use provider_openai::credential::token_client::{
-    OpenAiTokenClient, PersonalAccessTokenError, RefreshFailure, TokenClientConfig, TokenPair,
-    TokenRefresher, openai_token_client,
+    OpenAiTokenClient, PersonalAccessTokenError, RefreshFailure, RefreshReason, TokenClientConfig,
+    TokenPair, TokenRefresher, openai_token_client,
 };
 use provider_openai::credential::{CodexCredentialAdminService, CodexCredentialCodec};
 use secrecy::ExposeSecret as _;
@@ -20,7 +21,7 @@ use wiremock::{
     matchers::{header, method, path},
 };
 
-use crate::support::{TestLeaseCoordinator, runtime_policy};
+use crate::support::{MemoryAccountStore, TestLeaseCoordinator, runtime_policy};
 
 struct UnusedRefresher;
 
@@ -146,15 +147,24 @@ async fn sub2api_invalid_proxy_bindings_are_rejected_before_any_token_refresh() 
 
 #[async_trait]
 impl TokenRefresher for UnusedRefresher {
-    async fn refresh(&self, _refresh_token: &str) -> Result<TokenPair, RefreshFailure> {
+    async fn refresh(
+        &self,
+        _refresh_token: &str,
+        _: RefreshReason,
+    ) -> Result<TokenPair, RefreshFailure> {
         panic!("a direct access-token import must not refresh its refresh token")
     }
 }
 
 #[async_trait]
 impl TokenRefresher for SuccessfulImportRefresher {
-    async fn refresh(&self, refresh_token: &str) -> Result<TokenPair, RefreshFailure> {
+    async fn refresh(
+        &self,
+        refresh_token: &str,
+        reason: RefreshReason,
+    ) -> Result<TokenPair, RefreshFailure> {
         assert_eq!(refresh_token, "rt-only");
+        assert_eq!(reason, RefreshReason::Forced);
         Ok(TokenPair {
             access_token: Some(test_jwt(serde_json::json!({
                 "https://api.openai.com/auth": {"chatgpt_user_id": "refreshed-user"}
@@ -389,6 +399,7 @@ fn pat_service(server: &MockServer) -> CodexCredentialAdminService {
             token_endpoint: format!("{}/oauth/token", server.uri()),
         },
         provider_openai::transport::profile::CodexWireProfileState::new(Default::default()),
+        runtime_policy(),
     )
     .expect("auth client");
     CodexCredentialAdminService::new(
@@ -413,11 +424,13 @@ fn pat_identity() -> serde_json::Value {
 #[tokio::test]
 async fn pat_import_verifies_identity_and_becomes_schedulable_without_oauth_refresh_fields() {
     let server = MockServer::start().await;
+    let mut verified_identity = pat_identity();
+    verified_identity["chatgpt_account_is_fedramp"] = serde_json::json!(true);
     Mock::given(method("GET"))
         .and(path("/api/accounts/v1/user-auth-credential/whoami"))
         .and(header("authorization", "Bearer at-test-token"))
-        .and(header("accept", "application/json"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(pat_identity()))
+        .and(header("accept", "*/*"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(verified_identity))
         .expect(1)
         .mount(&server)
         .await;
@@ -441,7 +454,7 @@ async fn pat_import_verifies_identity_and_becomes_schedulable_without_oauth_refr
         )
         .await
         .expect("PAT import without a document user ID");
-    let prepared = &prepared.accounts()[0];
+    let prepared = prepared.into_accounts().pop().expect("one PAT account");
     let account = &prepared.account;
     assert_eq!(account.upstream_user_id(), Some("pat-user"));
     assert_eq!(account.upstream_account_id(), Some("pat-workspace"));
@@ -465,6 +478,7 @@ async fn pat_import_verifies_identity_and_becomes_schedulable_without_oauth_refr
         .oauth()
         .expect("shared Bearer transport");
     assert_eq!(secret.access_token.expose_secret(), "at-test-token");
+    assert!(secret.pat_fedramp);
     assert!(secret.refresh_token.is_none());
     assert!(secret.id_token.is_none());
     let now = SystemTime::now();
@@ -479,6 +493,26 @@ async fn pat_import_verifies_identity_and_becomes_schedulable_without_oauth_refr
     let requests = server.received_requests().await.expect("requests");
     assert_eq!(requests[0].headers["originator"], "Codex Desktop");
     assert!(!requests[0].headers.contains_key("chatgpt-account-id"));
+
+    let store = Arc::new(MemoryAccountStore::default());
+    let account_id = account.id().as_str().to_owned();
+    store.create_account(prepared).await.unwrap();
+    let repository = store.repository();
+    for (token, expected_fedramp) in [("at-test-token", true), ("rotated-oauth-token", false)] {
+        let account = store.account(&account_id).unwrap();
+        let mut rotated = crate::support::secret(token);
+        rotated.refresh_token = None;
+        repository
+            .rotate_refreshed_oauth_secret(&account, rotated, None, None)
+            .await
+            .unwrap();
+        let account = store.account(&account_id).unwrap();
+        let runtime = repository.load_runtime_credential(&account).await.unwrap();
+        assert_eq!(
+            runtime.authentication.oauth().unwrap().pat_fedramp,
+            expected_fedramp
+        );
+    }
 }
 
 #[tokio::test]
@@ -504,6 +538,7 @@ async fn pat_import_times_out_without_falling_back_to_document_identity() {
             token_endpoint: format!("{}/oauth/token", server.uri()),
         },
         provider_openai::transport::profile::CodexWireProfileState::new(Default::default()),
+        runtime_policy(),
     );
     let service = CodexCredentialAdminService::new(
         Arc::new(UnusedRefresher),

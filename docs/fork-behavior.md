@@ -34,6 +34,8 @@ OpenAI 容量拒绝与可恢复服务故障使用 `RetryThenRotateAccountWithBud
 服务故障包括 HTTP `500` / `503`、无 HTTP 状态码的 `server_error` / `server_busy`，以及符合[通用 HTTP `400` 拒绝合同](api.md#容量拒绝与重试)的请求。
 Core 统一负责退避、阶段推进和安全重放，Provider 负责错误分类及重放资格，不将所有 `5xx` 一概换号
 
+中断读取后恢复同一请求时，[执行协调器](../backend/crates/gateway-core/src/engine/coordinator.rs)保留原账号约束、传输方式和剩余退避时间，不重置恢复预算。回归覆盖[重试准备与退避](../backend/crates/gateway-core/tests/engine/coordinator.rs)和[断连结算](../backend/crates/gateway-api/tests/openai/responses/http.rs)
+
 原生 TLS 握手期间的瞬时网络错误仅在 HTTP 请求尚未发送时进入建连恢复，沿用共享建连预算和原账号优先策略，见[恢复回归](../backend/crates/providers/openai/tests/provider/contract/recovery.rs)
 
 容量错误、普通服务错误和通用 HTTP `400` 拒绝共用请求预算，切换错误码、账号或传输方式不重新获得一份业务重试次数。
@@ -145,6 +147,7 @@ OpenAI 临时传输恢复状态按“账号 + 逻辑会话”隔离，同一个�
 | 职责 | 代码与回归入口 |
 | --- | --- |
 | 换号首帧、隐私与历史匹配 | [出站投影](../backend/crates/providers/openai/src/transport/client_stream.rs)、[隐私回归](../backend/crates/providers/openai/tests/provider/contract/privacy.rs)、[长字段摘要](../backend/crates/gateway-protocol/src/string_digests.rs) |
+| 分片上传与流式交付 | [上传与心跳](../backend/crates/providers/openai/tests/transport/websocket/fingerprint.rs)、[下游帧队列](../backend/crates/gateway-api/tests/openai/responses/websocket/connection/mod.rs)、[SSE 分帧](../backend/crates/gateway-protocol/tests/openai/sse.rs) |
 | 建连进度与回退 | [握手进度](../backend/crates/providers/openai/src/transport/websocket/progress.rs)、[延迟回归](../backend/crates/providers/openai/tests/transport/latency.rs) |
 | 状态隔离、有效期和代次 | [session_transport.rs](../backend/crates/providers/openai/src/session_transport.rs)、[Admin 测试](../backend/crates/providers/openai/tests/admin/mod.rs) |
 | 生成路径和失败反馈 | [execution.rs](../backend/crates/providers/openai/src/provider/execution.rs)、[failure.rs](../backend/crates/providers/openai/src/provider/failure.rs) |

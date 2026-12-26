@@ -18,8 +18,8 @@ use crate::model::{
     accounts::{
         AccountListQuery, AccountModelTest, AccountModelTestDetail, AccountModelTestOutcome,
         AccountPage, AccountPageItem, AccountRuntimeSnapshot, AccountUpdateResult, AccountUsage,
-        AccountUsageWindowQuery, AccountUsageWindowResult, AccountsUpdateResult,
-        BatchUpdateAccounts, DeleteAccounts, UpdateAccount,
+        AccountUsageWindowBasis, AccountUsageWindowQuery, AccountUsageWindowResult,
+        AccountsUpdateResult, BatchUpdateAccounts, DeleteAccounts, UpdateAccount,
     },
     auth::{AdminAuditEvent, AuthSession},
     client_keys::{
@@ -200,6 +200,7 @@ pub trait AccountStore:
     async fn load_account_usage_by_windows(
         &self,
         windows: &[AccountUsageWindowQuery],
+        basis: AccountUsageWindowBasis,
     ) -> AdminStoreResult<Vec<AccountUsageWindowResult>>;
 
     /// 从同一数据库语句取得截止快照的累计用量和有界历史观测

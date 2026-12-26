@@ -26,8 +26,9 @@ use gateway_admin::{
         },
         accounts::{
             AccountListQuery, AccountPage, AccountPageItem, AccountRuntimeSnapshot,
-            AccountUpdateResult, AccountUsage, AccountUsageWindowQuery, AccountUsageWindowResult,
-            AccountsUpdateResult, BatchUpdateAccounts, DeleteAccounts, UpdateAccount,
+            AccountUpdateResult, AccountUsage, AccountUsageWindowBasis, AccountUsageWindowQuery,
+            AccountUsageWindowResult, AccountsUpdateResult, BatchUpdateAccounts, DeleteAccounts,
+            UpdateAccount,
         },
         auth::{AdminAuditEvent, AuthSession},
         client_distribution::{
@@ -1294,6 +1295,7 @@ impl AccountStore for UnusedStore {
     async fn load_account_usage_by_windows(
         &self,
         windows: &[AccountUsageWindowQuery],
+        _: AccountUsageWindowBasis,
     ) -> AdminStoreResult<Vec<AccountUsageWindowResult>> {
         if self.account.lock().expect("account").is_some() {
             let usage = self.account_usage.lock().expect("account usage");
