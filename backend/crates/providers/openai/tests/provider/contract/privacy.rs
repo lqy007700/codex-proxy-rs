@@ -903,3 +903,28 @@ async fn switched_account_replays_history_and_continues_on_new_socket_under_work
         assert!(frame["input"].as_array().unwrap().len() > 1);
     }
 }
+
+#[tokio::test]
+async fn transcription_applies_header_privacy_without_decoding_audio_as_json() {
+    let store = Arc::new(MemoryAccountStore::default());
+    create_account(&store, "acct_provider_contract").await;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/transcribe"))
+        .and(header("authorization", "Bearer configured-synthetic-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"text":"ok"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut stream = provider_with_base_url(&store, server.uri())
+        .execute(
+            super::transcription::transcription(),
+            privacy_context(&outbound_policy(false), false),
+        )
+        .await
+        .unwrap();
+    while let Some(event) = stream.next().await {
+        event.unwrap();
+    }
+    super::transcription::assert_upload(&server.received_requests().await.unwrap()[0]);
+}

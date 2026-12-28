@@ -6,7 +6,6 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use url::Url;
 
 /// 复用上游会话与账号资料时绑定本地记录和真实 OAuth 身份，正常续期不改变归属
 pub(crate) fn oauth_identity_key(account: &gateway_core::account::ProviderAccount) -> String {
@@ -306,7 +305,7 @@ impl fmt::Debug for CodexCredentialPrincipal {
     }
 }
 
-/// 存在 `provider_credentials_json` 内的 Cookie
+/// 经 Provider 校验的 Cookie，按名称决定存储归属
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CodexCookie {
     pub name: String,
@@ -507,6 +506,20 @@ pub struct RuntimeCodexCookie {
     pub expires_at: Option<DateTime<Utc>>,
 }
 
+impl From<CodexCookie> for RuntimeCodexCookie {
+    fn from(cookie: CodexCookie) -> Self {
+        Self {
+            name: cookie.name,
+            value: SecretString::from(cookie.value),
+            domain: cookie.domain,
+            path: cookie.path,
+            host_only: cookie.host_only,
+            secure: cookie.secure,
+            expires_at: cookie.expires_at,
+        }
+    }
+}
+
 impl fmt::Debug for RuntimeCodexCookie {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -527,39 +540,4 @@ impl fmt::Debug for RuntimeCodexCookie {
 pub struct CodexCookieCaptureOutcome {
     pub credential_revision: Option<u64>,
     pub rejected: usize,
-}
-
-/// 单个已验证 Cookie 的 Provider JSON CAS 输入
-pub struct UpsertCodexCookie {
-    pub account_id: String,
-    pub expected_credential_revision: u64,
-    pub response_origin: Url,
-    pub domain_attribute: Option<String>,
-    pub name: String,
-    pub value: SecretString,
-    pub path: String,
-    pub secure: bool,
-    pub expires_at: Option<DateTime<Utc>>,
-    pub delete: bool,
-}
-
-impl fmt::Debug for UpsertCodexCookie {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("UpsertCodexCookie")
-            .field("account_id", &self.account_id)
-            .field(
-                "expected_credential_revision",
-                &self.expected_credential_revision,
-            )
-            .field("response_origin", &self.response_origin)
-            .field("domain_attribute", &self.domain_attribute)
-            .field("name", &self.name)
-            .field("value", &"<redacted>")
-            .field("path", &self.path)
-            .field("secure", &self.secure)
-            .field("expires_at", &self.expires_at)
-            .field("delete", &self.delete)
-            .finish()
-    }
 }

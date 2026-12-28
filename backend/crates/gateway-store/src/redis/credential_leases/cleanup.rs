@@ -64,18 +64,7 @@ impl SchedulingLeaseCleanup {
         let (guard, dropped) =
             oneshot::channel::<oneshot::Sender<Result<(), ProviderStoreError>>>();
         let stopping = self.0.stopping.clone();
-        let mut tasks = self
-            .0
-            .tasks
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        while let Some(result) = tasks.try_join_next() {
-            report_join(result);
-        }
-        // 释放任务自身持有监督状态，避免最后一个 guard 析构时 JoinSet 抢先中止释放
-        let cleanup = self.clone();
-        tasks.spawn(async move {
-            let _cleanup = cleanup;
+        self.spawn(async move {
             let acknowledgement = tokio::select! {
                 biased;
                 () = stopping.cancelled() => { cancellation.cancel(); None },
@@ -96,6 +85,23 @@ impl SchedulingLeaseCleanup {
             }
         });
         SchedulingLeaseGuard { release: guard }
+    }
+
+    pub(super) fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
+        let mut tasks = self
+            .0
+            .tasks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        while let Some(result) = tasks.try_join_next() {
+            report_join(result);
+        }
+        // 释放任务自身持有监督状态，避免最后一个 guard 析构时 JoinSet 抢先中止释放
+        let cleanup = self.clone();
+        tasks.spawn(async move {
+            let _cleanup = cleanup;
+            task.await;
+        });
     }
 
     pub(crate) fn stopping(&self) -> CancellationToken {

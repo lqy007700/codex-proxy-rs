@@ -26,6 +26,29 @@ fn reasoning_effort_should_observe_unsigned_numbers_without_changing_the_body() 
 }
 
 #[test]
+fn empty_update_clears_history_and_inheritance_without_hiding_compaction() {
+    for (first, last) in [
+        (" compaction_trigger ", "configuration_update"),
+        ("configuration_update", "compaction_trigger"),
+    ] {
+        let body = object(json!({
+            "reasoning":{"effort":"medium"},
+            "previous_response_id":"resp_previous",
+            "input":[
+                {"type":"configuration_update","reasoning":{"effort":"low"}},
+                {"type":first},
+                {"type":last}
+            ]
+        }));
+        let semantics =
+            codex_responses_request_semantics_with_turn_metadata(&body, None, Some("high"));
+        assert!(semantics.compact);
+        assert_eq!(semantics.reasoning_effort_override, None);
+        assert_eq!(semantics.reasoning_effort.as_deref(), Some("medium"));
+    }
+}
+
+#[test]
 fn reasoning_effort_should_follow_the_latest_configuration_update() {
     for (input, previous_id, inherited, expected) in [
         (json!([]), None, None, "medium"),

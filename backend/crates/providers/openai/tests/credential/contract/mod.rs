@@ -1,6 +1,7 @@
 //! OpenAI 凭据合同测试入口，以及凭据编码、持久化与选号约束测试
 
 mod capacity;
+mod cloudflare;
 mod cooldown_reads;
 mod scheduling_projection;
 mod token_count;
@@ -226,6 +227,7 @@ fn selector_with_runtime(
         codex_version: "0.144.0".to_owned(),
         desktop_version: "1.0.0".to_owned(),
         desktop_build: "1".to_owned(),
+        chromium_major: None,
         os_type: "linux".to_owned(),
         os_version: "6.8".to_owned(),
         arch: "x86_64".to_owned(),
@@ -1370,6 +1372,7 @@ fn credential_expired_failure_marks_unified_account_expired() {
         .expect("select account");
     block_on(selector.record_failure(
         lease.account(),
+        lease.cloudflare_cookies(),
         CodexAccountFailure::CredentialExpired,
         None,
     ))
@@ -1408,6 +1411,7 @@ fn credential_expired_failure_keeps_expired_oauth_for_bounded_refresh_recovery()
 
     block_on(selector.record_failure(
         &account,
+        None,
         CodexAccountFailure::CredentialExpired,
         Some("token_expired".to_owned()),
     ))
@@ -1451,6 +1455,7 @@ fn rate_limited_failure_records_runtime_cooldown_without_changing_persisted_fact
 
     block_on(selector.record_failure(
         lease.account(),
+        lease.cloudflare_cookies(),
         CodexAccountFailure::RateLimited {
             retry_after: Some(Duration::from_secs(30)),
         },
@@ -1482,6 +1487,7 @@ async fn usage_limit_exhaustion_marks_quota_exhausted_without_usage_probe() {
     selector
         .record_failure(
             &account,
+            None,
             CodexAccountFailure::UsageLimitExhausted {
                 reset_at: Some(SystemTime::now() + Duration::from_secs(30)),
                 window_minutes: None,
@@ -1510,6 +1516,7 @@ fn rate_limited_failure_does_not_downgrade_persisted_quota_exhaustion() {
 
     block_on(selector.record_failure(
         &account,
+        None,
         CodexAccountFailure::RateLimited {
             retry_after: Some(Duration::from_secs(30)),
         },
@@ -1543,6 +1550,7 @@ fn rate_limited_failure_does_not_consult_stale_quota_snapshot() {
 
     block_on(selector.record_failure(
         &account,
+        None,
         CodexAccountFailure::RateLimited {
             retry_after: Some(Duration::from_secs(30)),
         },
@@ -1577,6 +1585,7 @@ fn rate_limited_failure_does_not_overwrite_stale_authentication_state() {
 
     block_on(selector.record_failure(
         &current,
+        None,
         CodexAccountFailure::RateLimited {
             retry_after: Some(Duration::from_secs(30)),
         },
@@ -1654,6 +1663,7 @@ fn rate_limited_failures_for_distinct_accounts_do_not_conflict() {
         let (first_result, second_result) = futures::join!(
             selector.record_failure(
                 &first,
+                None,
                 CodexAccountFailure::RateLimited {
                     retry_after: Some(Duration::from_secs(30)),
                 },
@@ -1661,6 +1671,7 @@ fn rate_limited_failures_for_distinct_accounts_do_not_conflict() {
             ),
             selector.record_failure(
                 &second,
+                None,
                 CodexAccountFailure::RateLimited {
                     retry_after: Some(Duration::from_secs(30)),
                 },
@@ -1693,8 +1704,13 @@ fn native_continuation_surfaces_the_original_accounts_quota_status_to_the_coordi
     create_account(&store, "acct_fallback", "at-fallback");
     let strict_selector = selector(&store, Arc::new(TestLeaseCoordinator::default()));
     let original = store.account("acct_original").expect("original account");
-    block_on(strict_selector.record_failure(&original, CodexAccountFailure::QuotaExhausted, None))
-        .expect("mark original account exhausted");
+    block_on(strict_selector.record_failure(
+        &original,
+        None,
+        CodexAccountFailure::QuotaExhausted,
+        None,
+    ))
+    .expect("mark original account exhausted");
 
     let selector = selector_with_runtime(
         &store,
@@ -1836,6 +1852,7 @@ fn identity_verification_failure_isolates_only_selected_account() {
 
     block_on(selector.record_failure(
         lease.account(),
+        lease.cloudflare_cookies(),
         CodexAccountFailure::IdentityVerificationRequired,
         None,
     ))
@@ -1882,6 +1899,7 @@ fn cloudflare_challenge_does_not_change_persisted_account_facts() {
 
     block_on(selector.record_failure(
         lease.account(),
+        lease.cloudflare_cookies(),
         CodexAccountFailure::CloudflareChallenge { retry_after: None },
         None,
     ))
@@ -1922,6 +1940,7 @@ fn repeated_cloudflare_path_block_marks_only_the_affected_account_invalid() {
     for _ in 0..3 {
         block_on(selector.record_failure(
             lease.account(),
+            lease.cloudflare_cookies(),
             CodexAccountFailure::CloudflarePathBlocked,
             None,
         ))
@@ -1945,96 +1964,6 @@ fn repeated_cloudflare_path_block_marks_only_the_affected_account_invalid() {
 }
 
 #[test]
-fn cloudflare_challenge_expires_provider_owned_cookies_at_cooldown_boundary() {
-    let store = Arc::new(MemoryAccountStore::default());
-    create_account(&store, "acct_primary", "at-primary");
-    let selector = selector(&store, Arc::new(TestLeaseCoordinator::default()));
-    let required = ProviderAccountId::new("acct_primary").expect("account id");
-    let request_url =
-        Url::parse("https://chatgpt.com/backend-api/codex/responses").expect("request URL");
-    let first_attempt = attempt_with_required(BTreeSet::new(), Some(required.clone()));
-    let first = block_on(selector.select(&SelectCodexCredential {
-        upstream_model: "gpt-5.4",
-        request_url: &request_url,
-        attempt: &first_attempt,
-        session_affinity_key: None,
-    }))
-    .expect("select account");
-    block_on(selector.capture_response_cookies(
-        first.account(),
-        &request_url,
-        &["cf_clearance=old; Path=/; Domain=chatgpt.com; Secure; Max-Age=3600".to_owned()],
-    ))
-    .expect("capture cookie");
-
-    let second_attempt = attempt_with_required(BTreeSet::new(), Some(required));
-    let second = block_on(selector.select(&SelectCodexCredential {
-        upstream_model: "gpt-5.4",
-        request_url: &request_url,
-        attempt: &second_attempt,
-        session_affinity_key: None,
-    }))
-    .expect("select revised account");
-    block_on(selector.record_failure(
-        second.account(),
-        CodexAccountFailure::CloudflareChallenge { retry_after: None },
-        None,
-    ))
-    .expect("record challenge");
-
-    let account = store.account("acct_primary").expect("account");
-    let data = block_on(store.repository().load_complete_data(&account)).expect("credential data");
-    assert_eq!(data.cookies().len(), 1);
-    assert!(data.cookies()[0].expires_at.is_some_and(|expires_at| {
-        let expires_at = SystemTime::from(expires_at);
-        expires_at > SystemTime::now() && expires_at <= SystemTime::now() + Duration::from_secs(120)
-    }));
-}
-
-#[test]
-fn cloudflare_path_block_deletes_provider_owned_cookies() {
-    let store = Arc::new(MemoryAccountStore::default());
-    create_account(&store, "acct_primary", "at-primary");
-    let selector = selector(&store, Arc::new(TestLeaseCoordinator::default()));
-    let required = ProviderAccountId::new("acct_primary").expect("account id");
-    let request_url =
-        Url::parse("https://chatgpt.com/backend-api/codex/responses").expect("request URL");
-    let first_attempt = attempt_with_required(BTreeSet::new(), Some(required.clone()));
-    let first = block_on(selector.select(&SelectCodexCredential {
-        upstream_model: "gpt-5.4",
-        request_url: &request_url,
-        attempt: &first_attempt,
-        session_affinity_key: None,
-    }))
-    .expect("select account");
-    block_on(selector.capture_response_cookies(
-        first.account(),
-        &request_url,
-        &["__cf_bm=old; Path=/; Domain=chatgpt.com; Secure; Max-Age=3600".to_owned()],
-    ))
-    .expect("capture cookie");
-
-    let second_attempt = attempt_with_required(BTreeSet::new(), Some(required));
-    let second = block_on(selector.select(&SelectCodexCredential {
-        upstream_model: "gpt-5.4",
-        request_url: &request_url,
-        attempt: &second_attempt,
-        session_affinity_key: None,
-    }))
-    .expect("select revised account");
-    block_on(selector.record_failure(
-        second.account(),
-        CodexAccountFailure::CloudflarePathBlocked,
-        None,
-    ))
-    .expect("record path block");
-
-    let account = store.account("acct_primary").expect("account");
-    let data = block_on(store.repository().load_complete_data(&account)).expect("credential data");
-    assert!(data.cookies().is_empty());
-}
-
-#[test]
 fn stale_response_cookie_capture_reports_revision_conflict_and_preserves_newer_cookie() {
     let store = Arc::new(MemoryAccountStore::default());
     create_account(&store, "acct_primary", "at-primary");
@@ -2043,16 +1972,18 @@ fn stale_response_cookie_capture_reports_revision_conflict_and_preserves_newer_c
     let stale = store.account("acct_primary").unwrap();
     block_on(selector.capture_response_cookies(
         &stale,
+        None,
         &origin,
-        &["cf_clearance=newer; Path=/; Secure; Max-Age=3600".to_owned()],
+        &["oai-did=newer; Path=/; Secure; Max-Age=3600".to_owned()],
     ))
     .unwrap();
     let current = store.account("acct_primary").unwrap();
 
     let error = block_on(selector.capture_response_cookies(
         &stale,
+        None,
         &origin,
-        &["cf_clearance=older; Path=/; Secure; Max-Age=3600".to_owned()],
+        &["oai-did=older; Path=/; Secure; Max-Age=3600".to_owned()],
     ))
     .unwrap_err();
 
@@ -2090,15 +2021,16 @@ fn response_cookie_rotation_returns_a_current_account_for_later_fenced_writes() 
 
     let outcome = block_on(selector.capture_response_cookies(
         lease.account(),
+        lease.cloudflare_cookies(),
         &request_url,
-        &["cf_clearance=updated; Path=/; Domain=chatgpt.com; Secure; Max-Age=3600".to_owned()],
+        &["oai-did=updated; Path=/; Domain=chatgpt.com; Secure; Max-Age=3600".to_owned()],
     ))
     .expect("capture response cookie");
     let current = block_on(selector.current_account(lease.account_id())).expect("current account");
 
     assert_eq!(outcome.credential_revision, Some(current.revision().get()));
     assert_ne!(current.revision(), lease.account().revision());
-    block_on(selector.record_failure(&current, CodexAccountFailure::QuotaExhausted, None))
+    block_on(selector.record_failure(&current, None, CodexAccountFailure::QuotaExhausted, None))
         .expect("record failure with current revision");
     assert_eq!(
         store

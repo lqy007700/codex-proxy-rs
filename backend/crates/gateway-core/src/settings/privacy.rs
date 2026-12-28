@@ -131,6 +131,14 @@ pub trait CompiledPrivacyPolicy: fmt::Debug + Send + Sync {
         false
     }
 
+    /// 非 JSON 请求仅提供实际存在的请求头和头内元数据
+    fn apply_headers(
+        &self,
+        headers: &mut http::HeaderMap,
+        session_scope: Option<&str>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<PrivacyRuleOutcome>, PrivacyError>;
+
     /// 临时借用请求正文时，即使后续规则拒绝请求，也必须能还原已提交的改写
     fn apply_projected(
         &self,

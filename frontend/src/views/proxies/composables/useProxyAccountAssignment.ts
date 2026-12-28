@@ -5,6 +5,7 @@ import { useAsyncAction } from '@/composables/useAsyncAction'
 import { usePagedQuery } from '@/composables/usePagedQuery'
 import { usePageSelection } from '@/composables/usePageSelection'
 import { notification as ZNotification } from '@/utils/notification'
+import { useProxySearch } from './useProxySearch'
 
 const MAX_ASSIGNMENT_ACCOUNTS = 1000
 
@@ -21,6 +22,10 @@ export function useProxyAccountAssignment(options: {
       ...pagination,
       search: search.value.trim() || undefined,
     }, requestOptions),
+  })
+  const { resetSearch } = useProxySearch(search, () => {
+    if (options.isOpen() && options.proxy())
+      void query.reloadFromStart()
   })
   const selectableAccounts = computed(() => query.items.value.filter(account => account.outboundProxyId !== options.proxy()?.id))
   const selection = usePageSelection(selectableAccounts)
@@ -67,18 +72,10 @@ export function useProxyAccountAssignment(options: {
     selection.selectedIds.value = new Set()
     if (!options.isOpen())
       return
-    search.value = ''
+    resetSearch()
     if (options.proxy())
       void query.reloadFromStart()
   }, { immediate: true, flush: 'sync' })
-
-  watch(search, (_value, _previous, onCleanup) => {
-    const timer = setTimeout(() => {
-      if (options.isOpen() && options.proxy())
-        void query.reloadFromStart()
-    }, 300)
-    onCleanup(() => clearTimeout(timer))
-  })
 
   return {
     accounts: query.items,

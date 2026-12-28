@@ -5,7 +5,7 @@ use std::io::Read;
 use gateway_core::diagnostics::{MAX_RETRY_REQUEST_BODY_BYTES, TraceContext};
 use reqwest::{Request, header::CONTENT_ENCODING};
 
-pub(in crate::transport) fn capture_body(trace: &TraceContext, request: &Request) {
+pub(in crate::transport) async fn capture_body(trace: &TraceContext, request: &Request) {
     let bytes = request
         .body()
         .and_then(reqwest::Body::as_bytes)
@@ -31,5 +31,5 @@ pub(in crate::transport) fn capture_body(trace: &TraceContext, request: &Request
             Err(_) => trace.omit_retry_request_body(bytes, "request_body_decode_failed"),
         }
     }
-    trace.capture("upstream.request.body", bytes);
+    trace.capture_request("upstream.request.body", bytes).await;
 }

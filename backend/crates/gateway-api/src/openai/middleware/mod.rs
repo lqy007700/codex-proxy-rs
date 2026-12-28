@@ -9,7 +9,9 @@ pub(crate) use http::{
     ExpectedBody, SSE_KEEPALIVE_FRAME, SSE_KEEPALIVE_INTERVAL, buffered_response, error_response,
     into_http_response,
 };
-pub(crate) use request::{RequestInput, invoke_request, query_response, request_parts};
+pub(crate) use request::{
+    RequestInput, RequestInvocation, invoke_request, query_response, request_parts,
+};
 pub(crate) use session::{PendingExecution, finalize_session, pending_execution_response};
 
 pub(crate) use keepalive::response as keepalive_response;

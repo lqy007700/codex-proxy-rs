@@ -1,9 +1,9 @@
-//! Images 与独立搜索的 JSON 请求及原生响应传输
+//! 独立端点的 JSON 请求、共享请求头收尾及响应传输
 
 use std::time::Instant;
 
 use bytes::Bytes;
-use reqwest::header::{CONTENT_TYPE, HeaderValue, USER_AGENT};
+use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue, USER_AGENT};
 
 use super::{
     client::{
@@ -80,24 +80,12 @@ impl CodexBackendClient {
             self.protocol,
             &profile,
         );
-        // 独立端点没有 Responses 原连接归属，续接状态不能跨账号继承
-        // turn metadata 随后仅使用当前 lease 已处理的值
-        headers.remove("x-codex-turn-id");
-        headers.remove("x-codex-turn-state");
-        headers.remove("x-codex-turn-metadata");
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        insert_optional_protocol_header(&mut headers, "x-codex-image-turn-id", image_turn_id);
-        insert_optional_protocol_header(
+        self.finish_endpoint_headers(
             &mut headers,
-            "x-codex-turn-metadata",
-            context.turn_metadata,
-        );
-        self.append_middleware_headers(&mut headers)?;
-        super::correlation::scope_headers(
-            &mut headers,
-            context.installation_id,
-            context.session_epoch,
-        );
+            HeaderValue::from_static("application/json"),
+            image_turn_id,
+            context,
+        )?;
         let url = endpoint_url(&self.base_url, endpoint_path);
         if !matches!(endpoint, JsonEndpoint::Native(_)) {
             super::client_video::clear_video_transport_headers(&mut headers);
@@ -127,13 +115,53 @@ impl CodexBackendClient {
             body
         };
 
+        let outbound = self.prepare_http_request(url, headers, body).await?;
+        self.send_json_endpoint(
+            outbound,
+            stream,
+            context,
+            matches!(endpoint, JsonEndpoint::Native(_)),
+        )
+        .await
+    }
+
+    pub(crate) fn endpoint_origin(&self, path: &str) -> Result<url::Url, url::ParseError> {
+        url::Url::parse(&endpoint_url(&self.base_url, path))
+    }
+
+    pub(super) fn finish_endpoint_headers(
+        &self,
+        headers: &mut HeaderMap,
+        content_type: HeaderValue,
+        image_turn_id: Option<&str>,
+        context: CodexRequestContext<'_>,
+    ) -> CodexClientResult<()> {
+        // 独立端点没有 Responses 原连接归属，续接状态不能跨账号继承
+        // turn metadata 随后仅使用当前 lease 已处理的值
+        headers.remove("x-codex-turn-id");
+        headers.remove("x-codex-turn-state");
+        headers.remove("x-codex-turn-metadata");
+        headers.insert(CONTENT_TYPE, content_type);
+        insert_optional_protocol_header(headers, "x-codex-image-turn-id", image_turn_id);
+        insert_optional_protocol_header(headers, "x-codex-turn-metadata", context.turn_metadata);
+        self.append_middleware_headers(headers)?;
+        super::correlation::scope_headers(headers, context.installation_id, context.session_epoch);
+        Ok(())
+    }
+
+    pub(super) async fn send_json_endpoint(
+        &self,
+        outbound: reqwest::Request,
+        stream: bool,
+        context: CodexRequestContext<'_>,
+        decode: bool,
+    ) -> CodexClientResult<EndpointResponse> {
         let transport = if stream { "http_sse" } else { "http_json" };
         let trace = context
             .trace
             .cloned()
             .unwrap_or_default()
             .exchange(transport);
-        let outbound = self.prepare_http_request(url, headers, body).await?;
         trace.headers(
             "upstream.request.headers",
             serde_json::json!({"method": outbound.method().as_str(), "transport": transport}),
@@ -142,11 +170,12 @@ impl CodexBackendClient {
                 .iter()
                 .map(|(name, value)| (name.as_str(), value.as_bytes())),
         );
-        super::diagnostics::request::capture_body(&trace, &outbound);
+        super::diagnostics::request::capture_body(&trace, &outbound).await;
         let headers_started_at = Instant::now();
-        let response = match endpoint {
-            JsonEndpoint::Native(_) => super::encoding::execute(&self.client, outbound).await,
-            _ => self.client.execute(outbound).await,
+        let response = if decode {
+            super::encoding::execute(&self.client, outbound).await
+        } else {
+            self.client.execute(outbound).await
         }
         .map_err(CodexClientError::HttpJson)?;
         let upstream_headers_ms = elapsed_duration_millis(headers_started_at.elapsed());

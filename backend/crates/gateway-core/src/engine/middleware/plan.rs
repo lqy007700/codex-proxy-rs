@@ -19,6 +19,11 @@ pub trait MiddlewarePlan: Send + Sync + fmt::Debug {
         false
     }
 
+    /// request 和 attempt 只在当前挂载与作用域命中时构造中间件视图
+    fn matches_request(&self, _context: &MiddlewareContext) -> bool {
+        true
+    }
+
     fn has_outbound(&self, _context: &MiddlewareContext) -> bool {
         false
     }
@@ -103,6 +108,11 @@ impl FrozenMiddlewarePlan {
         target: &crate::routing::UpstreamModelId,
     ) -> bool {
         self.plan.preserves_model_bindings(route, provider, target)
+    }
+
+    #[must_use]
+    pub fn matches_request(&self, context: &MiddlewareContext) -> bool {
+        self.plan.matches_request(context)
     }
 
     #[must_use]

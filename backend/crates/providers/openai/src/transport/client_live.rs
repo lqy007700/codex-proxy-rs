@@ -140,7 +140,7 @@ impl CodexBackendClient {
                 .iter()
                 .map(|(name, value)| (name.as_str(), value.as_bytes())),
         );
-        super::diagnostics::request::capture_body(&trace, &outbound);
+        super::diagnostics::request::capture_body(&trace, &outbound).await;
         let headers_started_at = Instant::now();
         let response = super::encoding::execute(&self.client, outbound)
             .await

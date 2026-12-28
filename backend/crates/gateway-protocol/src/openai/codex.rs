@@ -168,20 +168,6 @@ pub fn codex_responses_request_semantics_with_turn_metadata(
     turn_metadata: Option<&str>,
     previous_reasoning_effort_override: Option<&str>,
 ) -> CodexResponsesRequestSemantics {
-    // 配置更新不改变顶层基线，只有 previous_response_id 续接才继承上一响应的更新
-    let reasoning_effort_override = input_items(body)
-        .iter()
-        .rev()
-        .find(|item| item.get("type").and_then(Value::as_str) == Some("configuration_update"))
-        .map(|item| reasoning_effort(item.get("reasoning")))
-        .unwrap_or_else(|| {
-            previous_reasoning_effort_override
-                .filter(|_| non_empty_string(body.get("previous_response_id")).is_some())
-                .map(ToOwned::to_owned)
-        });
-    let reasoning_effort = reasoning_effort_override
-        .clone()
-        .or_else(|| reasoning_effort(body.get("reasoning")));
     let parsed_turn_metadata = parsed_turn_metadata(body, turn_metadata);
     let request_kind = parsed_turn_metadata
         .as_ref()
@@ -191,16 +177,45 @@ pub fn codex_responses_request_semantics_with_turn_metadata(
         .as_ref()
         .and_then(|metadata| non_empty_string(metadata.get("subagent_kind")))
         .map(ToOwned::to_owned);
-    let proactive_multi_agent = latest_multi_agent_mode(input_items(body).iter())
-        .is_some_and(|mode| mode.starts_with(PROACTIVE_MULTI_AGENT_MODE_PREFIX));
-    let compact_trigger = input_items(body)
-        .iter()
-        .any(|item| non_empty_string(item.get("type")) == Some("compaction_trigger"));
+    // 单次逆向扫描同时定位最后一次配置更新、压缩触发与多代理模式，齐备后提前结束
+    let mut configuration = None;
+    let mut compact = request_kind.as_deref() == Some("compaction");
+    let mut multi_agent_mode: Option<&str> = None;
+    let mut need_multi_agent_mode = subagent_kind.is_none();
+    for item in input_items(body).iter().rev() {
+        let item_type = item.get("type").and_then(Value::as_str);
+        if configuration.is_none() && item_type == Some("configuration_update") {
+            configuration = Some(item);
+        } else if !compact && item_type.is_some_and(|kind| kind.trim() == "compaction_trigger") {
+            compact = true;
+        }
+        if need_multi_agent_mode && multi_agent_mode.is_none() {
+            multi_agent_mode = multi_agent_mode_from_item(item);
+            if multi_agent_mode.is_some() {
+                need_multi_agent_mode = false;
+            }
+        }
+        if compact && configuration.is_some() && !need_multi_agent_mode {
+            break;
+        }
+    }
+    // 配置更新不改变顶层基线，只有 previous_response_id 续接才继承上一响应的更新
+    let reasoning_effort_override = configuration
+        .map(|item| reasoning_effort(item.get("reasoning")))
+        .unwrap_or_else(|| {
+            previous_reasoning_effort_override
+                .filter(|_| non_empty_string(body.get("previous_response_id")).is_some())
+                .map(ToOwned::to_owned)
+        });
+    let reasoning_effort = reasoning_effort_override
+        .clone()
+        .or_else(|| reasoning_effort(body.get("reasoning")));
+    let proactive_multi_agent =
+        multi_agent_mode.is_some_and(|mode| mode.starts_with(PROACTIVE_MULTI_AGENT_MODE_PREFIX));
     let reasoning_preset = (subagent_kind.is_none()
         && reasoning_effort.as_deref() == Some("max")
         && proactive_multi_agent)
         .then_some("ultra");
-    let compact = request_kind.as_deref() == Some("compaction") || compact_trigger;
 
     CodexResponsesRequestSemantics {
         reasoning_effort,
@@ -268,20 +283,16 @@ fn input_items(body: &Map<String, Value>) -> &[Value] {
         .map_or(&[], Vec::as_slice)
 }
 
-fn latest_multi_agent_mode<'a>(
-    input: impl DoubleEndedIterator<Item = &'a Value>,
-) -> Option<&'a str> {
-    input.rev().find_map(|item| {
-        if non_empty_string(item.get("role")) != Some("developer") {
-            return None;
-        }
-        item.get("content")?
-            .as_array()?
-            .iter()
-            .rev()
-            .filter_map(|content| non_empty_string(content.get("text")))
-            .find_map(multi_agent_mode_from_text)
-    })
+fn multi_agent_mode_from_item(item: &Value) -> Option<&str> {
+    if non_empty_string(item.get("role")) != Some("developer") {
+        return None;
+    }
+    item.get("content")?
+        .as_array()?
+        .iter()
+        .rev()
+        .filter_map(|content| non_empty_string(content.get("text")))
+        .find_map(multi_agent_mode_from_text)
 }
 
 fn multi_agent_mode_from_text(text: &str) -> Option<&str> {

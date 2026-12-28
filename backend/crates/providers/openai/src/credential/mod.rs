@@ -5,6 +5,7 @@ mod admin;
 mod affinity;
 mod api_key;
 mod catalog;
+mod cloudflare;
 mod codec;
 mod cookie;
 mod eligibility;
@@ -25,9 +26,9 @@ mod types;
 pub(crate) use affinity::{
     CodexSessionAffinity, derive_codex_cyber_policy_session_key,
     derive_codex_endpoint_session_affinity, derive_codex_session_affinity,
-    derive_codex_transport_key, derive_endpoint_affinity_with_headers, derive_header_preference,
-    derive_live_session_affinity, derive_messages_session_affinity, derive_turn_alias,
-    root_session_affinity,
+    derive_codex_transport_key, derive_context_affinity_with_headers,
+    derive_endpoint_affinity_with_headers, derive_header_preference, derive_live_session_affinity,
+    derive_messages_session_affinity, derive_turn_alias, root_session_affinity,
 };
 pub(crate) use eligibility::CodexSelectionModel;
 pub(crate) use oauth::oauth_owner_ref;
@@ -49,6 +50,7 @@ pub use catalog::{
     CodexAccountCatalog, CodexCatalogScope, CodexCredentialCatalogError,
     CodexCredentialCatalogService, CodexCredentialCatalogSnapshot,
 };
+pub use cloudflare::CloudflareCookieSnapshot;
 pub use codec::{
     CodexCredentialCodec, CodexCredentialDataError, CodexRuntimeAuthentication,
     CodexRuntimeCredential,
@@ -83,7 +85,7 @@ pub(crate) use types::oauth_identity_key;
 pub use types::{
     CODEX_AUTHENTICATION_KIND_OAUTH, CodexAccountProfile, CodexCookie, CodexCookieCaptureOutcome,
     CodexCredentialData, CodexCredentialPrincipal, CodexOAuthCredentialData, CodexOAuthSecret,
-    ResponsesTransport, RuntimeCodexCookie, UpsertCodexCookie,
+    ResponsesTransport, RuntimeCodexCookie,
 };
 
 mod diagnostics;

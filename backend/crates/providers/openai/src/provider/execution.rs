@@ -1,11 +1,11 @@
 //! OpenAI attempt 的选择、发送与响应流执行
 
-use crate::transport::client::{EndpointBody, EndpointResponse, JsonEndpoint};
+use crate::transport::client::{EndpointBody, EndpointResponse, JsonEndpoint, Transcription};
 
 use super::*;
-use crate::credential::CodexSelectionModel;
+use crate::credential::{CodexSelectionModel, derive_context_affinity_with_headers};
 use crate::transport::{CodexTransportDecision, ResponseChunk};
-use gateway_core::operation::RawJsonPayload;
+use gateway_core::operation::{ProviderHttpMethod, ProviderHttpRequest, RawJsonPayload};
 
 impl CodexProvider {
     pub(super) async fn execute_image(
@@ -137,6 +137,43 @@ impl CodexProvider {
         .await
     }
 
+    pub(super) async fn execute_transcription(
+        self: Arc<Self>,
+        request: &ProviderHttpRequest,
+        context: AttemptContext,
+    ) -> Result<ProviderStream, ProviderError> {
+        let invalid = || ProviderError::invalid_request("Invalid transcription request.");
+        if request.method() != ProviderHttpMethod::Post
+            || request.query().is_some()
+            || !request.headers().is_empty()
+            || request.payload().protocol() != OPENAI_PROTOCOL
+            || request.payload().body().is_empty()
+        {
+            return Err(invalid());
+        }
+        let upload = Transcription::from_payload(request.payload());
+        let response_origin = self
+            .client
+            .endpoint_origin(crate::transport::TRANSCRIBE_PATH)
+            .map_err(|_| provider_error(ProviderErrorKind::Protocol, UpstreamSendState::NotSent))?;
+        let session_affinity = derive_context_affinity_with_headers(
+            request.payload().context(),
+            &context.session_namespace(),
+            &[],
+        );
+        self.execute_raw_json_endpoint(
+            context,
+            RawJsonEndpointRequest {
+                operation: Operation::ProviderHttp(request.clone()),
+                response_origin,
+                target: JsonTarget::Transcription(upload),
+                image_turn_id: None,
+                session_affinity,
+            },
+        )
+        .await
+    }
+
     pub(super) async fn execute_video(
         self: Arc<Self>,
         request: &gateway_core::operation::ProviderHttpRequest,
@@ -174,7 +211,10 @@ impl CodexProvider {
             Operation::Search(search) => endpoint_requested_model(search.payload()),
             _ => None,
         };
-        let model = if let JsonTarget::Video(video) = &request.target {
+        let model = if matches!(request.target, JsonTarget::Transcription(_)) {
+            // 官方听写只要求 ChatGPT 登录，无指定模型或已知付费档位限制
+            CodexSelectionModel::Transcription
+        } else if let JsonTarget::Video(video) = &request.target {
             video.selection()
         } else if matches!(&request.operation, Operation::GenerateImage(_)) {
             CodexSelectionModel::Image(requested_model.as_ref().map(|model| model.as_str()))
@@ -208,6 +248,15 @@ impl CodexProvider {
             })
             .await
             .map_err(map_selection_error)?;
+        if matches!(request.target, JsonTarget::Transcription(_))
+            && lease.authentication().oauth().is_none()
+        {
+            // 即使固定账号诊断跳过本地可用性检查，也不能向 API Key 地址发送音频
+            return Err(
+                provider_error(ProviderErrorKind::Unsupported, UpstreamSendState::NotSent)
+                    .with_retry_prohibited(),
+            );
+        }
         let account_selection_wait_ms =
             u64::try_from(selection_started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
         let operation = request.operation.clone();
@@ -318,21 +367,33 @@ impl CodexProvider {
                 )
             }
             Operation::ProviderHttp(http) => {
-                let JsonTarget::Video(video) = &request.target else {
-                    return Err(ProviderError::invalid_request("Invalid video operation."));
-                };
                 // 文件和工具参数决定授权范围，attempt 不得在选号后替换这些参数
                 if operation != request.operation {
                     return Err(ProviderError::invalid_request(
-                        "The video operation changed after account selection.",
+                        "The provider HTTP operation changed after account selection.",
                     ));
                 }
-                (
-                    video.affinity(http, &middleware_headers, context.client_api_key_ref()),
-                    video.body.clone(),
-                    http.payload().context(),
-                    video.model.clone(),
-                )
+                match &request.target {
+                    JsonTarget::Video(video) => (
+                        video.affinity(http, &middleware_headers, context.client_api_key_ref()),
+                        video.body.clone(),
+                        http.payload().context(),
+                        video.model.clone(),
+                    ),
+                    JsonTarget::Transcription(_) => (
+                        derive_context_affinity_with_headers(
+                            http.payload().context(),
+                            &context.session_namespace(),
+                            &middleware_headers,
+                        ),
+                        http.payload().body().clone(),
+                        http.payload().context(),
+                        None,
+                    ),
+                    JsonTarget::Native(_) => {
+                        return Err(ProviderError::invalid_request("Invalid video operation."));
+                    }
+                }
             }
             _ => {
                 return Err(provider_error(
@@ -460,6 +521,7 @@ impl CodexProvider {
 }
 
 enum JsonTarget {
+    Transcription(Transcription),
     Native(&'static str),
     Video(Box<video::VideoRequest>),
 }
@@ -734,6 +796,19 @@ pub(super) async fn create_json_attempt(
         response = async {
             let endpoint = match &request.target {
                 JsonTarget::Native(path) => JsonEndpoint::Native(path),
+                JsonTarget::Transcription(upload) => {
+                    // 音频和听写内容不进入上游正文诊断
+                    request_context.trace = None;
+                    return request
+                        .client
+                        .post_transcription(
+                            upload,
+                            &request.body,
+                            &request.passthrough_headers,
+                            request_context,
+                        )
+                        .await;
+                }
                 JsonTarget::Video(video) => {
                     // 上传签名、工具参数和视频内容不进入上游正文诊断
                     request_context.trace = None;
@@ -753,7 +828,7 @@ fn cold_json_response_stream(mut request: ColdJsonResponse) -> EventStream {
         let allows_account_state_mutation = request.lease.allows_account_state_mutation();
         let image_endpoint = matches!(request.target, JsonTarget::Native(CODEX_IMAGE_GENERATIONS_PATH | CODEX_IMAGE_EDITS_PATH));
         let failure_context = OpenAiFailureContext {
-
+            lease: &request.lease,
             client: &request.client,
             selector: &request.selector,
             quota: &request.quota,
@@ -813,6 +888,11 @@ fn cold_json_response_stream(mut request: ColdJsonResponse) -> EventStream {
                     yield ProviderEvent::observation(observation);
                 }
                 apply_failure(&failure_context, &active_account, &failure).await;
+                // 单次上传无法重新读取，防止重试到常规或回退账号
+                if matches!(&request.target, JsonTarget::Transcription(upload) if upload.is_streaming())
+                {
+                    failure.error = failure.error.with_retry_prohibited();
+                }
                 Err(failure.error)?;
                 return;
             }
@@ -863,16 +943,24 @@ fn cold_json_response_stream(mut request: ColdJsonResponse) -> EventStream {
                     .selector
                     .capture_response_cookies(
                         &active_account,
+                        request.lease.cloudflare_cookies(),
                         response.diagnostics.response_origin.as_ref().unwrap_or(&request.response_origin),
                         &response.set_cookie_headers,
                     )
                     .await
             {
-                tracing::warn!(
-                    account_id = %active_account.id(),
-                    error = %error,
-                    "Failed to persist OpenAI provider endpoint response cookies"
-                );
+                match error {
+                    CredentialSelectionError::RevisionConflict(_) => tracing::debug!(
+                        account_id = %active_account.id(),
+                        credential_revision = active_account.revision().get(),
+                        "Skipped OpenAI response cookies after credential revision changed"
+                    ),
+                    error => tracing::warn!(
+                        account_id = %active_account.id(),
+                        error = %error,
+                        "Failed to persist OpenAI provider endpoint response cookies"
+                    ),
+                }
             }
         }
 
@@ -943,6 +1031,7 @@ pub(super) fn cold_response_stream(response: ColdResponse) -> EventStream {
         let cyber_policy_scope = lease.cyber_policy_scope().cloned();
         let allows_account_state_mutation = lease.allows_account_state_mutation();
         let failure_context = OpenAiFailureContext {
+            lease: &lease,
             client: &client,
             selector: &selector,
             quota: &quota,
@@ -1096,6 +1185,7 @@ pub(super) fn cold_response_stream(response: ColdResponse) -> EventStream {
             match selector
                 .capture_response_cookies(
                     &active_account,
+                    lease.cloudflare_cookies(),
                     response.diagnostics.response_origin.as_ref().unwrap_or(&response_origin),
                     &response.set_cookie_headers,
                 )

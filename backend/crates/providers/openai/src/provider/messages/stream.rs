@@ -35,6 +35,7 @@ pub(super) struct ColdMessages {
 pub(super) fn cold_messages_stream(mut request: ColdMessages) -> EventStream {
     Box::pin(async_stream::try_stream! {
         let failure_context = OpenAiFailureContext {
+            lease: &request.lease,
             client: &request.client, selector: &request.selector, quota: &request.quota,
             response_origin: &request.response_origin, cyber_policy_scope: None,
             allows_account_state_mutation: request.lease.allows_account_state_mutation(),

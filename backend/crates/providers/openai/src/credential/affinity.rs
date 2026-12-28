@@ -222,6 +222,23 @@ pub(crate) fn derive_endpoint_affinity_with_headers(
     })
 }
 
+pub(crate) fn derive_context_affinity_with_headers(
+    context: &Map<String, Value>,
+    client_api_key_id: &(impl AsRef<str> + ?Sized),
+    headers: &[gateway_core::engine::middleware::MiddlewareHeader],
+) -> Option<CodexSessionAffinity> {
+    let session_id = account_session_with_headers(&Map::new(), context, headers)?;
+    session_affinity(
+        "root-session",
+        session_id.clone(),
+        Some(session_id),
+        client_api_key_id,
+    )
+    .map(|affinity| {
+        affinity.with_follow_only(follows_session_with_headers(&Map::new(), context, headers))
+    })
+}
+
 pub(crate) fn derive_live_session_affinity(
     request: &gateway_core::operation::ProviderHttpRequest,
     headers: &[gateway_core::engine::middleware::MiddlewareHeader],

@@ -2,6 +2,7 @@
 
 mod errors;
 mod replay;
+mod store_cache;
 
 use std::{
     str::FromStr as _,
@@ -1215,6 +1216,7 @@ struct FixtureObservabilityStore {
     account_usage: Mutex<Vec<DashboardAccountUsage>>,
     dashboard_delay: Mutex<StdDuration>,
     dashboard_summary_calls: AtomicUsize,
+    generation_reads: AtomicUsize,
     usage_summary_filters: Mutex<Vec<UsageFilter>>,
 }
 
@@ -1243,6 +1245,7 @@ impl FixtureObservabilityStore {
             account_usage: Mutex::new(Vec::new()),
             dashboard_delay: Mutex::new(StdDuration::ZERO),
             dashboard_summary_calls: AtomicUsize::new(0),
+            generation_reads: AtomicUsize::new(0),
             usage_summary_filters: Mutex::new(Vec::new()),
         }
     }
@@ -1358,6 +1361,7 @@ impl ObservabilityStore for FixtureObservabilityStore {
     }
 
     async fn analytics_cache_generation(&self) -> AdminStoreResult<u64> {
+        self.generation_reads.fetch_add(1, Ordering::Relaxed);
         Ok(self.overview.lock().expect("overview").analytics.generation)
     }
 
@@ -1804,7 +1808,7 @@ async fn usage_summary_cache_should_coalesce_when_generation_advances_during_the
     assert_eq!(store.usage_summary_filters.lock().unwrap().len(), 1);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn usage_summary_cache_should_isolate_key_identity_and_filters() {
     let range = observation_range(Utc::now());
     let store = Arc::new(FixtureObservabilityStore::new(range));
@@ -1828,11 +1832,24 @@ async fn usage_summary_cache_should_isolate_key_identity_and_filters() {
             .await
             .expect("isolated summary");
     }
+    tokio::time::advance(StdDuration::from_secs(15)).await;
+    service
+        .usage_summary(
+            range,
+            UsageFilter {
+                client_api_key_ref: Some("key-a".to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("expired summary");
+    assert_eq!(store.generation_reads.load(Ordering::Relaxed), 1);
     let calls = store.usage_summary_filters.lock().unwrap();
-    assert_eq!(calls.len(), 3);
+    assert_eq!(calls.len(), 4);
     assert_eq!(calls[0].client_api_key_ref.as_deref(), Some("key-a"));
     assert_eq!(calls[1].client_api_key_ref.as_deref(), Some("key-b"));
     assert_eq!(calls[2].model.as_deref(), Some("model-a"));
+    assert_eq!(calls[3], calls[0]);
 }
 
 #[tokio::test(start_paused = true)]

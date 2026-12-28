@@ -192,7 +192,12 @@ impl UpstreamAccountConnection for SelectedConnection {
                 let _ = self
                     .provider
                     .selector
-                    .record_failure(self.lease.account(), failure, None)
+                    .record_failure(
+                        self.lease.account(),
+                        self.lease.cloudflare_cookies(),
+                        failure,
+                        None,
+                    )
                     .await;
                 if error.kind() == ProviderErrorKind::QuotaExhausted {
                     schedule_authoritative_quota_refresh_after_failure(

@@ -41,9 +41,8 @@ use crate::transport::{
     response_stream::{ResponseChunk, ResponseStream},
     websocket::{
         CodexWebSocketConnection, CodexWebSocketExchangeError, CodexWebSocketPool,
-        CodexWebSocketPoolKey, DEFAULT_FAST_PATH_BUDGET_MS, DEFAULT_STREAM_IDLE_TIMEOUT,
-        PreviousResponseUnavailableReason, WebSocketFastPath,
-        execute_prepared_response_create_request_stream, post_send_ambiguous,
+        CodexWebSocketPoolKey, DEFAULT_FAST_PATH_BUDGET_MS, PreviousResponseUnavailableReason,
+        WebSocketFastPath, execute_prepared_response_create_request_stream, post_send_ambiguous,
         prepare_response_create_request_with_pool, websocket_audit_dir,
         write_websocket_audit_artifact_from_env,
     },
@@ -159,7 +158,7 @@ impl CodexBackendClient {
                 .iter()
                 .map(|(name, value)| (name.as_str(), value.as_bytes())),
         );
-        super::diagnostics::request::capture_body(&trace, &outbound);
+        super::diagnostics::request::capture_body(&trace, &outbound).await;
         let client = self.http_opening_client()?;
         let headers_started_at = Instant::now();
         let response = super::encoding::execute(&client, outbound).await?;
@@ -550,7 +549,7 @@ impl CodexBackendClient {
                 .unwrap_or(&self.websocket_origin_key),
             fast_path_budget,
             requirement.requires_websocket(),
-            Some(DEFAULT_STREAM_IDLE_TIMEOUT),
+            (can_reduce_history && switched.is_none()).then_some(&*websocket_request),
         )
         .await;
         if let Ok(WebSocketFastPath::Ready(socket)) = &mut prepared {

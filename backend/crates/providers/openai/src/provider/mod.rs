@@ -783,6 +783,9 @@ impl Provider for CodexProvider {
             return self.execute_count_tokens(count, candidate, context).await;
         }
         if let Operation::ProviderHttp(request) = request.operation() {
+            if request.endpoint() == "transcribe" {
+                return self.execute_transcription(request, context).await;
+            }
             if matches!(
                 request.endpoint(),
                 "video-files" | "video-uploaded" | "video-mcp"
@@ -1123,7 +1126,8 @@ impl CodexProvider {
             ));
         }
         let evidence =
-            crate::transport::diagnostics::evidence::record_input(&context.trace(), &generate);
+            crate::transport::diagnostics::evidence::record_input(&context.trace(), &generate)
+                .await;
         let mut upstream = encode_generate_payload(&generate, upstream_model.as_str())
             .map_err(map_request_error)?;
         gateway_protocol::anthropic::strip_foreign_reasoning_for_responses(upstream.body_mut());

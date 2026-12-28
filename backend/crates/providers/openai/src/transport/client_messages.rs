@@ -66,7 +66,7 @@ impl CodexBackendClient {
                 .iter()
                 .map(|(name, value)| (name.as_str(), value.as_bytes())),
         );
-        super::diagnostics::request::capture_body(&trace, &request);
+        super::diagnostics::request::capture_body(&trace, &request).await;
         let started = Instant::now();
         let response = self
             .http_opening_client()?

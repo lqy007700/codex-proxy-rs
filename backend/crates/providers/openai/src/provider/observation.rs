@@ -833,7 +833,6 @@ fn selection_failure(error: &CredentialSelectionError) -> ProviderError {
         }
         CredentialSelectionError::Store(_) => Some("account_store_unavailable"),
         CredentialSelectionError::Coordinator(_) => Some("account_coordinator_unavailable"),
-        CredentialSelectionError::CookiePolicy(_) => Some("account_cookie_policy_rejected"),
         CredentialSelectionError::PolicyUnavailable => Some("account_policy_unavailable"),
         CredentialSelectionError::PolicyFiltered => Some("account_policy_filtered"),
         _ => None,
@@ -913,8 +912,7 @@ fn selection_failure(error: &CredentialSelectionError) -> ProviderError {
         CredentialSelectionError::InvalidCredential(_)
         | CredentialSelectionError::RevisionConflict(_)
         | CredentialSelectionError::Store(_)
-        | CredentialSelectionError::Coordinator(_)
-        | CredentialSelectionError::CookiePolicy(_) => provider_error(
+        | CredentialSelectionError::Coordinator(_) => provider_error(
             ProviderErrorKind::ProviderInfrastructureUnavailable,
             UpstreamSendState::NotSent,
         ),

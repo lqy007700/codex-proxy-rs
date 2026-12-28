@@ -15,7 +15,7 @@ use super::{
     breaker::{
         WebSocketOriginBreaker, WebSocketOriginBreakerDecision, WebSocketOriginBreakerPermit,
     },
-    continuation::WebSocketContinuationState,
+    continuation::{Prefix, WebSocketContinuationState},
     error::CodexWebSocketExchangeError,
     exchange::{
         CodexWebSocketStreamingExchange, WebSocketStreamPoolReturn, stream_websocket_response,
@@ -148,7 +148,7 @@ pub(crate) async fn prepare_response_create_request_with_pool(
     origin_key: &str,
     fast_path_budget: Option<Duration>,
     require_pool: bool,
-    fallback_stream_idle_timeout: Option<Duration>,
+    http_history: Option<&CodexResponsesRequest>,
 ) -> Result<WebSocketFastPath<PreparedWebSocket>, CodexWebSocketExchangeError> {
     let decision_started_at = Instant::now();
     let Some((pool, Some(key), downstream_cancellation)) = pool else {
@@ -157,14 +157,18 @@ pub(crate) async fn prepare_response_create_request_with_pool(
                 PreviousResponseUnavailableReason::PoolUnavailable,
             ));
         }
+        let unpooled = pool.map(|(pool, _, _)| pool);
         return prepare_unpooled_websocket(
             request,
             breaker,
             origin_key,
             fast_path_budget,
-            fallback_stream_idle_timeout,
+            unpooled.map_or(
+                Some(pool::DEFAULT_STREAM_IDLE_TIMEOUT),
+                CodexWebSocketPool::stream_idle_timeout,
+            ),
             decision_started_at,
-            pool.map(|(pool, _, _)| pool),
+            unpooled,
         )
         .await;
     };
@@ -177,16 +181,21 @@ pub(crate) async fn prepare_response_create_request_with_pool(
         | WebSocketContinuationRequirement::Persisted { .. }
         | WebSocketContinuationRequirement::ExternalUnknown { .. } => None,
     };
-    match pool
-        .acquire(
-            &key,
-            required_response_id,
-            request.codex_search_declared == Some(true),
-            request.connection.outbound_proxy.as_ref(),
-            downstream_cancellation,
-        )
-        .await
+    let search = request.codex_search_declared == Some(true);
+    let proxy = request.connection.outbound_proxy.as_ref();
+    let acquired = if let Some(history) = http_history
+        && downstream_cancellation.is_none()
+        && Prefix::can_route(history)
     {
+        pool.acquire_http(key, history, search, proxy).await
+    } else {
+        let target = required_response_id.map_or(pool::PoolTarget::Standard, |response_id| {
+            pool::PoolTarget::Continuation { response_id }
+        });
+        pool.acquire(&key, target, search, proxy, downstream_cancellation)
+            .await
+    };
+    match acquired {
         WebSocketPoolAcquire::Reused { connection, lease } => {
             if let WebSocketContinuationRequirement::ConnectionLocal { response_id } =
                 &request.continuation
@@ -683,7 +692,9 @@ pub(crate) async fn execute_prepared_response_create_request_stream(
         "upstreamRequestId": metadata.diagnostics.request_id,
         "headers": gateway_core::diagnostics::diagnostic_headers(metadata.diagnostics.trace_headers.iter().map(|(name, value)| (name.as_str(), value.as_str()))),
     }));
-    trace.capture("upstream.request.body", request.payload_text().as_bytes());
+    trace
+        .capture_request("upstream.request.body", request.payload_text().as_bytes())
+        .await;
     let permits_fresh_connection = request.continuation().permits_fresh_connection();
     match websocket.upload(request.payload_text).await {
         Ok(super::control::UploadOutcome::Flushed) => {

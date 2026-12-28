@@ -9,6 +9,7 @@ mod client_json;
 mod client_live;
 mod client_messages;
 mod client_stream;
+mod client_transcription;
 mod client_video;
 pub(crate) mod connection;
 mod correlation;
@@ -39,7 +40,7 @@ pub(crate) use downstream::{
     has_plaintext_reasoning_shape, normalize_responses_api_search_effort,
     normalize_selected_codex_downstream_body, normalize_selected_responses_input_ids,
 };
-pub(crate) use endpoints::parse_upstream_base_url;
+pub(crate) use endpoints::{TRANSCRIBE_PATH, parse_upstream_base_url};
 pub mod tls;
 pub mod usage;
 pub mod websocket;

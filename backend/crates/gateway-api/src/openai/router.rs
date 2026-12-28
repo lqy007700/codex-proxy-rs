@@ -26,6 +26,7 @@ pub(super) const MESSAGE_TOKENS_PATH: &str = "/v1/messages/count_tokens";
 pub(super) const CHAT_COMPLETIONS_PATH: &str = "/v1/chat/completions";
 pub(super) const IMAGE_GENERATIONS_PATH: &str = "/v1/images/generations";
 pub(super) const IMAGE_EDITS_PATH: &str = "/v1/images/edits";
+pub(super) const TRANSCRIPTIONS_PATH: &str = "/v1/audio/transcriptions";
 pub(super) const SEARCH_PATH: &str = "/v1/alpha/search";
 pub(super) const MODELS_PATH: &str = "/v1/models";
 pub(super) const MODEL_DETAIL_PATH: &str = "/v1/models/{model_id}";
@@ -43,6 +44,7 @@ pub(crate) fn router() -> Router<ApiState> {
         .route(CHAT_COMPLETIONS_PATH, post(chat_completions))
         .route(IMAGE_GENERATIONS_PATH, post(image_generations))
         .route(IMAGE_EDITS_PATH, post(image_edits))
+        .route(TRANSCRIPTIONS_PATH, post(super::transcription::transcribe))
         .route(SEARCH_PATH, post(standalone_search))
         .route(RESPONSES_PATH, get(responses_websocket).post(responses))
         .route(MODELS_PATH, get(models))

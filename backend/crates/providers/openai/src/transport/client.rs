@@ -1,6 +1,7 @@
 //! Codex 上游客户端的共享状态、连接配置、请求头与传输合同
 
 pub(crate) use super::client_json::{JsonEndpoint, VideoMcp};
+pub(crate) use super::client_transcription::Transcription;
 use std::{
     collections::HashMap,
     fmt,

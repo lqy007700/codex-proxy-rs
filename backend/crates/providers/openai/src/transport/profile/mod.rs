@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use url::Url;
 
-use self::desktop_artifact::{CodexDesktopArtifactError, fetch_codex_core_version};
+use self::desktop_artifact::{BundledVersions, CodexDesktopArtifactError, fetch_bundled_versions};
 
 mod baseline;
 pub mod cli_release;
@@ -42,6 +42,16 @@ const ARTIFACT_PROFILE_CACHE_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 
 const ARTIFACT_PROFILE_CACHE_RENEW_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const ARTIFACT_PROFILE_SCHEMA_VERSION: u64 = 1;
 
+// 同一构建的缓存内容不可改写，含 Chromium 的版本元组使用独立的缓存键
+pub(super) fn desktop_artifact_key(platform: ClientPlatform, arch: &str) -> String {
+    let platform = match platform {
+        ClientPlatform::Macos => "macos",
+        ClientPlatform::Windows => "windows",
+        ClientPlatform::Linux => "linux",
+    };
+    format!("desktop-{platform}-{arch}-v2")
+}
+
 /// 保留已有配置类型入口；位置规则由出口领域统一维护
 pub use gateway_core::account::RequestLocation as CodexRequestLocation;
 
@@ -62,6 +72,9 @@ pub struct CodexWireProfile {
     pub desktop_version: String,
     /// Desktop 制品构建号，仅用于发布对齐诊断
     pub desktop_build: String,
+    /// 与所选 Desktop 制品一起冻结的 Chromium 主版本
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chromium_major: Option<u16>,
     /// Codex Core UA 中的目标操作系统类型
     pub os_type: String,
     /// Codex Core UA 中的目标操作系统版本
@@ -98,6 +111,7 @@ impl Default for CodexWireProfile {
             codex_version: release.core.version.to_owned(),
             desktop_version: release.version.to_owned(),
             desktop_build: release.build.to_owned(),
+            chromium_major: Some(release.chromium_major),
             os_type: environment.os_type.to_owned(),
             os_version: environment.os_version.to_owned(),
             arch: environment.arch.to_owned(),
@@ -110,6 +124,13 @@ impl Default for CodexWireProfile {
             verified_at: release.core.verified_at(),
         }
     }
+}
+
+/// Desktop 宿主所用的浏览器身份，UA 与 Client Hints 必须来自同一个运行时
+pub(crate) struct DesktopBrowserIdentity {
+    pub user_agent: String,
+    pub chromium_major: u16,
+    pub platform: &'static str,
 }
 
 impl CodexWireProfile {
@@ -142,12 +163,39 @@ impl CodexWireProfile {
         )
     }
 
-    /// 按 Codex Desktop 暴露的稳定桌面 surface 格式构造 User-Agent
-    ///
-    /// Electron 网络栈会为 renderer 请求附加运行时 User-Agent；非 Electron transport
-    /// 使用同一官方包中 `getDesktopUserAgent` 的稳定格式
-    /// 它与 bundled Core 请求使用的
-    /// 复合 User-Agent 是两个独立 surface
+    /// 浏览器 UA 和 Client Hints 使用同一份已冻结的 Desktop 运行时
+    pub(crate) fn desktop_browser_identity(&self) -> Option<DesktopBrowserIdentity> {
+        let major = self.chromium_major?;
+        if major == 0
+            || self.client_kind != ClientKind::Desktop
+            || self.passthrough
+            || self.exact_user_agent.is_some()
+        {
+            return None;
+        }
+        // Chromium 的精简 UA 使用固定平台字符串，arm64 也不暴露真实架构
+        let (platform, system) = match self.arch.as_str() {
+            "arm64" if self.os_type == ClientPlatform::Macos.os_type() => {
+                ("macOS", "Macintosh; Intel Mac OS X 10_15_7")
+            }
+            "arm64" | "x86_64" if self.os_type == ClientPlatform::Windows.os_type() => {
+                ("Windows", "Windows NT 10.0; Win64; x64")
+            }
+            "arm64" | "x86_64" if self.os_type == ClientPlatform::Linux.os_type() => {
+                ("Linux", "X11; Linux x86_64")
+            }
+            _ => return None,
+        };
+        Some(DesktopBrowserIdentity {
+            user_agent: format!(
+                "Mozilla/5.0 ({system}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
+            ),
+            chromium_major: major,
+            platform,
+        })
+    }
+
+    /// Desktop 原生下载使用 getDesktopUserAgent 格式，缺少浏览器版本时也用它回退
     #[must_use]
     pub fn desktop_user_agent(&self) -> String {
         format!(
@@ -211,6 +259,7 @@ impl CodexWireProfileState {
                 codex_version: initial.codex_version,
                 desktop_version: Some(initial.desktop_version),
                 desktop_build: Some(initial.desktop_build),
+                chromium_major: initial.chromium_major,
                 verified_at: Some(initial.verified_at),
             },
         );
@@ -248,6 +297,7 @@ impl CodexWireProfileState {
         profile.codex_version.clone_from(&release.codex_version);
         profile.desktop_version.clone_from(&release.desktop_version);
         profile.desktop_build.clone_from(&release.desktop_build);
+        profile.chromium_major = release.chromium_major;
         profile.verified_at = release.verified_at;
     }
 
@@ -263,6 +313,7 @@ impl CodexWireProfileState {
                 codex_version: profile.codex_version,
                 desktop_version: Some(profile.desktop_version),
                 desktop_build: Some(profile.desktop_build),
+                chromium_major: profile.chromium_major,
                 verified_at: Some(profile.verified_at),
             });
         }
@@ -363,6 +414,7 @@ pub struct CodexBundledReleaseProfile {
     pub codex_version: String,
     pub desktop_version: String,
     pub desktop_build: String,
+    pub chromium_major: Option<u16>,
     pub verified_at: DateTime<Utc>,
 }
 
@@ -404,7 +456,10 @@ impl CodexArtifactProfileCache {
         &self,
     ) -> Result<Option<CodexBundledReleaseProfile>, CodexDesktopReleaseError> {
         self.store
-            .read(&self.provider_kind, "desktop-macos-arm64")
+            .read(
+                &self.provider_kind,
+                &desktop_artifact_key(ClientPlatform::Macos, "arm64"),
+            )
             .await
             .map_err(CodexDesktopReleaseError::ArtifactCache)?
             .map(decode_artifact_profile)
@@ -433,6 +488,7 @@ struct CachedArtifactProfile {
     codex_version: String,
     desktop_version: String,
     desktop_build: String,
+    chromium_major: Option<u16>,
 }
 
 fn encode_artifact_profile(
@@ -457,9 +513,12 @@ fn encode_artifact_profile(
         "desktop_build".to_owned(),
         Value::String(profile.desktop_build.clone()),
     );
+    if let Some(major) = profile.chromium_major {
+        fields.insert("chromium_major".to_owned(), Value::from(major));
+    }
     Ok(ProviderArtifactProfile::new(
         provider_kind,
-        "desktop-macos-arm64".to_owned(),
+        desktop_artifact_key(ClientPlatform::Macos, "arm64"),
         artifact_sequence,
         profile.verified_at.into(),
         OpaqueProviderData::new(fields),
@@ -480,6 +539,7 @@ fn decode_artifact_profile(
         codex_version: wire.codex_version,
         desktop_version: wire.desktop_version,
         desktop_build: wire.desktop_build,
+        chromium_major: wire.chromium_major,
         verified_at: DateTime::<Utc>::from(profile.verified_at()),
     };
     decoded.validate()?;
@@ -551,10 +611,10 @@ impl CodexDesktopReleaseStatus {
 pub trait CodexDesktopReleaseTransport: Send + Sync {
     fn fetch(&self) -> BoxFuture<'_, Result<CodexDesktopRelease, CodexDesktopReleaseError>>;
 
-    fn fetch_bundled_core_version<'a>(
+    fn fetch_bundled_versions<'a>(
         &'a self,
         release: &'a CodexDesktopRelease,
-    ) -> BoxFuture<'a, Result<String, CodexDesktopReleaseError>>;
+    ) -> BoxFuture<'a, Result<BundledVersions, CodexDesktopReleaseError>>;
 }
 
 /// 固定访问官方 Desktop appcast 的生产 transport
@@ -615,10 +675,10 @@ impl CodexDesktopReleaseTransport for OfficialCodexDesktopReleaseTransport {
         })
     }
 
-    fn fetch_bundled_core_version<'a>(
+    fn fetch_bundled_versions<'a>(
         &'a self,
         release: &'a CodexDesktopRelease,
-    ) -> BoxFuture<'a, Result<String, CodexDesktopReleaseError>> {
+    ) -> BoxFuture<'a, Result<BundledVersions, CodexDesktopReleaseError>> {
         Box::pin(async move {
             let artifact_url = release
                 .download_url
@@ -627,7 +687,7 @@ impl CodexDesktopReleaseTransport for OfficialCodexDesktopReleaseTransport {
             let artifact_size = release
                 .download_size
                 .ok_or(CodexDesktopReleaseError::MissingArtifactIdentity)?;
-            fetch_codex_core_version(&self.client, artifact_url, artifact_size)
+            fetch_bundled_versions(&self.client, artifact_url, artifact_size)
                 .await
                 .map_err(Into::into)
         })
@@ -667,6 +727,7 @@ impl CodexDesktopReleaseService {
                     codex_version: verified.codex_version.clone(),
                     desktop_version: Some(verified.desktop_version.clone()),
                     desktop_build: Some(verified.desktop_build.clone()),
+                    chromium_major: verified.chromium_major,
                     verified_at: Some(verified.verified_at),
                 },
             );
@@ -764,11 +825,15 @@ impl CodexDesktopReleaseService {
             }
         }
 
-        let codex_version = self.transport.fetch_bundled_core_version(&release).await?;
+        let BundledVersions {
+            codex_version,
+            chromium_major,
+        } = self.transport.fetch_bundled_versions(&release).await?;
         let bundled = CodexBundledReleaseProfile {
             codex_version,
             desktop_version: release.version.clone(),
             desktop_build: release.build.clone(),
+            chromium_major,
             verified_at: checked_at,
         };
         bundled.validate()?;

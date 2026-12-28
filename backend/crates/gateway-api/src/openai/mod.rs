@@ -46,4 +46,5 @@ pub(crate) fn with_model_request_id(
     response
 }
 
+mod transcription;
 mod video;

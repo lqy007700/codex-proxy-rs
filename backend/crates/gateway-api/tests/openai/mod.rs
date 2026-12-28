@@ -14,6 +14,7 @@ mod models;
 mod responses;
 mod router;
 mod search;
+mod transcription;
 mod usage;
 
 use std::collections::{BTreeMap, BTreeSet};

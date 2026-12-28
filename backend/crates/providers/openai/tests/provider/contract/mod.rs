@@ -29,6 +29,7 @@ mod search_model_access;
 mod selection_retry;
 mod session_binding;
 mod timing;
+mod transcription;
 mod transport;
 mod turn_state;
 mod upstream_adapter;
@@ -1449,6 +1450,7 @@ fn wire_profile() -> CodexWireProfileState {
         codex_version: "0.144.0".to_owned(),
         desktop_version: "1.0.0".to_owned(),
         desktop_build: "1".to_owned(),
+        chromium_major: None,
         os_type: "linux".to_owned(),
         os_version: "6.8".to_owned(),
         arch: "x86_64".to_owned(),
@@ -7646,6 +7648,10 @@ async fn request_evidence_matches_each_stage_after_normalization() {
         Value::Array(items)
     };
 
+    // 大输入在后台计算，出站删除断点后仍须准确保留每个分块和单项的摘要
+    let mut large_history = build_history(33, 20);
+    large_history[19]["content"] = json!("私有输入\n".repeat(32 * 1024));
+    large_history[21]["extension"] = json!([{"nested": "中文/aGVsbG8=".repeat(16 * 1024)}]);
     for (input, expect_changed) in [
         (json!("private-input"), false),
         (json!([]), false),
@@ -7653,6 +7659,7 @@ async fn request_evidence_matches_each_stage_after_normalization() {
         (build_history(16, 15), true),
         (build_history(33, 20), true),
         (build_history(82, 81), true),
+        (large_history, true),
     ] {
         let trace = gateway_core::diagnostics::TraceContext::new("req_evidence");
         let payload = ProtocolPayload::json_object(
@@ -7685,6 +7692,9 @@ async fn request_evidence_matches_each_stage_after_normalization() {
         let sent = captured_request_body(server.received_requests().await.unwrap().last().unwrap());
         if expect_changed {
             assert_ne!(sent["input"], input);
+            for (index, item) in input.as_array().unwrap().iter().enumerate() {
+                assert_eq!(sent["input"][index]["extension"], item["extension"]);
+            }
         }
         let snapshot = trace.snapshot().unwrap();
         for (stage, expected) in [

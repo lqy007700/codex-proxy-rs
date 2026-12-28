@@ -743,7 +743,7 @@ async fn portable_history_retries_after_response_cookie_advances_credential_revi
                 .any(|item| item["id"] == "rs_channel_a")
             {
                 encrypted_failure(400)
-                    .insert_header("set-cookie", "cf_clearance=updated; Path=/; Max-Age=3600")
+                    .insert_header("set-cookie", "oai-did=updated; Path=/; Max-Age=3600")
             } else {
                 ResponseTemplate::new(200).set_body_raw(CAPTURE_COMPLETED_SSE, "text/event-stream")
             }

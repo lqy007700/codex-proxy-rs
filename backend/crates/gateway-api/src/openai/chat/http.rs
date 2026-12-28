@@ -172,7 +172,8 @@ pub(in crate::openai) async fn chat_completions(
                     started
                         .session
                         .trace()
-                        .capture("client.request.body", &body);
+                        .capture_request("client.request.body", &body)
+                        .await;
                     let _ = admitted.send(started.session.response_commit());
                     let response = execution_response(started, guard).await?;
                     Ok(chat_response(

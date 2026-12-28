@@ -79,6 +79,7 @@ async fn refresh_tracks_the_online_profile_without_contaminating_code_exchange()
                 codex_version: core.to_owned(),
                 desktop_version: desktop.to_owned(),
                 desktop_build: build.to_owned(),
+                chromium_major: None,
                 verified_at: chrono::Utc::now(),
             },
         );

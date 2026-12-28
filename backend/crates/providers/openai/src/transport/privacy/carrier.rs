@@ -38,7 +38,7 @@ pub(super) fn affects_contexts(step: &CompiledStep) -> bool {
 
 pub(super) fn prepare(
     rule: &CompiledStep,
-    body: &Value,
+    body: Option<&Value>,
     headers: &mut HeaderMap,
     turn_metadata: &mut Option<String>,
     changes: &mut BodyChanges,
@@ -65,13 +65,21 @@ pub(super) fn prepare(
                     }
                 }
             }
-            count += metadata_fields(rule, body, changes, budget)?;
+            if let Some(body) = body {
+                count += metadata_fields(rule, body, changes, budget)?;
+            }
             Ok(count)
         }
         PrivacyScope::DesktopGitContext | PrivacyScope::EnvironmentText => {
+            let Some(body) = body else {
+                return Ok(0);
+            };
             contexts.apply(rule, body, changes, budget)
         }
         PrivacyScope::RequestBody => {
+            let Some(body) = body else {
+                return Ok(0);
+            };
             let mut count = 0;
             if let Some(change) = rule.select(body, budget, &mut count)? {
                 changes.push(String::new(), change);

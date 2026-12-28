@@ -849,14 +849,24 @@ impl AccountSelector {
                             .score(&right.signals, context.now)
                             .total_cmp(&windows.score(&left.signals, context.now))
                     } else {
-                        (
-                            left.signals.quota_reset_at.is_none(),
-                            left.signals.quota_reset_at,
-                        )
-                            .cmp(&(
-                                right.signals.quota_reset_at.is_none(),
-                                right.signals.quota_reset_at,
-                            ))
+                        let earliest = |candidate: &AccountCandidate| {
+                            let reset_at = candidate
+                                .signals
+                                .quota_reset_at
+                                .into_iter()
+                                .chain(
+                                    candidate
+                                        .signals
+                                        .quota_reset_windows
+                                        .iter()
+                                        .flat_map(|windows| windows.iter())
+                                        .map(|window| window.reset_at),
+                                )
+                                .filter(|reset_at| *reset_at > context.now)
+                                .min();
+                            (reset_at.is_none(), reset_at)
+                        };
+                        earliest(left).cmp(&earliest(right))
                     })
                     .then_with(|| {
                         capacity_utilization(left, context)

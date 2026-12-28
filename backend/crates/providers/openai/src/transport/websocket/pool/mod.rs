@@ -2,6 +2,7 @@
 
 mod capacity;
 mod downstream;
+mod lanes;
 mod lease;
 mod state;
 mod supervisor;
@@ -46,6 +47,13 @@ const DEFAULT_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(5);
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 pub(crate) const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
+#[derive(Clone, Copy)]
+pub(super) enum PoolTarget<'a> {
+    Standard,
+    HttpBranch,
+    Continuation { response_id: &'a str },
+}
+
 /// WebSocket 连接池
 #[derive(Clone)]
 pub struct CodexWebSocketPool {
@@ -74,7 +82,7 @@ pub struct CodexWebSocketPoolConfig {
     pub max_age: Duration,
     /// 所有账号合计允许并发执行的 opening 数
     pub max_connecting: usize,
-    /// 允许回退 HTTP 的请求等待建连取得下一次网络进展的时长
+    /// 允许回退 HTTP 的请求等待并发分支归还连接或建连取得下一次网络进展的时长，分别计时
     pub fast_path_budget: Duration,
     /// 后台维护间隔；`None` 表示不启动后台任务
     pub maintenance_interval: Option<Duration>,
@@ -169,10 +177,10 @@ impl CodexWebSocketPool {
         drop(self.tasks.spawn(future));
     }
 
-    pub(crate) async fn acquire(
+    pub(super) async fn acquire(
         &self,
         key: &CodexWebSocketPoolKey,
-        required_response_id: Option<&str>,
+        target: PoolTarget<'_>,
         requires_search: bool,
         proxy: Option<&gateway_core::account::OutboundProxy>,
         downstream_cancellation: Option<&gateway_core::lifecycle::CancellationToken>,
@@ -181,6 +189,7 @@ impl CodexWebSocketPool {
         if let Some(cancellation) = downstream_cancellation {
             self.register_downstream(key, cancellation);
         }
+        let parallel = matches!(target, PoolTarget::HttpBranch);
         let mut proxy_permit = None;
         loop {
             let mut connections_to_close = Vec::new();
@@ -195,7 +204,7 @@ impl CodexWebSocketPool {
                     return WebSocketPoolAcquire::Bypass(WebSocketPoolBypassReason::Disabled);
                 }
                 let requested_key = key;
-                let key = if let Some(response_id) = required_response_id {
+                let key = if let PoolTarget::Continuation { response_id } = target {
                     let Some(key) = state.slots.iter().find_map(|(candidate, slot)| {
                         (candidate.same_logical_connection(key)
                             && slot.latest_response_id() == Some(response_id))
@@ -295,7 +304,7 @@ impl CodexWebSocketPool {
                             tokio::time::Instant::now(),
                         );
                         connections_to_close.push(*connection);
-                        if required_response_id.is_some() {
+                        if matches!(target, PoolTarget::Continuation { .. }) {
                             continuation_loss = Some(observation);
                         }
                     }
@@ -309,7 +318,7 @@ impl CodexWebSocketPool {
                 ));
                 let acquire = if let Some(observation) = continuation_loss {
                     Some(WebSocketPoolAcquire::ContinuationLost(observation))
-                } else if required_response_id.is_some() {
+                } else if matches!(target, PoolTarget::Continuation { .. }) {
                     Some(WebSocketPoolAcquire::Bypass(
                         WebSocketPoolBypassReason::ContinuationNotFound,
                     ))
@@ -360,9 +369,12 @@ impl CodexWebSocketPool {
                         None => std::future::pending().await,
                     }
                 } => return WebSocketPoolAcquire::Bypass(WebSocketPoolBypassReason::Disabled),
-                capacity = self.acquire_proxy_capacity(proxy, Some(key)) => capacity,
+                capacity = self.acquire_proxy_capacity(proxy, Some((key, parallel))) => capacity,
             };
             match capacity {
+                Ok(None) if parallel => {
+                    return WebSocketPoolAcquire::Bypass(WebSocketPoolBypassReason::Busy);
+                }
                 Ok(permit) => proxy_permit = permit,
                 Err(_) => return WebSocketPoolAcquire::Bypass(WebSocketPoolBypassReason::Disabled),
             }
@@ -422,6 +434,7 @@ impl CodexWebSocketPool {
             Some(WebSocketPoolSlot::Busy(reservation)) if reservation.id == reservation_id
         ) {
             state.slots.remove(key);
+            self.capacity_changed.notify_waiters();
         }
     }
 
@@ -445,6 +458,7 @@ impl CodexWebSocketPool {
             tokio::time::Instant::now(),
         );
         state.slots.remove(key);
+        self.capacity_changed.notify_waiters();
     }
 
     async fn finish_connect_reserved(
@@ -490,6 +504,7 @@ impl CodexWebSocketPool {
             Some(WebSocketPoolSlot::Connecting(connecting)) if connecting.id == connect_id
         ) {
             state.slots.remove(key);
+            self.capacity_changed.notify_waiters();
         }
     }
 

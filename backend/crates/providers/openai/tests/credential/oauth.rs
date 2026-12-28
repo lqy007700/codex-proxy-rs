@@ -581,7 +581,7 @@ async fn reauthorization_isolates_tokens_cookies_and_legacy_continuations_by_ide
         let oauth = original.oauth_mut().unwrap();
         oauth.oauth_identity_changed = already_changed;
         oauth.cookies.push(CodexCookie {
-            name: "__oailb".into(),
+            name: "oai-did".into(),
             value: "old-routing-test-only".into(),
             domain: "chatgpt.com".into(),
             path: "/".into(),
