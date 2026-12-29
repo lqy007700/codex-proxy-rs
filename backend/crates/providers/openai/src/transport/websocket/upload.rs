@@ -18,7 +18,7 @@ use super::{
     pump::{PumpExitReason, RawWsStream},
 };
 
-const FRAGMENT_BYTES: usize = 1024 * 1024;
+pub(super) const FRAGMENT_BYTES: usize = 1024 * 1024;
 const READ_AHEAD_BYTES: usize = 1024 * 1024;
 const READ_BATCH: usize = 32;
 

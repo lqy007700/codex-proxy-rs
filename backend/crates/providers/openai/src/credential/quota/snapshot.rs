@@ -513,9 +513,14 @@ fn authoritative_quota_state(
         .ok_or(CodexCredentialQuotaError::InvalidCredentialData)?;
     let allowed = optional_bool(rate_limit, "allowed")?;
     let top_level_reached = optional_bool(rate_limit, "limit_reached")?.unwrap_or(false);
-    let window_reached = windows
-        .iter()
-        .any(|w| w.is_account_wide() && w.limit_reached);
+    let window_reached = windows.iter().any(|window| {
+        window.is_account_wide()
+            && (window.limit_reached
+                || (window.limit_reached()
+                    && window
+                        .reset_at()
+                        .is_none_or(|reset| SystemTime::from(reset) > observed_at)))
+    });
     let reset_at = windows
         .iter()
         .filter(|w| w.is_account_wide() && w.limit_reached())
@@ -544,16 +549,6 @@ fn authoritative_quota_state(
             reset_at,
         ));
     }
-    if allowed == Some(true) {
-        if top_level_reached || window_reached {
-            tracing::warn!(
-                top_level_reached,
-                window_reached,
-                "OpenAI quota returned contradictory access facts; explicit allowed=true wins"
-            );
-        }
-        return Ok(QuotaState::allowed(observed_at));
-    }
     if allowed == Some(false) {
         return Ok(QuotaState::exhausted(
             QuotaEvidence::ProviderDenied,
@@ -567,6 +562,9 @@ fn authoritative_quota_state(
             observed_at,
             reset_at,
         ));
+    }
+    if allowed == Some(true) {
+        return Ok(QuotaState::allowed(observed_at));
     }
     Ok(QuotaState::observed_unknown(observed_at))
 }

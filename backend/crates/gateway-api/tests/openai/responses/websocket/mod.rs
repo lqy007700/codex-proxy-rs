@@ -63,7 +63,8 @@ use tower::ServiceExt;
 use super::decode_response_create;
 use crate::openai::{
     EmptyWorkerHealth, IgnoredClientApiKeyUsage, UnusedContinuation, api_router,
-    authenticated_client, models::ModelsExecution, snapshot,
+    authenticated_client, authenticated_client_with_min_versions, models::ModelsExecution,
+    snapshot,
 };
 
 fn decode_response_create_with_turn_header(
@@ -1269,6 +1270,81 @@ async fn official_core_version_gate_should_run_before_websocket_upgrade() {
             assert_eq!(value["error"]["min_version"], "0.170.0");
         }
     }
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn desktop_repeating_core_version_upgrades_when_app_meets_minimum() {
+    struct DesktopPolicyExecution(AuthenticatedClient);
+
+    impl ExecutionService for DesktopPolicyExecution {
+        fn authenticate(
+            &self,
+            plaintext: &str,
+        ) -> Result<AuthenticatedClient, ClientAuthenticationError> {
+            (plaintext == "sk_models_test")
+                .then(|| self.0.clone())
+                .ok_or(ClientAuthenticationError::InvalidKey)
+        }
+
+        fn public_models(&self, _: &AuthenticatedClient) -> Vec<PublicModelId> {
+            Vec::new()
+        }
+
+        fn contains_public_model(&self, _: &AuthenticatedClient, _: &PublicModelId) -> bool {
+            false
+        }
+
+        fn start(
+            &self,
+            _: StartExecution,
+        ) -> BoxFuture<'_, Result<StartedExecution, GatewayError>> {
+            Box::pin(async { unreachable!("upgrade test does not start execution") })
+        }
+
+        fn start_provider_endpoint(
+            &self,
+            _: StartProviderExecution,
+        ) -> BoxFuture<'_, Result<StartedExecution, GatewayError>> {
+            Box::pin(async { unreachable!("upgrade test does not execute provider endpoints") })
+        }
+    }
+
+    let app = api_router(Arc::new(DesktopPolicyExecution(
+        authenticated_client_with_min_versions(
+            "sk_models_test",
+            Some("26.1215.41732"),
+            Some("0.170.0"),
+        ),
+    )))
+    .await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut desktop = format!("ws://{address}/v1/responses")
+        .into_client_request()
+        .unwrap();
+    desktop.headers_mut().insert(
+        AUTHORIZATION,
+        HeaderValue::from_static("Bearer sk_models_test"),
+    );
+    desktop.headers_mut().insert(
+        "user-agent",
+        HeaderValue::from_static(
+            "Codex Desktop/0.179.0-alpha.5.1 (Mac OS 27.3.0; arm64) unknown (Codex Desktop; 26.1215.41732)",
+        ),
+    );
+    desktop
+        .headers_mut()
+        .insert("version", HeaderValue::from_static("0.179.0-alpha.5.1"));
+    let (mut socket, response) = connect_async(desktop)
+        .await
+        .expect("desktop meeting its application minimum upgrades successfully");
+    assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+    socket.close(None).await.unwrap();
+
     server.abort();
     let _ = server.await;
 }

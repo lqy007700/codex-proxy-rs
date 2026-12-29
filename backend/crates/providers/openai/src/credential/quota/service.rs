@@ -549,6 +549,7 @@ impl CodexCredentialQuotaService {
             let state = if observe_access {
                 reconcile_refresh(
                     account.quota_fact(),
+                    account.plan_type(),
                     &mut snapshot,
                     previous
                         .as_ref()

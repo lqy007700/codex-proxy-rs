@@ -186,6 +186,7 @@ pub enum CodexCatalogVisibility {
 pub struct CodexCatalogModel {
     document: RawJsonPayload,
     request_model: UpstreamModelId,
+    model_etag: Option<String>,
     display_name: String,
     capabilities: CodexCatalogCapabilities,
     limits: CodexCatalogLimits,
@@ -194,6 +195,10 @@ pub struct CodexCatalogModel {
 }
 
 impl CodexCatalogModel {
+    pub(crate) fn model_etag(&self) -> Option<&str> {
+        self.model_etag.as_deref()
+    }
+
     /// Messages 上游明确提供的模型能力，不与其他账号的同名模型合并
     pub(crate) fn messages_capabilities(&self) -> Option<&MessagesModelCapabilities> {
         self.messages.as_ref()
@@ -403,7 +408,8 @@ pub(super) fn parse_native_model_catalog(
             ),
         )
         .map_err(|_| CodexModelCatalogError::InvalidWire)?;
-        let model = normalize_model(wire, document, protocol)?;
+        let model_etag = model.get("model_etag").and_then(serde_json::Value::as_str);
+        let model = normalize_model(wire, document, protocol, model_etag)?;
         if !seen.insert(model.request_model.as_str().to_owned()) {
             return Err(CodexModelCatalogError::DuplicateModelSlug);
         }
@@ -432,6 +438,7 @@ fn normalize_model(
     wire: CodexModelWire,
     document: RawJsonPayload,
     protocol: OpenAiUpstreamProtocol,
+    model_etag: Option<&str>,
 ) -> Result<CodexCatalogModel, CodexModelCatalogError> {
     // 协商为 Codex 对象不改变 Responses API 的模型 ID 合同，命名空间和微调模型仍有效
     if wire.slug.trim() != wire.slug
@@ -478,6 +485,7 @@ fn normalize_model(
 
     Ok(CodexCatalogModel {
         messages: None,
+        model_etag: model_etag.map(str::to_owned),
         document,
         request_model,
         display_name: wire.display_name,
@@ -732,6 +740,7 @@ pub(super) fn parse_standard_api_model_catalog(
         }
         models.push(CodexCatalogModel {
             messages,
+            model_etag: None,
             document,
             request_model,
             display_name,

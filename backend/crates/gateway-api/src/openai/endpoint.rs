@@ -36,32 +36,8 @@ use super::{
     service::OpenAiService,
 };
 
-const TEXT_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
-
-pub(super) enum EndpointBody {
-    Json(Bytes),
-    Text(String),
-}
-
-type Render = Box<dyn FnOnce(Bytes) -> Option<EndpointBody> + Send>;
-
-/// 流式上传的返回格式可以在文件之后指定，统一在执行提交之前投影
-pub(super) struct DecodedEndpoint {
-    pub operation: Operation,
-    pub render: Render,
-}
-
-impl From<Operation> for DecodedEndpoint {
-    fn from(operation: Operation) -> Self {
-        Self {
-            operation,
-            render: Box::new(|body| Some(EndpointBody::Json(body))),
-        }
-    }
-}
-
 /// Provider 自有端点也先冻结身份，再通过统一请求链进入原有执行与结算路径
-pub(super) async fn provider_endpoint_response<F, Fut, D>(
+pub(super) async fn provider_endpoint_response<F, Fut>(
     service: OpenAiService,
     client: AuthenticatedClient,
     input: RequestInput,
@@ -71,8 +47,7 @@ pub(super) async fn provider_endpoint_response<F, Fut, D>(
 ) -> Response
 where
     F: FnOnce(Bytes, HeaderMap) -> Fut + Send + 'static,
-    Fut: Future<Output = Result<D, GatewayError>> + Send,
-    D: Into<DecodedEndpoint> + Send,
+    Fut: Future<Output = Result<Operation, GatewayError>> + Send,
 {
     let execution = service.execution();
     let prepared = match execution.prepare_execution(client).await {
@@ -82,7 +57,7 @@ where
     prepared_endpoint_response(service, prepared, input, client_ip, user_agent, decode).await
 }
 
-pub(super) async fn prepared_endpoint_response<F, Fut, D>(
+pub(super) async fn prepared_endpoint_response<F, Fut>(
     service: OpenAiService,
     prepared: PreparedRootExecution,
     input: RequestInput,
@@ -92,13 +67,12 @@ pub(super) async fn prepared_endpoint_response<F, Fut, D>(
 ) -> Response
 where
     F: FnOnce(Bytes, HeaderMap) -> Fut + Send + 'static,
-    Fut: Future<Output = Result<D, GatewayError>> + Send,
-    D: Into<DecodedEndpoint> + Send,
+    Fut: Future<Output = Result<Operation, GatewayError>> + Send,
 {
     let execution = service.execution();
     let request_id = prepared.request_id().clone();
     let endpoint = input.endpoint.clone();
-    let supports_text = endpoint == super::router::TRANSCRIPTIONS_PATH;
+    let passthrough = endpoint == super::router::TRANSCRIPTIONS_PATH;
     let streaming = input.transport == gateway_core::engine::execution::ClientTransport::HttpSse;
     let execution_entered = Arc::new(AtomicBool::new(false));
     let terminal_entered = Arc::clone(&execution_entered);
@@ -112,8 +86,7 @@ where
                 if protocol != "openai" {
                     return Err(MiddlewareError::Rejected);
                 }
-                let DecodedEndpoint { operation, render } = decode(body, headers).await?.into();
-                let operation = request.apply_capabilities(operation)?;
+                let operation = request.apply_capabilities(decode(body, headers).await?)?;
                 terminal_entered.store(true, Ordering::Relaxed);
                 let started = match service
                     .start_prepared_provider_endpoint(
@@ -131,7 +104,7 @@ where
                 if streaming {
                     super::images::image_stream_response(started).await
                 } else {
-                    collect_raw_json_response(started, render).await
+                    collect_endpoint_response(started, passthrough).await
                 }
             })
         }),
@@ -149,12 +122,7 @@ where
                         })
                 }) {
                 ExpectedBody::Sse
-            } else if supports_text
-                && response.headers().iter().any(|header| {
-                    header.name().eq_ignore_ascii_case("content-type")
-                        && header.value().as_ref() == TEXT_CONTENT_TYPE.as_bytes()
-                })
-            {
+            } else if passthrough {
                 ExpectedBody::SinglePayload
             } else {
                 ExpectedBody::SingleJson
@@ -178,9 +146,9 @@ where
 }
 
 /// 只收集正文，不提前 commit；外层完成响应变换与校验后才提交 Core
-async fn collect_raw_json_response(
+async fn collect_endpoint_response(
     started: StartedExecution,
-    render: Render,
+    passthrough: bool,
 ) -> Result<MiddlewareResponse, MiddlewareError> {
     let mut execution = PendingExecution::new(started.session);
     let session = execution
@@ -190,36 +158,39 @@ async fn collect_raw_json_response(
     let transformed = events
         .as_ref()
         .is_ok_and(|events| events.iter().any(ProviderEvent::middleware_transformed));
-    let response = match events {
-        Ok(events) => match raw_json_body(events).and_then(render) {
-            Some(EndpointBody::Json(body)) => {
-                endpoint_http_response(session, Body::from(body), "application/json")
+    let (response, framing) = match events {
+        Ok(events) => match endpoint_body(events, passthrough) {
+            Some((body, framing)) => {
+                let mut response =
+                    endpoint_http_response(session, Body::from(body), "application/json");
+                if passthrough
+                    && let Some(value) = session
+                        .response_headers()
+                        .iter()
+                        .find(|header| header.name().eq_ignore_ascii_case("content-type"))
+                        .and_then(|header| {
+                            HeaderValue::from_maybe_shared(header.value().clone()).ok()
+                        })
+                {
+                    response.headers_mut().insert(CONTENT_TYPE, value);
+                }
+                (response, framing)
             }
-            Some(EndpointBody::Text(text)) => {
-                endpoint_http_response(session, Body::from(text), TEXT_CONTENT_TYPE)
-            }
-            None => invalid_upstream_response(),
+            None => (invalid_upstream_response(), MiddlewareFraming::RawBytes),
         },
-        Err(error) => engine_error_response(&error),
+        Err(error) => (engine_error_response(&error), MiddlewareFraming::RawBytes),
     };
     let response = super::with_model_request_id(response, &started.request_id);
-    buffered_endpoint_response(response, transformed, execution).await
+    buffered_endpoint_response(response, framing, transformed, execution).await
 }
+
 pub(super) async fn buffered_endpoint_response(
     response: Response,
+    framing: MiddlewareFraming,
     transformed: bool,
     execution: PendingExecution,
 ) -> Result<MiddlewareResponse, MiddlewareError> {
     let (parts, body) = response.into_parts();
-    let is_text = parts
-        .headers
-        .get(CONTENT_TYPE)
-        .is_some_and(|value| value.as_bytes() == TEXT_CONTENT_TYPE.as_bytes());
-    let framing = if parts.status.is_success() && !is_text {
-        MiddlewareFraming::JsonDocument
-    } else {
-        MiddlewareFraming::RawBytes
-    };
     let bytes = axum::body::to_bytes(body, usize::MAX)
         .await
         .map_err(|_| MiddlewareError::Fault)?;
@@ -232,17 +203,24 @@ pub(super) async fn buffered_endpoint_response(
     ))
 }
 
-fn raw_json_body(events: Vec<ProviderEvent>) -> Option<Bytes> {
+fn endpoint_body(
+    events: Vec<ProviderEvent>,
+    passthrough: bool,
+) -> Option<(Bytes, MiddlewareFraming)> {
     let mut body = None;
     for event in events {
         let (_, wire) = event.into_parts();
         let Some(wire) = wire.filter(|wire| wire.protocol() == "openai") else {
             continue;
         };
-        let Some(raw) = wire.into_raw_json_body() else {
+        let frame = if let Some(json) = wire.raw_json_body() {
+            (json.clone(), MiddlewareFraming::JsonDocument)
+        } else if passthrough && let Some(raw) = wire.into_raw_http_body() {
+            (raw, MiddlewareFraming::RawBytes)
+        } else {
             continue;
         };
-        if body.replace(raw).is_some() {
+        if body.replace(frame).is_some() {
             return None;
         }
     }
@@ -292,7 +270,7 @@ fn invalid_upstream_response() -> Response {
             error: ProtocolError {
                 kind: "server_error",
                 code: "invalid_upstream_response",
-                message: "The gateway could not forward the upstream JSON response.".to_owned(),
+                message: "The gateway could not forward the upstream response.".to_owned(),
                 param: None,
             },
         },

@@ -4,7 +4,7 @@ use crate::transport::client::{EndpointBody, EndpointResponse, JsonEndpoint, Tra
 
 use super::*;
 use crate::credential::{CodexSelectionModel, derive_context_affinity_with_headers};
-use crate::transport::{CodexTransportDecision, ResponseChunk};
+use crate::transport::{CodexTransportDecision, ModelRefreshHint, ResponseChunk};
 use gateway_core::operation::{ProviderHttpMethod, ProviderHttpRequest, RawJsonPayload};
 
 impl CodexProvider {
@@ -145,13 +145,12 @@ impl CodexProvider {
         let invalid = || ProviderError::invalid_request("Invalid transcription request.");
         if request.method() != ProviderHttpMethod::Post
             || request.query().is_some()
-            || !request.headers().is_empty()
             || request.payload().protocol() != OPENAI_PROTOCOL
             || request.payload().body().is_empty()
         {
             return Err(invalid());
         }
-        let upload = Transcription::from_payload(request.payload());
+        let upload = Transcription::from_request(request).ok_or_else(invalid)?;
         let response_origin = self
             .client
             .endpoint_origin(crate::transport::TRANSCRIBE_PATH)
@@ -803,7 +802,7 @@ pub(super) async fn create_json_attempt(
                         .client
                         .post_transcription(
                             upload,
-                            &request.body,
+                            request.body.clone(),
                             &request.passthrough_headers,
                             request_context,
                         )
@@ -904,7 +903,7 @@ fn cold_json_response_stream(mut request: ColdJsonResponse) -> EventStream {
         };
         let mut metrics = response.transport_metrics;
         let transport = match &response.body {
-            EndpointBody::Json(_) => CodexBackendTransport::HttpJson,
+            EndpointBody::Json(_) | EndpointBody::Raw(_) => CodexBackendTransport::HttpJson,
             EndpointBody::Sse(_) => CodexBackendTransport::HttpSse,
         };
         let observation = |metrics: &CodexTransportMetrics| codex_response_observation(
@@ -980,6 +979,13 @@ fn cold_json_response_stream(mut request: ColdJsonResponse) -> EventStream {
                 let wire = ProtocolWireEvent::raw_json(PROVIDER_NAME, body).map_err(|_| {
                     provider_error(ProviderErrorKind::Protocol, UpstreamSendState::Sent)
                 })?;
+                yield ProviderEvent::wire(wire);
+            }
+            EndpointBody::Raw(body) => {
+                let wire =
+                    ProtocolWireEvent::raw_http_body(OPENAI_PROTOCOL, body).map_err(|_| {
+                        provider_error(ProviderErrorKind::Protocol, UpstreamSendState::Sent)
+                    })?;
                 yield ProviderEvent::wire(wire);
             }
             EndpointBody::Sse(body) => {
@@ -1171,13 +1177,19 @@ pub(super) fn cold_response_stream(response: ColdResponse) -> EventStream {
         if let Some(observation) = observation_state.observation(None) {
             yield ProviderEvent::observation(observation);
         }
-        if let Some(etag) = response.response_metadata.models_etag.as_deref()
-            && let Err(error) = catalog.observe_response_etag(&active_account,etag)
-        {
-            tracing::warn!(
-                error = %error,
-                "OpenAI model ETag observation was rejected"
-            );
+        let observe_etag = |account: &ProviderAccount, hint: ModelRefreshHint<'_>| {
+            let result = match hint {
+                ModelRefreshHint::Catalog(tag) => catalog.observe_response_etag(account, &tag),
+                ModelRefreshHint::Model(tag) => {
+                    catalog.observe_model_etag(account, &upstream_model, &tag)
+                }
+            };
+            if let Err(error) = result {
+                tracing::warn!(%error, "OpenAI model ETag observation was rejected");
+            }
+        };
+        if let Some(hint) = response.response_metadata.model_refresh_hint(response.transport) {
+            observe_etag(&active_account, hint);
         }
         if allows_account_state_mutation
             && !response.set_cookie_headers.is_empty()
@@ -1360,6 +1372,9 @@ pub(super) fn cold_response_stream(response: ColdResponse) -> EventStream {
             };
             let first_event_changed =
                 observation_state.observe_stream_chunk(chunk.bytes(), context.timing_started_at());
+            if let Some(hint) = chunk.model_refresh_hint() {
+                observe_etag(&active_account, hint);
+            }
             let decoded = decoder.push_chunk(chunk);
             let (mut events, canonical_failure) = match decoded {
                 CodexCanonicalOutcome::Events(events) => (events, None),
@@ -1399,6 +1414,11 @@ pub(super) fn cold_response_stream(response: ColdResponse) -> EventStream {
                         ReplayBoundary::from_semantic_output(
                             semantic_output_seen || client_events.replay_closed(),
                         ),
+                        if response.automatic_continuation {
+                            automatic_continuation_retry(&events, &context, websocket_retry_count)
+                        } else {
+                            None
+                        },
                     ),
                     atomic_upstream_failure,
                 )
@@ -1545,6 +1565,7 @@ pub(super) fn cold_response_stream(response: ColdResponse) -> EventStream {
                     ReplayBoundary::from_semantic_output(
                         semantic_output_seen || client_events.replay_closed(),
                     ),
+                    None,
                 ),
                 atomic_upstream_failure,
             )

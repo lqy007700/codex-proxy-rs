@@ -398,11 +398,35 @@ async fn backend_http_should_send_codex_context_without_browser_headers() {
         write_completed_sse_response(&mut stream).await;
         request
     });
-    let mut request = codex_request("gpt-test", "", Vec::new());
+    let payload =
+        ProtocolPayload::json_object("openai", codex_request_body("gpt-test", "", Vec::new()))
+            .unwrap()
+            .with_context(Map::from_iter([(
+                "opaque_request_headers".to_owned(),
+                json!([
+                    ["x-codex-beta-features", STANDARD.encode("beta-a")],
+                    ["x-codex-exclude", STANDARD.encode("tools")],
+                    [
+                        "x-codex-exclude-stream-fields",
+                        STANDARD.encode("delta.sequence_number"),
+                    ],
+                    [
+                        "x-responsesapi-include-timing-metrics",
+                        STANDARD.encode("true"),
+                    ],
+                    ["x-extra", STANDARD.encode("first")],
+                    ["x-extra", STANDARD.encode("second")],
+                ]),
+            )]));
+    let mut request = provider_openai::encode_generate_request(
+        &GenerateRequest::from_protocol_payload(payload),
+        "gpt-test",
+        None,
+    )
+    .unwrap();
     request.force_http_sse = true;
     request.turn_metadata = Some("turn-meta".to_owned());
-    request.beta_features = Some("beta-a".to_owned());
-    request.include_timing_metrics = Some("true".to_owned());
+    request.responses_lite = Some("true".to_owned());
     request.version = Some("26.707.51957".to_owned());
     request.codex_window_id = Some("cw_1".to_owned());
     request.parent_thread_id = Some("parent-1".to_owned());
@@ -439,7 +463,7 @@ async fn backend_http_should_send_codex_context_without_browser_headers() {
                 installation_id: Some("install-1"),
                 session_epoch: 0,
                 session_id: Some("session-1"),
-                thread_id: None,
+                thread_id: Some("thread-1"),
                 client_request_id: None,
                 turn_id: None,
                 account_selection: Default::default(),
@@ -468,7 +492,7 @@ async fn backend_http_should_send_codex_context_without_browser_headers() {
             Some(expected_user_agent.as_str()),
             Some("text/event-stream"),
             None,
-            read_header_value(&raw_request, "session-id"),
+            read_header_value(&raw_request, "thread-id"),
             Some("turn-state"),
         )
     );
@@ -479,27 +503,38 @@ async fn backend_http_should_send_codex_context_without_browser_headers() {
     let scoped_session = read_header_value(&raw_request, "session-id").unwrap();
     assert_ne!(scoped_session, "session-1");
     assert!(uuid::Uuid::parse_str(scoped_session).is_ok());
-    for required in [
+    let expected_names = [
+        "version",
+        "x-codex-exclude-stream-fields",
+        "x-codex-exclude",
+        "x-codex-beta-features",
+        "x-codex-turn-state",
+        "x-codex-window-id",
+        "x-codex-turn-metadata",
+        "x-codex-parent-thread-id",
+        "x-openai-internal-codex-responses-lite",
+        "x-codex-routing-hint",
+        "x-codex-installation-id",
+        "x-client-request-id",
+        "session-id",
+        "thread-id",
+        "accept",
+        "content-encoding",
+        "content-type",
         "authorization",
         "chatgpt-account-id",
         "originator",
         "user-agent",
-        "content-type",
         "cookie",
-        "accept",
-        "accept-encoding",
-        "x-client-request-id",
-        "session-id",
-        "x-codex-window-id",
-        "x-codex-turn-state",
-        "x-codex-turn-metadata",
-        "x-codex-beta-features",
         "x-responsesapi-include-timing-metrics",
-        "version",
-        "x-codex-parent-thread-id",
-    ] {
-        assert!(header_names.iter().any(|name| name == required));
-    }
+        "x-extra",
+        "x-extra",
+        "accept-encoding",
+        "host",
+        "content-length",
+    ];
+    assert_eq!(header_names, expected_names);
+    assert!(raw_request.contains("x-extra: first\r\nx-extra: second\r\n"));
     assert_eq!(
         read_header_value(&raw_request, "x-codex-installation-id"),
         Some("install-1")

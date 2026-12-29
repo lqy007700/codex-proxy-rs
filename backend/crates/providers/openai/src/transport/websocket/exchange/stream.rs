@@ -60,15 +60,25 @@ impl StreamWebSocketDiscardReason {
     }
 }
 
+pub(in crate::transport::websocket) struct WebSocketResponseOptions {
+    pub(in crate::transport::websocket) generate: bool,
+    pub(in crate::transport::websocket) interrupted_fragmented_upload: bool,
+    pub(in crate::transport::websocket) stream_idle_timeout: Option<Duration>,
+}
+
 pub(in crate::transport::websocket) async fn stream_websocket_response(
     mut websocket: PumpedWebSocket,
     mut metadata: CodexWebSocketConnectionMetadata,
     pool_return: Option<WebSocketStreamPoolReturn>,
-    generate: bool,
-    stream_idle_timeout: Option<Duration>,
+    options: WebSocketResponseOptions,
     trace: TraceContext,
     response_control: Option<(&ResponseControl, InFlightInterruptPolicy)>,
 ) -> Result<CodexWebSocketStreamingExchange, CodexWebSocketExchangeError> {
+    let WebSocketResponseOptions {
+        generate,
+        interrupted_fragmented_upload,
+        stream_idle_timeout,
+    } = options;
     websocket.bind_control(response_control);
     let downstream_cancellation = response_control
         .and_then(|(control, _)| control.connection_cancellation())
@@ -106,6 +116,7 @@ pub(in crate::transport::websocket) async fn stream_websocket_response(
             websocket,
             metadata,
             pool_return,
+            interrupted_fragmented_upload,
             stream_idle_timeout,
             first_reply: Some(first_reply),
             delivery: WebSocketStreamDelivery {
@@ -153,6 +164,7 @@ struct WebSocketStreamForwardState {
     websocket: PumpedWebSocket,
     metadata: CodexWebSocketConnectionMetadata,
     pool_return: Option<WebSocketStreamPoolReturn>,
+    interrupted_fragmented_upload: bool,
     stream_idle_timeout: Option<Duration>,
     rate_limit_updates: CodexWebSocketRateLimitUpdates,
     response_metadata_updates: CodexWebSocketResponseMetadataUpdates,
@@ -206,6 +218,7 @@ async fn forward_websocket_response_stream(state: WebSocketStreamForwardState) {
         mut websocket,
         mut metadata,
         pool_return,
+        interrupted_fragmented_upload,
         stream_idle_timeout,
         rate_limit_updates,
         response_metadata_updates,
@@ -315,9 +328,10 @@ async fn forward_websocket_response_stream(state: WebSocketStreamForwardState) {
                 )
                 .await;
                 let error = error.with_connection_observation(observation);
-                if error.message_too_big_close()
-                    && let Some(first_reply) = first_reply.take()
-                {
+                // 分片大包上传中途被上游用无码 Close 帧打断时，允许新链立即回退 HTTP
+                let early_fallback = error.message_too_big_close()
+                    || (interrupted_fragmented_upload && error.is_empty_close());
+                if early_fallback && let Some(first_reply) = first_reply.take() {
                     let _ = first_reply.send(error);
                     return;
                 }

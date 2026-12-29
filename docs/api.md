@@ -52,7 +52,8 @@ TUI 连接共享 App Server 时，User-Agent 可以是 `Codex Desktop/<Core 版�
 这种请求按 CLI 门槛检查前缀中的 Core 版本，`version` 头可以省略或与 Core 版本相同。
 若该头提供不同的值，或 UA 另含 Desktop 应用版本后缀，则按 Desktop 规则校验
 
-Desktop 应用版本优先取 `version` 头，未提供时取 User-Agent 中的 `(Codex Desktop; <版本>)`。
+Desktop 应用版本优先取 `version` 头，未提供时取 User-Agent 后缀 `(Codex Desktop; <应用版本>)`。
+若 `version` 头与 User-Agent 前缀 `Codex Desktop/<Core 版本>` 中的有效 Core 版本完全相同，且 UA 包含应用版本后缀，网关按后缀校验。
 ChatGPT 远程控制使用 `(codex_chatgpt_<平台>_remote; <版本>)` 形式的 User-Agent 后缀，已知平台包括
 `android` 和 `ios`。网关按该命名格式识别非空的平台名，后缀须完整，平台名和版本均不能含空白、括号或分号。
 这类 Desktop 请求未提供应用版本时不应用版本门禁；Core 版本和
@@ -255,6 +256,7 @@ WebSocket message 和 frame 不设置网关私有长度上限；协议可接受�
 | `POST` | `/v1beta:{method}` | 客户端后台指标；验证 Key 后返回 `{}`，不启动模型请求 |
 | `GET` | `/v1/responses` | 通过 HTTP Upgrade 建立 Responses WebSocket |
 | `POST` | `/v1/alpha/search` | Codex standalone web search；JSON 请求与响应正文原样转发 |
+| `POST` | `/v1/audio/transcriptions` | ChatGPT OAuth 语音听写；按原始 `multipart/form-data` 表单流式转发并原样返回上游成功响应与 `Content-Type`，不计费 |
 | `POST` | `/v1/images/generations` | 通过 OpenAI Provider 发起图像生成，支持 JSON 与 SSE 响应 |
 | `POST` | `/v1/images/edits` | 通过 OpenAI Provider 发起图像编辑；JSON 原样转发，multipart 上传转为原生 Images JSON |
 | `GET` | `/v1/models` | 返回当前 Client Key 账号范围内可用模型，支持 OpenAI、Codex 和 Messages 格式 |
@@ -527,6 +529,8 @@ Codex 的 review 等子代理请求仍使用 `/v1/responses`，并通过 `x-open
 模型请求默认不限制总执行时长。排队受[并发等待设置](#8-运行设置)约束，上游传输仍有独立的连接、空闲与心跳超时；
 持续有输出的请求不会仅因总时长达到固定值而结束
 
+OpenAI Responses 走上游 HTTP/SSE 时，每次尝试从发送请求开始计时。连接、上传、等待响应头和读取非成功响应的正文共用 300 秒，连接另有 15 秒上限。错误正文超时时，网关保留已收到的状态码和请求 ID，不透传残缺正文，也不据此重放请求。收到成功响应头后，网关等待首个正文数据块最多 300 秒，此后每收到一个数据块重新计时
+
 `api.request_timeout_seconds` 控制 HTTP 路由处理到返回响应的等待，默认 `null`；不限制已返回响应的流式正文寿命，
 也不是 WebSocket 每轮模型执行的总时限。客户端断开或取消仍会结束所属执行，反向代理和客户端可另设超时
 
@@ -695,8 +699,10 @@ OAuth 与配置 `prefer_websocket` 的 API Key 账号均适用，HTTP 和 WS 入
 上传准入最多等待 300 秒；接单后每个正文分片写入并刷新后重新计时，连续 300 秒未完成一个分片会触发
 `send_timeout`。上传期间持续读取上游帧并回复 Ping，心跳不会重置上传计时
 
-上传开始后，若首条上游响应文本前收到 `1009`，可回退的请求使用同一账号改走 HTTP/SSE，后续请求重新按连接判断。
-显式预热或收到响应文本（包括元数据）后关闭时，保留关闭错误。单独的断管或 TCP 重置走传输失败处理
+上传开始后，若首条上游响应文本前收到 `1009`，或分片上传（大于 1 MiB）中途收到上游无状态码 `Close` 帧，可回退的请求使用同一账号直接改走 HTTP/SSE，不重复尝试 WebSocket 或触发账号降级，后续请求重新按连接判断。
+小包请求、上传完成后关闭、显式预热、收到响应文本（包括元数据）后关闭或单独的断管、TCP 重置仍保留 WebSocket 错误或传输失败语义
+
+对 `/v1/responses` 的 HTTP 流式请求，若上游 WS 以 400 `unsupported_persisted_item_context`（`error.param = "previous_response_id"`）拒绝网关自动补入的续接参数，网关在允许重试时使用原账号重发一次本轮完整输入；重发优先使用新 WS，发送前仍可按原规则回退 HTTP。客户端显式传入的 `previous_response_id` 不触发该恢复
 
 握手预判超限或上传时收到 `1009` 的 connection-local 精确续接返回 `400 previous_response_not_found`，由客户端完整重放。
 上游 HTTP/SSE 在 `store=false` 下成功后，若网关已记录该响应需要完整重放，HTTP 和 WS 客户端携带其
@@ -1738,13 +1744,14 @@ OpenAI 授权码交换与令牌刷新请求的连接超时为 30 秒，单次上
   但上游 authorization code 本身通常只能交换一次；已完成过 token exchange 时应重新创建 OAuth flow
 - `GET /accounts/quota` 只读取最后一次落库快照；`POST /accounts/quota/refresh` 才访问上游。access token
   已过期时，额度刷新要求先走 credential 刷新或重新授权，不会拿过期 token 探测额度
+- OpenAI 账号额度耗尽后，手动或后台刷新确认套餐变更时，若上游明确返回 `allowed=true`，且至少返回一个通用窗口、所有返回的通用窗口都有使用率且未触顶，即可解除旧套餐限制，无需等待旧窗口重置。套餐别名、同一套餐泛称与细分名称切换、无法识别套餐均不能证明变更；仅更新套餐但缺少用量时不提前解除限制，后续刷新继续确认；新套餐也已耗尽时按新套餐窗口复核
 - OpenAI 已耗尽账号首次可复核，在 `resetAt` 尚未到达或未知时按 30 分钟间隔兜底，也可发现
   官方提前重置。到达最早未恢复窗口的 `resetAt` 后，先等待 10 秒传播余量，再在下一轮后台检查
   复核；reset 后前 5 分钟最小查询间隔为 30 秒，之后仍耗尽则改为 5 分钟。正常账号有非零用量或触顶窗口时，仍在
   `resetAt + 2 分钟` 后复核，未更新则按 30 分钟间隔重试。后台每 30 秒检查条件，实际恢复时间还受
-  排队、查询耗时和上游传播影响；查询失败也遵守间隔。无可用点数时，到期前仍按原窗口证据恢复；
+  排队、查询耗时和上游传播影响；查询失败也遵守间隔。未确认套餐变更且无可用点数时，到期前仍按原窗口证据恢复；
   本次耗尽之后的已记录窗口 reset 全部到期后，新查询明确 `allowed=true` 可解除限制，即使用量仍为
-  100%。未知 reset 或再次拒绝后残留的旧 reset 仍走原规则，不复用旧边界解封；时间到期本身不会
+  100%，换套餐后也适用此规则。未知 reset 或再次拒绝后残留的旧 reset 仍走原规则，不复用旧边界解封；时间到期本身不会
   解除限制，也不会将展示用量归零
 - 账号 `enabled` 控制是否参与请求调度，不控制 OAuth 凭据续期。OpenAI 与 xAI 的停用账号仍按各自刷新
   策略维护 Token；刷新结果更新凭据状态，但不会启用调度。无 refresh token 或凭据已进入失效、无效、
@@ -2956,6 +2963,7 @@ OpenAI 优先采用服务端 `openai-model` / `x-openai-model` 报告（流内�
 请求记录和错误列表支持按密钥名称搜索，不支持密钥值或可见前缀搜索
 
 运维错误列表的 `search` 使用字面量包含匹配，`%`、`_` 和 `\` 按普通字符处理
+运维错误列表的 `statusCode` 匹配客户端或上游状态码；`clientStatusCode` 和 `upstreamStatusCode` 各自匹配指定一侧，同时提供时须全部满足
 
 ### 记录范围与统计口径
 
@@ -2980,7 +2988,12 @@ OpenAI 优先采用服务端 `openai-model` / `x-openai-model` 报告（流内�
 包含无可用账号、准备失败、启动/准备超时与取消。此时 attempt 数为零，未确认的 Provider、账号及
 上游传输为空；可用模型执行 ID 在“全部平台”下查询，不从路由候选推断实际调用平台。
 已登记的尝试即使尚未收到首个上游事件，也会保留真实 attempt。
-鉴权、解析、路由和准入等入口拒绝不属于该范围；请求观测仍是可能延迟或丢弃的异步投影
+
+外部请求因 Client Key 频率超限（`key_rate_limited`）、并发已满且关闭排队（`key_concurrency_limited`）、
+队列已满（`key_concurrency_queue_full`）或排队超时（`key_concurrency_queue_timeout`）返回 429 时，
+也可在“全部平台”下按 Key 名称查询错误记录。此时 `errorOrigin` 为 `proxy`，`clientStatusCode` 为 `429`，
+上游状态码、账号和平台为空，尝试次数为零，准入耗时记在 `latencyDetails.admissionDecisionMs`，
+没有执行耗时或用量，且不计入执行并发统计。其余鉴权、解析、路由与准入等入口拒绝仍记录为运维事件；请求观测仍是可能延迟或丢弃的异步投影
 
 汇总与洞察中的请求数与 outcome 分布覆盖筛选范围内全部请求；token、缓存、延迟与成本聚合仅统计
 已完整交付客户端的成功推理响应。OpenAI 的 `generate: false` 连接与上下文准备记录归类为

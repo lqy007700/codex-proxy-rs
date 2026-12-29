@@ -352,7 +352,10 @@ impl<'a> AnalyticsSnapshot<'a> {
             .push("::timestamptz[]) input(bucket_start)), matching as (select mr.started_at,mr.completed_at from model_request_observations mr where mr.outcome <> 'running' and mr.completed_at > ")
             .push_bind(range.start)
             .push(" and mr.started_at < ")
-            .push_bind(range.end);
+            .push_bind(range.end)
+            .push(" and coalesce(mr.error_kind, '') <> all(")
+            .push_bind(&gateway_core::engine::admission::KeyLimit::ERROR_KINDS[..])
+            .push("::text[])");
         push_analytics_filter(&mut query, filter, "mr");
         query
             .push(" union all select mr.started_at,")

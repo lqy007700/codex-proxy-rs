@@ -1130,6 +1130,7 @@ impl CodexProvider {
                 .await;
         let mut upstream = encode_generate_payload(&generate, upstream_model.as_str())
             .map_err(map_request_error)?;
+        upstream.fresh_http_history = context.history_unavailable();
         gateway_protocol::anthropic::strip_foreign_reasoning_for_responses(upstream.body_mut());
         if generate
             .protocol_payload()

@@ -19,7 +19,9 @@ use super::pool::{CodexWebSocketConnectionMetadata, WebSocketPoolDecision};
 
 const WEBSOCKET_STREAM_BUFFER: usize = 16;
 
-pub(super) use self::stream::{WebSocketStreamPoolReturn, stream_websocket_response};
+pub(super) use self::stream::{
+    WebSocketResponseOptions, WebSocketStreamPoolReturn, stream_websocket_response,
+};
 
 /// Responses WebSocket 文本流交互结果
 pub struct CodexWebSocketStreamingExchange {

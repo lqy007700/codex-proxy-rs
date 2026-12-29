@@ -120,6 +120,8 @@ pub struct CodexResponsesRequest {
     /// 选定账号后的出站标识作用域，与本地历史匹配键分离
     pub(crate) correlation_scope: Option<String>,
     pub(crate) history_protocol: HistoryProtocol,
+    /// 自动续接被拒绝后用新连接发送完整输入，并从本轮重新建立历史
+    pub(crate) fresh_http_history: bool,
     pub(crate) string_digests: std::sync::Weak<gateway_protocol::request::StringDigests>,
     pub(crate) input_evidence:
         Option<std::sync::Arc<crate::transport::diagnostics::evidence::RequestEvidence>>,
@@ -748,6 +750,7 @@ impl CodexResponsesRequest {
             client_api_key_id: None,
             correlation_scope: None,
             history_protocol: HistoryProtocol::Responses,
+            fresh_http_history: false,
             string_digests: std::sync::Weak::new(),
             input_evidence: None,
             use_websocket: false,

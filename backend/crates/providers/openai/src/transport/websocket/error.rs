@@ -339,6 +339,11 @@ impl CodexWebSocketExchangeError {
             == Some(WEBSOCKET_CLOSE_MESSAGE_TOO_BIG)
     }
 
+    pub(crate) fn is_empty_close(&self) -> bool {
+        self.close_before_terminal()
+            .is_some_and(|close| close.code().is_none())
+    }
+
     pub(crate) fn with_connection_observation(
         self,
         observation: WebSocketConnectionObservation,

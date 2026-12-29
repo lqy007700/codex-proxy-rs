@@ -19,11 +19,11 @@ use super::{COORDINATION_TIMEOUT, DIAGNOSTIC_TIMEOUT};
 use crate::{
     concurrency::{CapacityWait, ConcurrencyWaitBudget, ConcurrencyWaitQueue},
     engine::{
-        AttemptCoordinator, EngineError, ExecutionStore, GatewayEngine, ModelRequestId,
-        ModelRouteScope, NewModelRequest, ProbeFailure, UpstreamSendState,
+        AttemptCoordinator, EngineError, EntryRejection, ExecutionStore, GatewayEngine,
+        ModelRequestId, ModelRouteScope, NewModelRequest, ProbeFailure, UpstreamSendState,
         admission::{
             ClientAdmissionDecision, ClientAdmissionPort, ClientAdmissionRejection,
-            ClientAdmissionRequest,
+            ClientAdmissionRequest, KeyLimit,
         },
         authentication::ClientAuthenticationRequest,
         budget::{ClientBudgetCharge, ClientBudgetPort},
@@ -44,7 +44,7 @@ use crate::{
             AccountProbeRequest, AccountProbeResult, AccountProbeTarget,
             AccountProbeUpstreamResponse,
         },
-        provider::ProviderRegistry,
+        provider::{ProviderRegistry, ProviderRequestObservation},
     },
     error::{GatewayError, GatewayErrorKind},
     event::GatewayEvent,
@@ -83,6 +83,53 @@ pub struct DefaultExecutionService {
     execution_extensions: Option<ExecutionExtensionIndex>,
     client_retry: Option<Arc<dyn crate::engine::client_retry::ClientRetryStore>>,
     account_error_protection: Option<Arc<dyn crate::provider_ports::ProviderCooldownPort>>,
+}
+
+impl PendingStartExecution {
+    fn into_observation(
+        self,
+        request_id: &ModelRequestId,
+        started_at: SystemTime,
+        authorization: &AuthorizedExecution,
+        admission_decision_ms: Option<u64>,
+        provider_observation: ProviderRequestObservation,
+    ) -> (NewModelRequest, Operation) {
+        let PendingStartExecution {
+            client,
+            target,
+            operation,
+            metadata,
+        } = self;
+        let new_request = NewModelRequest {
+            caller_identity: Some(client.policy.caller_identity()),
+            caller_token_name_snapshot: client.policy.caller_token_name().map(str::to_owned),
+            id: request_id.clone(),
+            client_api_key_name_snapshot: client.policy.name_snapshot().map(str::to_owned),
+            client_api_key_ref: client.policy.key_id().clone(),
+            config_revision: client.snapshot.revision(),
+            routing: authorization.account_scope.routing_snapshot(),
+            protocol: metadata.protocol,
+            operation: operation.kind(),
+            endpoint: metadata.endpoint,
+            client_transport: metadata.transport.as_str().to_owned(),
+            requested_model: target
+                .into_public_model()
+                .or(provider_observation.requested_model),
+            client_ip: metadata.client_ip,
+            user_agent: metadata.user_agent,
+            reasoning_effort: provider_observation.reasoning_effort,
+            reasoning_preset: provider_observation.reasoning_preset,
+            request_kind: provider_observation.request_kind,
+            subagent_kind: provider_observation.subagent_kind,
+            compact: provider_observation.compact,
+            continuation: provider_observation.continuation,
+            image_generation_requested: operation.image_generation_requested(),
+            admission_decision_ms,
+            started_at,
+            deadline_at: authorization.deadline_at,
+        };
+        (new_request, operation)
+    }
 }
 
 impl DefaultExecutionService {
@@ -407,6 +454,7 @@ impl DefaultExecutionService {
         });
         // 请求策略执行前取得 Key 准入；原生路由保持先路由、后准入的顺序
         let mut start_guard = None;
+        let mut key_rejection = None;
         let request_observation = self.request_observers.as_ref().and_then(|observers| {
             let generation = request.client.snapshot.extensions()?.clone();
             let plan = observers.resolve(&generation)?;
@@ -427,7 +475,6 @@ impl DefaultExecutionService {
             ))
         });
         let budget_key_id = request.client.policy.key_id().clone();
-        let mut entered_execution = false;
         let result = async {
             crate::engine::group_permissions::check_group_permissions(
                 &authorization.account_scope,
@@ -447,7 +494,15 @@ impl DefaultExecutionService {
                 ));
             }
             if request_policy.is_some() {
-                start_guard = Some(self.prepare_execution_start(&request, &request_id, &mut authorization).await?);
+                start_guard = Some(
+                    self.prepare_execution_start(
+                        &request,
+                        &request_id,
+                        &mut authorization,
+                        &mut key_rejection,
+                    )
+                    .await?,
+                );
             }
             let routing_context = RoutingContext::default();
             let continuation = match request.metadata.previous_response_id.as_ref() {
@@ -660,12 +715,18 @@ impl DefaultExecutionService {
                 }
                 attach_continuation_session_state(&mut request.operation, pin);
             }
-            if start_guard.is_none() {
-                start_guard = Some(
-                    self.prepare_execution_start(&request, &request_id, &mut authorization)
-                        .await?,
-                );
-            }
+            let guard = match start_guard.take() {
+                Some(guard) => guard,
+                None => {
+                    self.prepare_execution_start(
+                        &request,
+                        &request_id,
+                        &mut authorization,
+                        &mut key_rejection,
+                    )
+                    .await?
+                }
+            };
             let execution_effects = authorization.execution_effects.clone();
             let extensions =
                 CoordinationExtensions::new(continuation, request_observation.clone())
@@ -686,48 +747,67 @@ impl DefaultExecutionService {
                         request.metadata.transport,
                     )
                     .with_extension_scope(authorization.extension_scope.clone());
-            entered_execution = true;
-            self.start_without_continuation(
-                request,
-                PreparedExecutionStart {
-                    request_id: request_id.clone(),
-                    started_at,
-                    plan,
-                    extensions,
-                    authorization,
-                    guard: start_guard
-                        .take()
-                        .expect("execution start guard was prepared"),
-                },
-            )
-            .await
+            Ok((plan, extensions, guard))
         }
         .await;
-        if !entered_execution && let Err(error) = &result {
-            tracing::warn!(
-                request_id = request_id.as_str(),
-                key_id = budget_key_id.as_str(),
-                failure_kind = error.kind().as_str(),
-                "请求在执行前被拒绝"
-            );
-            let rejection = crate::engine::EntryRejection {
-                request_id: request_id.clone(),
-                client_key_id: budget_key_id.clone(),
-                error: error.clone(),
-                latency: started_at.elapsed().unwrap_or_default(),
-            };
-            let write = self.observations.record_entry_rejection(rejection).fuse();
-            let timeout = Delay::new(COORDINATION_TIMEOUT).fuse();
-            pin_mut!(write, timeout);
-            select_biased! {
-                result = write => {
-                    if let Err(error) = result {
-                        tracing::warn!(request_id = request_id.as_str(), operation = "record_entry_rejection", error_kind = ?error.kind(), "入口拒绝观测写入失败");
-                    }
-                },
-                _ = timeout => tracing::warn!(request_id = request_id.as_str(), operation = "record_entry_rejection", "入口拒绝观测写入超时"),
+        let result = match result {
+            Ok((plan, extensions, guard)) => {
+                self.start_without_continuation(
+                    request,
+                    PreparedExecutionStart {
+                        request_id: request_id.clone(),
+                        started_at,
+                        plan,
+                        extensions,
+                        authorization,
+                        guard,
+                    },
+                )
+                .await
             }
-        }
+            Err(error) => {
+                tracing::warn!(
+                    request_id = request_id.as_str(),
+                    key_id = budget_key_id.as_str(),
+                    failure_kind = error.kind().as_str(),
+                    "请求在执行前被拒绝"
+                );
+                let rejection = if let Some((limit, elapsed)) = key_rejection {
+                    let completed_at = SystemTime::now();
+                    let (snapshot, _) = request.into_observation(
+                        &request_id,
+                        started_at,
+                        &authorization,
+                        Some(elapsed),
+                        Default::default(),
+                    );
+                    EntryRejection::KeyLimit {
+                        request: Box::new(snapshot),
+                        limit,
+                        completed_at,
+                    }
+                } else {
+                    EntryRejection::Operational {
+                        request_id: request_id.clone(),
+                        client_key_id: budget_key_id.clone(),
+                        error: error.clone(),
+                        latency: started_at.elapsed().unwrap_or_default(),
+                    }
+                };
+                let write = self.observations.record_entry_rejection(rejection).fuse();
+                let timeout = Delay::new(COORDINATION_TIMEOUT).fuse();
+                pin_mut!(write, timeout);
+                select_biased! {
+                    result = write => {
+                        if let Err(error) = result {
+                            tracing::warn!(request_id = request_id.as_str(), operation = "record_entry_rejection", error_kind = ?error.kind(), "入口拒绝观测写入失败");
+                        }
+                    },
+                    _ = timeout => tracing::warn!(request_id = request_id.as_str(), operation = "record_entry_rejection", "入口拒绝观测写入超时"),
+                }
+                Err(error)
+            }
+        };
         if let (Some(observation), Err(error)) = (&request_observation, &result) {
             observation.reject(error);
         }
@@ -751,9 +831,11 @@ impl DefaultExecutionService {
         request: &PendingStartExecution,
         request_id: &ModelRequestId,
         authorization: &mut AuthorizedExecution,
+        key_rejection: &mut Option<(KeyLimit, u64)>,
     ) -> Result<ExecutionStartGuard, GatewayError> {
         let concurrency_wait_budget = ConcurrencyWaitBudget::default();
         let admission_started_at = Instant::now();
+        let mut rejected_limit = None;
         // 取消监听覆盖整个准入循环，等待队首或复查预算时也要及时释放排队位置
         let admission = {
             let acquire = self
@@ -763,15 +845,29 @@ impl DefaultExecutionService {
                     authorization.deadline_at,
                     authorization.cancellation.clone(),
                     &concurrency_wait_budget,
+                    &mut rejected_limit,
                 )
                 .fuse();
             let cancelled = authorization.cancellation.cancelled().fuse();
             pin_mut!(acquire, cancelled);
             select_biased! {
                 () = cancelled => return Err(GatewayError::new(GatewayErrorKind::Cancelled, "Request admission was cancelled.")),
-                result = acquire => result?,
+                result = acquire => result,
             }
-        };
+        }
+        .inspect_err(|_| {
+            // 只有此处能确定队列属于 Key，内部调用没有客户端 429
+            if let Some(limit) = rejected_limit
+                && matches!(
+                    request.metadata.transport,
+                    ClientTransport::HttpJson
+                        | ClientTransport::HttpSse
+                        | ClientTransport::WebSocket
+                )
+            {
+                *key_rejection = Some((limit, duration_ms(admission_started_at.elapsed())));
+            }
+        })?;
         let admission_decision_ms = Some(duration_ms(admission_started_at.elapsed()));
         if let Some(budget) = &self.budget
             && let Err(error) = budget.admit(request.client.policy.key_id().clone()).await
@@ -799,12 +895,6 @@ impl DefaultExecutionService {
             authorization,
             guard: start_guard,
         } = prepared;
-        let PendingStartExecution {
-            client,
-            target,
-            operation,
-            metadata,
-        } = request;
         let providers = self.providers.clone();
         let ExecutionStartGuard {
             admission,
@@ -817,37 +907,20 @@ impl DefaultExecutionService {
             .map_or_else(Default::default, |candidate| {
                 providers.request_observation(
                     candidate.provider(),
-                    &operation,
-                    client.policy.key_id(),
-                    &client.policy.caller_identity(),
+                    &request.operation,
+                    request.client.policy.key_id(),
+                    &request.client.policy.caller_identity(),
                 )
             });
-        let new_request = NewModelRequest {
-            caller_identity: Some(client.policy.caller_identity()),
-            caller_token_name_snapshot: client.policy.caller_token_name().map(str::to_owned),
-            id: request_id.clone(),
-            client_api_key_name_snapshot: client.policy.name_snapshot().map(str::to_owned),
-            client_api_key_ref: client.policy.key_id().clone(),
-            config_revision: plan.config_revision(),
-            routing: authorization.account_scope.routing_snapshot(),
-            protocol: metadata.protocol,
-            operation: operation.kind(),
-            endpoint: metadata.endpoint,
-            client_transport: metadata.transport.as_str().to_owned(),
-            requested_model: target.into_public_model().or(observation.requested_model),
-            client_ip: metadata.client_ip,
-            user_agent: metadata.user_agent,
-            reasoning_effort: observation.reasoning_effort,
-            reasoning_preset: observation.reasoning_preset,
-            request_kind: observation.request_kind,
-            subagent_kind: observation.subagent_kind,
-            compact: observation.compact,
-            continuation: observation.continuation,
-            image_generation_requested: operation.image_generation_requested(),
-            admission_decision_ms,
+        let stream = request.metadata.stream;
+        let key_id = request.client.policy.key_id().clone();
+        let (new_request, operation) = request.into_observation(
+            &request_id,
             started_at,
-            deadline_at: authorization.deadline_at,
-        };
+            &authorization,
+            admission_decision_ms,
+            observation,
+        );
         let mut engine = GatewayEngine::new(self.observations.clone(), providers);
         if let Some(store) = &self.account_error_protection {
             engine = engine.with_account_error_protection(Arc::clone(store));
@@ -873,7 +946,7 @@ impl DefaultExecutionService {
                     settle_budget(
                         budget.as_ref(),
                         ClientBudgetCharge {
-                            key_id: client.policy.key_id().clone(),
+                            key_id: key_id.clone(),
                             request_id: request_id.clone(),
                             amount_usd: crate::metering::Decimal::ZERO,
                             completed_at: SystemTime::now(),
@@ -889,7 +962,7 @@ impl DefaultExecutionService {
         Ok(StartedExecution {
             request_id,
             created_at: started_at,
-            stream: metadata.stream,
+            stream,
             session: Box::new(DefaultExecutionSession::new(
                 core,
                 admission,
@@ -907,6 +980,7 @@ impl DefaultExecutionService {
         deadline_at: Deadline,
         cancellation: CancellationToken,
         budget: &ConcurrencyWaitBudget,
+        rejected_limit: &mut Option<KeyLimit>,
     ) -> Result<AdmissionLease, GatewayError> {
         let policy = client.snapshot.client_queue_policy();
         let limits = client.policy.limits();
@@ -968,9 +1042,11 @@ impl DefaultExecutionService {
                 ClientAdmissionDecision::Rejected(reason) => {
                     admission.armed = false;
                     if reason == ClientAdmissionRejection::RateLimited || policy.max_waiting == 0 {
+                        let limit = KeyLimit::from_admission_rejection(reason);
+                        *rejected_limit = Some(limit);
                         return Err(GatewayError::new(
                             GatewayErrorKind::RateLimited,
-                            "Request exceeds client API key limits.",
+                            limit.message(),
                         ));
                     }
                     if waiting.elapsed().is_zero()
@@ -980,7 +1056,9 @@ impl DefaultExecutionService {
                     }
                     waiting.wait(std::slice::from_ref(key)).await.map_err(|error| {
                         tracing::info!(request_id = request_id.as_str(), queue_layer = "client_key", queue_wait_ms = duration_ms(waiting.elapsed()), reason = %error, "Key 排队请求被拒绝");
-                        error.gateway_error()
+                        let gateway_error = error.gateway_error();
+                        *rejected_limit = KeyLimit::from_queue_error(gateway_error.kind());
+                        gateway_error
                     })?;
                 }
             }

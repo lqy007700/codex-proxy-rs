@@ -412,6 +412,7 @@ where
             account_selection,
             continuation,
             continuation_attempt,
+            history_unavailable: false,
             account_state_owner,
             cancellation,
             attempts: 0,
@@ -625,6 +626,7 @@ pub struct ResponseExecutionSession<S: ?Sized> {
     current: Option<CurrentAttempt>,
     /// 请求级发送状态水位；跨 attempt 单调不降，终态写回不得低于此档
     send_state_watermark: UpstreamSendState,
+    history_unavailable: bool,
     response_commit: super::execution::ResponseCommit,
     // 传输心跳可先于首个业务批次提交，两者不能共用重放屏障
     delivery_committed: bool,
@@ -1351,6 +1353,7 @@ where
         )
         .with_continuation_attempt(self.continuation_attempt)
         .with_transport(attempt_transport)
+        .with_history_unavailable(self.history_unavailable)
         .with_request_recovery(
             self.request_recovery
                 .as_ref()
@@ -2510,6 +2513,9 @@ where
                     reserve_connection_rotation: false,
                 });
             } else if let Some((transport, delay)) = transport_recovery {
+                // 本次请求后续即使再发生传输故障，也不能重新依赖已被拒绝的历史
+                self.history_unavailable |= error.continuation_failure()
+                    == Some(crate::error::ContinuationFailure::HistoryUnavailable);
                 self.pending_retry = Some(PendingAttemptRetry {
                     account: Some(current.metadata.provider_account_id().clone()),
                     transport,

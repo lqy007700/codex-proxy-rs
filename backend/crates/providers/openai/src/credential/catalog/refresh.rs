@@ -41,7 +41,7 @@ impl CodexCredentialCatalogService {
                         observed_at: a.observed_at,
                         content: content.clone(),
                         etag: a.etag,
-                        trigger_etag: None,
+                        trigger: CatalogRefreshHints::default(),
                         etag_confirmed_at: Default::default(),
                     }),
                 );
@@ -122,14 +122,16 @@ impl CodexCredentialCatalogService {
             .write()
             .map_err(|_| CodexCredentialCatalogError::Cache)?;
         let pending = state.pending.get(&scope);
-        if pending.is_some_and(|tag| tag == etag) {
+        if pending.and_then(|hints| hints.catalog.as_deref()) == Some(etag) {
             return Ok(false);
         }
         if let Some(entry) = state.snapshot.as_ref().and_then(|s| s.entries.get(&scope))
             && entry.recognizes_etag(etag)
         {
             // 已收到变更时，迟到的旧标记不能覆盖待刷新版本
-            if pending.is_none() && entry.etag.as_deref() == Some(etag) {
+            if pending.is_none_or(CatalogRefreshHints::is_empty)
+                && entry.etag.as_deref() == Some(etag)
+            {
                 let mut confirmed_at = entry
                     .etag_confirmed_at
                     .lock()
@@ -138,7 +140,36 @@ impl CodexCredentialCatalogService {
             }
             return Ok(false);
         }
-        state.pending.insert(scope, etag.to_owned());
+        state.pending.entry(scope).or_default().catalog = Some(etag.to_owned());
+        drop(state);
+        self.refresh_notification.notify_one();
+        Ok(true)
+    }
+
+    /// 单模型版本只核对实际请求的账号和模型，匹配时不续期整份目录
+    pub(crate) fn observe_model_etag(
+        &self,
+        account: &ProviderAccount,
+        model: &UpstreamModelId,
+        etag: &str,
+    ) -> Result<bool, CodexCredentialCatalogError> {
+        validate_response_etag(etag)?;
+        let scope = CodexCatalogScope::for_account(account);
+        let mut state = self
+            .cache
+            .write()
+            .map_err(|_| CodexCredentialCatalogError::Cache)?;
+        let Some(entry) = state.snapshot.as_ref().and_then(|s| s.entries.get(&scope)) else {
+            return Ok(false);
+        };
+        if !entry.needs_model_refresh(model, etag) {
+            return Ok(false);
+        }
+        let hints = state.pending.entry(scope).or_default();
+        if hints.models.get(model).is_some_and(|tag| tag == etag) {
+            return Ok(false);
+        }
+        hints.models.insert(model.clone(), etag.to_owned());
         drop(state);
         self.refresh_notification.notify_one();
         Ok(true)
@@ -208,16 +239,29 @@ impl CodexCredentialCatalogService {
             return Err(CodexCredentialCatalogError::ConcurrentUpdate);
         }
         if let Some(snapshot) = &next {
-            cache.pending.retain(|scope, tag| {
+            cache.pending.retain(|scope, hints| {
                 let Some(entry) = snapshot.entries.get(scope) else {
                     return true;
                 };
                 // 发布其他账号时保留通知，只有该账号更新的观测才能确认 ETag
-                !entry.recognizes_etag(tag)
-                    || old
-                        .as_ref()
-                        .and_then(|s| s.entries.get(scope))
-                        .is_some_and(|previous| previous.observed_at >= entry.observed_at)
+                if old
+                    .as_ref()
+                    .and_then(|s| s.entries.get(scope))
+                    .is_some_and(|previous| previous.observed_at >= entry.observed_at)
+                {
+                    return true;
+                }
+                if hints
+                    .catalog
+                    .as_deref()
+                    .is_some_and(|tag| entry.recognizes_etag(tag))
+                {
+                    hints.catalog = None;
+                }
+                hints
+                    .models
+                    .retain(|model, tag| entry.needs_model_refresh(model, tag));
+                !hints.is_empty()
             });
         }
         cache.snapshot = next.clone();
@@ -305,10 +349,10 @@ impl CodexCredentialCatalogService {
             .zip(starts)
             .map(|((scope, account), ())| {
                 let client = &client;
-                let etag = pending.get(&scope).cloned();
+                let hints = pending.get(&scope).cloned().unwrap_or_default();
                 async move {
                     let (_, entry) = self
-                        .fetch_observation(client, &account, &scope, etag.clone())
+                        .fetch_observation(client, &account, &scope, hints)
                         .await?;
                     Ok((scope, entry))
                 }

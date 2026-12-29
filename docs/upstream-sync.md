@@ -8,14 +8,14 @@
 
 | 项目 | 当前值 |
 | --- | --- |
-| 核对日期 | 2026-12-28 |
+| 核对日期 | 2026-12-29 |
 | 本仓库源码版本 | 以 [`release/version.yaml`](../release/version.yaml) 为准 |
 | 二开功能源码基线 | 当前 `main` 源码，UI `v0.11.0` |
 | 已公开发行 | 以 [本仓库 Releases](https://github.com/lqy007700/codex-proxy-rs/releases) 为准，tag 存在不代表构建与发布成功 |
 | 最近完整合并的上游稳定基线 | `v3.29.7`，`78bc57c5cf24b01a38e985cdd739bb4ae89ce11f` |
 | 同步方式 | 按主题移植上游修复，保留二开请求恢复、账号调度及审计接口 |
-| 核对过的上游稳定版 | `v3.70.0`，`e110812fe`（`upstream/main` `9c4890136`），选择性整合 |
-| 当前同步范围 | OpenAI 并发 HTTP 历史 WS 复用、Cloudflare Cookie 隔离、ChatGPT OAuth 语音转写与 Desktop Chromium 画像、大请求诊断非阻塞与 SSE 快路径、Redis 租约取消释放、停机结算与 Worker 排空及统计／备份／部署修复，保留本地恢复预算、会话重置代次、用卡条件、分组权限、部署与发行方式 |
+| 核对过的上游稳定版 | `v3.70.0`，`e110812fe`（`upstream/main` `6e7b7729f`，含预发行 `v3.70.1-rc.1` `08c84d05c`），选择性整合 |
+| 当前同步范围 | OpenAI 听写原样透传、自动续接拒绝完整重放、OAuth 头顺序与 HTTP 建流 300 秒共享时限、单模型 ETag 目录刷新、套餐变更额度恢复、Desktop Core 重复版本后缀回退、运维上下游状态独立筛选及 Key 准入 429 错误记录；保留本地恢复预算、会话重置代次、用卡条件、分组权限、UI `v0.11.0`、零迁移与发行方式 |
 | 维护分支与来源 | 在 `main` 维护，`origin` 为 `lqy007700/codex-proxy-rs`，`upstream` 为 `zyycn/codex-proxy-rs` |
 
 上游后续可能继续更新；下一次规划须重新获取远端状态，不能将上述稳定版视为实时最新版本
@@ -24,6 +24,8 @@
 
 | 范围 | 当前采用情况 |
 | --- | --- |
+| OpenAI 传输、目录与额度修复 | 采用 `b0e86bdd9`（语音听写原始 multipart 与响应正文／`Content-Type` 原样保留）、`9de881874`（自动 WS 续接 400 `unsupported_persisted_item_context` 同账号完整输入重放一次）、`7dafba188`（OAuth Responses HTTP 与 WS 头顺序及重复扩展头对齐 Codex Core）、`e7647b5d1`（HTTP Responses 建流、上传与错误正文 300 秒共享时限，不触发重放）、`7b8c749f7`（按 HTTP 响应头和 WS `codex.response.metadata` 的 `x-model-etag` 刷新目录，保留文档哈希复用）及 `6e7b7729f`（确认套餐变更后按 `allowed=true` 与非触顶通用窗口恢复额度，保留 `allowCredits` 与 `CreditsAvailable` 解耦） |
+| 入口版本、筛选与 Key 限流观测 | 采用 `247322f2c`（Desktop `version` 头重复 Core 版本时改校验 UA 应用版本后缀）、`d82d430fb`（运维错误 `statusCode`／`clientStatusCode`／`upstreamStatusCode` 独立筛选，零迁移）及 `bc974cf0f`（外部请求 Key 频率／并发／排队 429 直接落库失败终态并排除执行并发与单机 RPM 恢复，保留 `caller_identity` 与零迁移） |
 | OpenAI 并发 WS 与 Cookie | 按 `f292d403b`、`71edd30eb` 对并发 HTTP 历史启用本地 3 车道有界 WS 复用（剥离多节点代理预算，保留换号首包全量重放及 `client_session_id`/`client_thread_id` 隔离）；按 `f29fd9dcb` 将 Cloudflare Cookie 移入 Redis `ReplaceWithTtl` 并按 OAuth 真实身份隔离，避免触发凭据 revision 递增与模型冷却失效 |
 | ChatGPT 语音转写与画像 | 按 `ec3d695bd`、`33286df7d` 接入 OAuth-only `/v1/audio/transcriptions` 及有界流式上传保护（零迁移，未引入分组转写开关，保留直连 Key 边界、一次性流禁重试与零计费）；按 `44d5f484d` 在 macOS／Windows／Linux Desktop 画像中追踪 Chromium 版本并隔离 v2 制品缓存，保留安装身份与 `exact_user_agent` 覆盖 |
 | 诊断、SSE 与 Codex 解析 | 按 `5e8d886b9`、`7ef6e2c02` 对长 JSON 字符串分块扫描并将大请求指纹计算异步／阻塞池化（保留 `capture_retry_request_body` 与 zstd 重放体捕获）；按 `098d1ad37` 精选采用单行 SSE 零拷贝快路径、流缓冲复用与 Codex 逆序单次扫描，保留客户端模型投影与原有亲和逻辑 |
@@ -191,6 +193,7 @@
 
 | 提交或范围 | 上游主题 | 当前处理 | 后续核对重点 |
 | --- | --- | --- | --- |
+| `4cd460d2a`、`d78415691`、`8f6b77c66`、`e11c7f26b`、`612a9361a` | 分组能力多语言文案、UI 样式与 `ZProgress` 额度条、按桶预热提前重置检测 | 保留中文界面、UI `v0.11.0` 及 Cron 账号预热 | 分组功能开关与 `ZProgress` 依赖未合入的分组特性及 UI 升级；`612a9361a` 依赖暂缓的按桶预热 `eae19e211` |
 | `596b7acc2`、`c040861b7`、`f11549d5a` | 跨账号关联标识设置、账号 RPM 与合并迁移 `0068` | 保留现有标识隔离、会话重置代次与账号调度 | 上游 `0068`–`0070` 冲突本仓冻结迁移；设置接口破坏兼容且去掉 `session_epoch` |
 | `197e567ea`、`5047ec294`、`db1d0aff7`、`cf4641d01` | 设备管理与重置卡混合触发 | 保留现有管理接口和临期触发 | 核对设备操作权限、无工作区账号、配置兼容及用卡条件 |
 | `10047a141`、`71c553d90`、`0098281f3` | Sound、媒体工具与分组分流 | 保留现有分组授权 | 多分组限制、重试范围、旧库升级与回退需单独评估 |

@@ -171,8 +171,24 @@ impl RequestObservation {
     pub(super) fn initial(
         request: &NewModelRequest,
     ) -> StoreResult<sqlx::types::Json<Box<RawValue>>> {
+        Self::from_request(request)?.encode()
+    }
+
+    pub(super) fn key_limit(
+        request: &NewModelRequest,
+        limit: gateway_core::engine::admission::KeyLimit,
+    ) -> StoreResult<sqlx::types::Json<Box<RawValue>>> {
+        let mut observation = Self::from_request(request)?;
+        observation.error = Some(ErrorObservation {
+            message: Some(limit.message().to_owned()),
+            ..Default::default()
+        });
+        observation.encode()
+    }
+
+    fn from_request(request: &NewModelRequest) -> StoreResult<Self> {
         validate_integers([Some(request.config_revision), request.admission_decision_ms])?;
-        let observation = Self {
+        Ok(Self {
             request: Some(RequestContext {
                 config_revision: request.config_revision,
                 caller_token_name_snapshot: request.caller_token_name_snapshot.clone(),
@@ -203,8 +219,7 @@ impl RequestObservation {
                 ..Default::default()
             }),
             ..Default::default()
-        };
-        observation.encode()
+        })
     }
 
     pub(super) fn finalized(

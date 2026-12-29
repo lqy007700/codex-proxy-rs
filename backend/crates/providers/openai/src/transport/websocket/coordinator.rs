@@ -18,7 +18,8 @@ use super::{
     continuation::{Prefix, WebSocketContinuationState},
     error::CodexWebSocketExchangeError,
     exchange::{
-        CodexWebSocketStreamingExchange, WebSocketStreamPoolReturn, stream_websocket_response,
+        CodexWebSocketStreamingExchange, WebSocketResponseOptions, WebSocketStreamPoolReturn,
+        stream_websocket_response,
     },
     handshake::{connect_pumped_websocket, websocket_connection_metadata},
     model::{
@@ -185,7 +186,7 @@ pub(crate) async fn prepare_response_create_request_with_pool(
     let proxy = request.connection.outbound_proxy.as_ref();
     let acquired = if let Some(history) = http_history
         && downstream_cancellation.is_none()
-        && Prefix::can_route(history)
+        && (history.fresh_http_history || Prefix::can_route(history))
     {
         pool.acquire_http(key, history, search, proxy).await
     } else {
@@ -667,6 +668,7 @@ pub(crate) async fn execute_prepared_response_create_request_stream(
     request: CodexWebSocketRequest,
     generate: bool,
     prepared: PreparedWebSocket,
+    allow_interrupted_upload_fallback: bool,
     response_control: Option<(&ResponseControl, InFlightInterruptPolicy)>,
     trace: gateway_core::diagnostics::TraceContext,
 ) -> Result<CodexWebSocketStreamingExchange, CodexWebSocketExchangeError> {
@@ -696,15 +698,18 @@ pub(crate) async fn execute_prepared_response_create_request_stream(
         .capture_request("upstream.request.body", request.payload_text().as_bytes())
         .await;
     let permits_fresh_connection = request.continuation().permits_fresh_connection();
-    match websocket.upload(request.payload_text).await {
+    let fragmented_upload = request.payload_text().len() > super::upload::FRAGMENT_BYTES;
+    let interrupted_fragmented_upload = match websocket.upload(request.payload_text).await {
         Ok(super::control::UploadOutcome::Flushed) => {
             trace.record("upstream.payload.sent", serde_json::json!({}));
+            false
         }
         Ok(super::control::UploadOutcome::InterruptedWithReply) => {
             trace.record(
                 "upstream.upload.interrupted",
                 serde_json::json!({"connectionId": websocket.connection_id().to_string()}),
             );
+            allow_interrupted_upload_fallback && fragmented_upload
         }
         Err(error) => {
             let not_started = matches!(error, CodexWebSocketExchangeError::SendNotStarted);
@@ -736,7 +741,7 @@ pub(crate) async fn execute_prepared_response_create_request_stream(
             };
             return Err(error.with_connection_observation(observation));
         }
-    }
+    };
     let connection_local_available = lease.is_some() && !websocket.is_closed();
     let pool_return = lease.map(|lease| WebSocketStreamPoolReturn {
         lease,
@@ -751,8 +756,11 @@ pub(crate) async fn execute_prepared_response_create_request_stream(
         websocket,
         metadata,
         pool_return,
-        generate,
-        stream_idle_timeout,
+        WebSocketResponseOptions {
+            generate,
+            interrupted_fragmented_upload,
+            stream_idle_timeout,
+        },
         trace,
         response_control,
     )

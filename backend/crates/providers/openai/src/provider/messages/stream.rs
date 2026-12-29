@@ -468,6 +468,7 @@ fn message_failure(
         ),
         None,
         replay_boundary,
+        None,
     )
 }
 
@@ -486,6 +487,7 @@ async fn observed_frame(
                 diagnostics,
                 &[],
                 ReplayBoundary::from_semantic_output(state.semantic_output_seen),
+                None,
             );
             apply_failure(failure_context, request.lease.account(), &failure).await;
             Err(failure.error)

@@ -18,7 +18,8 @@ struct ClientFrame {
 
 #[tokio::test]
 async fn official_websocket_wire_fingerprint_should_remain_aligned() {
-    let mut request = CodexResponsesRequest::from_body(
+    let payload = gateway_core::operation::ProtocolPayload::json_object(
+        "openai",
         json!({
             "model": "gpt-5.5",
             "instructions": "be brief",
@@ -37,11 +38,28 @@ async fn official_websocket_wire_fingerprint_should_remain_aligned() {
         .as_object()
         .expect("request object")
         .clone(),
-    );
+    )
+    .unwrap()
+    .with_context(Map::from_iter([(
+        "opaque_request_headers".to_owned(),
+        json!([
+            ["x-codex-beta-features", STANDARD.encode("feature-a")],
+            ["x-codex-exclude", STANDARD.encode("tools")],
+            [
+                "x-codex-exclude-stream-fields",
+                STANDARD.encode("delta.sequence_number"),
+            ],
+        ]),
+    )]));
+    let mut request = provider_openai::encode_generate_request(
+        &gateway_core::operation::GenerateRequest::from_protocol_payload(payload),
+        "gpt-5.5",
+        None,
+    )
+    .unwrap();
     request.use_websocket = true;
     request.local_conversation_id = Some("conversation-fingerprint".to_owned());
     request.turn_metadata = Some(r#"{"kind":"fingerprint"}"#.to_owned());
-    request.beta_features = Some("feature-a".to_owned());
     request.version = Some("26.908.40834".to_owned());
     request.codex_window_id = Some("window-fingerprint".to_owned());
     let context = CodexRequestContext {
@@ -78,6 +96,8 @@ async fn official_websocket_wire_fingerprint_should_remain_aligned() {
             "originator",
             "openai-beta",
             "version",
+            "x-codex-exclude-stream-fields",
+            "x-codex-exclude",
             "x-codex-beta-features",
             "x-client-request-id",
             "session-id",
@@ -153,6 +173,7 @@ async fn official_websocket_wire_fingerprint_should_remain_aligned() {
             "prompt_cache_key",
             "generate",
             "client_metadata",
+            "request_country",
         ]
     );
 }
@@ -457,7 +478,12 @@ async fn assert_pong_during_upload(deflate: bool) {
 
 #[tokio::test]
 async fn partial_upload_honors_peer_reply_and_keeps_bare_disconnect_ambiguous() {
-    for case in ["size_close", "error_then_close", "disconnect"] {
+    for case in [
+        "size_close",
+        "empty_close",
+        "error_then_close",
+        "disconnect",
+    ] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (client, request) = large_upload_client(listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -475,8 +501,13 @@ async fn partial_upload_honors_peer_reply_and_keeps_bare_disconnect_ambiguous() 
                 )
                 .await;
             }
-            stream.write_all(&[0x88, 2, 0x03, 0xf1]).await.unwrap();
-            if case == "size_close" {
+            let close_frame: &[u8] = if case == "empty_close" {
+                &[0x88, 0]
+            } else {
+                &[0x88, 2, 0x03, 0xf1]
+            };
+            stream.write_all(close_frame).await.unwrap();
+            if matches!(case, "size_close" | "empty_close") {
                 let (mut http, _) = listener.accept().await.unwrap();
                 let body = read_http_request_with_body(&mut http).await;
                 assert!(body.starts_with(b"POST /codex/responses "));
@@ -487,14 +518,15 @@ async fn partial_upload_honors_peer_reply_and_keeps_bare_disconnect_ambiguous() 
                     .ok();
             }
         });
+        let trace = gateway_core::diagnostics::TraceContext::new(case);
         let result = timeout(
             Duration::from_secs(15),
-            client.create_response_stream(&request, request_context(case, None)),
+            client.create_response_stream(&request, request_context(case, None).with_trace(&trace)),
         )
         .await
         .expect("upload must not wait for its write timeout");
         match case {
-            "size_close" => {
+            "size_close" | "empty_close" => {
                 let mut response = result.unwrap();
                 assert_eq!(
                     response.transport_metrics.decision,
@@ -503,6 +535,14 @@ async fn partial_upload_honors_peer_reply_and_keeps_bare_disconnect_ambiguous() 
                 assert_eq!(response.transport, CodexBackendTransport::HttpSse);
                 while let Some(chunk) = response.body.next().await {
                     chunk.unwrap();
+                }
+                if case == "empty_close" {
+                    let snapshot = trace.snapshot().unwrap();
+                    assert!(snapshot["events"].as_array().unwrap().iter().any(|event| {
+                        event["stage"] == "transport.fallback"
+                            && event["data"]["reason"] == "websocket_upload_interrupted_close"
+                            && event["data"]["closeCode"].is_null()
+                    }));
                 }
             }
             "error_then_close" => {
@@ -535,6 +575,69 @@ async fn partial_upload_honors_peer_reply_and_keeps_bare_disconnect_ambiguous() 
                 ));
             }
         }
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn empty_close_does_not_fallback_for_small_payload_or_warmup() {
+    for warmup in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = CodexBackendClient::new(
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+            format!("http://{addr}"),
+            test_wire_profile(),
+        )
+        .with_websocket_pool(Arc::new(CodexWebSocketPool::default()));
+        let mut request = if warmup {
+            let mut body = codex_request("gpt-test", "x".repeat(16 * 1024 * 1024), vec![])
+                .body()
+                .clone();
+            body.insert("generate".into(), json!(false));
+            CodexResponsesRequest::from_body(body)
+        } else {
+            codex_request("gpt-test", "small", vec![])
+        };
+        request.use_websocket = true;
+        request.local_conversation_id = Some(if warmup {
+            "warmup-empty-close".into()
+        } else {
+            "small-empty-close".into()
+        });
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            upgrade_raw_socket(&mut stream, false).await;
+            let first = stream.read_u8().await.unwrap();
+            assert_eq!(first, if warmup { 0x01 } else { 0x81 });
+            stream.write_all(&[0x88, 0]).await.unwrap();
+            tokio::io::copy(&mut stream, &mut tokio::io::sink())
+                .await
+                .ok();
+        });
+        let result = timeout(
+            Duration::from_secs(15),
+            client.create_response_stream(
+                &request,
+                request_context("empty-close-guard", Some("acct_empty_close")),
+            ),
+        )
+        .await
+        .expect("empty close guard must not time out");
+        let err = match result {
+            Err(error) => error,
+            Ok(mut response) => {
+                assert_eq!(response.transport, CodexBackendTransport::WebSocket);
+                response.body.next().await.unwrap().unwrap_err()
+            }
+        };
+        let CodexClientError::WebSocket(error) = err else {
+            panic!("expected WebSocket failure")
+        };
+        let close = error.close_before_terminal().unwrap_or_else(|| {
+            panic!("empty close frame should be preserved (warmup={warmup}): {error:?}")
+        });
+        assert_eq!(close.code(), None);
         server.await.unwrap();
     }
 }

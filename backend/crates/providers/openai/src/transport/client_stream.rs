@@ -26,7 +26,7 @@ use tokio_tungstenite::tungstenite::handshake::client::generate_key;
 use crate::transport::{
     diagnostics::CodexUpstreamSendPhase,
     endpoints::endpoint_url,
-    headers::websocket_header_pairs,
+    headers::{core_http_response_headers, websocket_header_pairs},
     protocol::{
         responses::{
             CodexResponsesRequest, HistoryProtocol, TransportRequirement,
@@ -110,6 +110,10 @@ impl CodexBackendClient {
                 &mut headers,
                 Some(&mut projection.restore_privacy),
             )?;
+            // 上下文和隐私规则可能移除再写入同名头，在最后一次改写后恢复 Core 顺序
+            if self.uses_core_response_header_order(&profile) {
+                headers = core_http_response_headers(&headers);
+            }
             if self.protocol == OpenAiUpstreamProtocol::Codex
                 && let Some(body) = projection.body.as_object_mut()
             {
@@ -161,7 +165,16 @@ impl CodexBackendClient {
         super::diagnostics::request::capture_body(&trace, &outbound).await;
         let client = self.http_opening_client()?;
         let headers_started_at = Instant::now();
-        let response = super::encoding::execute(&client, outbound).await?;
+        // 成功响应头结束建立期限，不能让 reqwest 的总超时截断持续输出的 SSE
+        let deadline = tokio::time::Instant::now() + UPSTREAM_STREAM_IDLE_TIMEOUT;
+        let response =
+            tokio::time::timeout_at(deadline, super::encoding::execute(&client, outbound))
+                .await
+                .map_err(|source| CodexClientError::StreamSetupTimeout {
+                    timeout: UPSTREAM_STREAM_IDLE_TIMEOUT,
+                    source,
+                    headers: None,
+                })??;
         let upstream_headers_ms = elapsed_duration_millis(headers_started_at.elapsed());
         let http_version = http_version_name(response.version()).to_string();
         let status = response.status();
@@ -183,26 +196,41 @@ impl CodexBackendClient {
         let rate_limit_headers = response_meta::rate_limit_headers(response.headers());
         let response_metadata = response_meta::response_metadata(response.headers());
         let retry_after_seconds = retry_after_seconds(response.headers(), None);
+        let transport_metrics = CodexTransportMetrics {
+            upstream_headers_ms: Some(upstream_headers_ms),
+            http_version: Some(http_version),
+            ..CodexTransportMetrics::default()
+        };
 
         if !status.is_success() {
             let content_type = response
                 .headers()
                 .get(CONTENT_TYPE)
                 .map(|value| value.as_bytes().to_vec());
-            let client_headers = response_meta::client_headers(response.headers());
-            let raw_body = read_error_response_body(response).await.map_err(|source| {
-                CodexClientError::ErrorBodyRead {
-                    source,
-                    status,
-                    diagnostics: Box::new(diagnostics.clone()),
-                    transport: CodexBackendTransport::HttpSse,
-                    transport_metrics: Box::new(CodexTransportMetrics {
-                        upstream_headers_ms: Some(upstream_headers_ms),
-                        http_version: Some(http_version.clone()),
-                        ..CodexTransportMetrics::default()
-                    }),
-                }
-            })?;
+            let raw_body =
+                match tokio::time::timeout_at(deadline, read_error_response_body(response)).await {
+                    Ok(Ok(body)) => body,
+                    Ok(Err(source)) => {
+                        return Err(CodexClientError::ErrorBodyRead {
+                            source,
+                            status,
+                            diagnostics: Box::new(diagnostics),
+                            transport: CodexBackendTransport::HttpSse,
+                            transport_metrics: Box::new(transport_metrics),
+                        });
+                    }
+                    Err(source) => {
+                        return Err(CodexClientError::StreamSetupTimeout {
+                            timeout: UPSTREAM_STREAM_IDLE_TIMEOUT,
+                            source,
+                            headers: Some(Box::new(CodexStreamSetupHeaders {
+                                diagnostics,
+                                response_metadata,
+                                transport_metrics,
+                            })),
+                        });
+                    }
+                };
             trace.capture("upstream.error.body", &raw_body);
             let body = String::from_utf8_lossy(&raw_body).into_owned();
             let retry_after_seconds =
@@ -213,7 +241,7 @@ impl CodexBackendClient {
                 client_response: Some(Box::new(CodexClientVisibleUpstreamResponse::new(
                     status,
                     content_type,
-                    client_headers,
+                    response_metadata.client_headers,
                     raw_body,
                 ))),
                 retry_after_seconds,
@@ -221,11 +249,7 @@ impl CodexBackendClient {
                 set_cookie_headers,
                 rate_limit_headers,
                 transport: CodexBackendTransport::HttpSse,
-                transport_metrics: Box::new(CodexTransportMetrics {
-                    upstream_headers_ms: Some(upstream_headers_ms),
-                    http_version: Some(http_version),
-                    ..CodexTransportMetrics::default()
-                }),
+                transport_metrics: Box::new(transport_metrics),
                 send_phase: CodexUpstreamSendPhase::AfterPayload,
             });
         }
@@ -237,6 +261,7 @@ impl CodexBackendClient {
             .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"chunked"))
             .then(HttpFinalChunk::default);
         Ok(CodexBackendStreamingResponse {
+            automatic_continuation: false,
             routing_affinity: None,
             body: observe_http_sse_rate_limits(
                 http_sse_stream(response, trace, final_chunk.clone()),
@@ -253,11 +278,7 @@ impl CodexBackendClient {
             websocket_pool_decision: None,
             diagnostics,
             response_metadata,
-            transport_metrics: CodexTransportMetrics {
-                upstream_headers_ms: Some(upstream_headers_ms),
-                http_version: Some(http_version),
-                ..CodexTransportMetrics::default()
-            },
+            transport_metrics,
             connection_local_continuation: false,
         })
     }
@@ -444,7 +465,7 @@ impl CodexBackendClient {
             &self.base_url,
             self.protocol.responses_path(),
             &generate_key(),
-            websocket_header_pairs(&headers),
+            websocket_header_pairs(&headers, self.uses_core_response_header_order(&profile)),
             websocket_request,
         );
         opening.connection.outbound_proxy = self.outbound_proxy.clone();
@@ -738,9 +759,12 @@ impl CodexBackendClient {
             pool_log_context.as_ref(),
             prepared.pool_decision(),
         );
+        let automatic_continuation = projection.original.previous_response_id().is_none()
+            && websocket_request.previous_response_id().is_some();
         Ok(PreparedResponseTransport {
             requirement,
             route: PreparedResponseRoute::WebSocket(Box::new(PreparedWebSocketRoute {
+                automatic_continuation,
                 request: websocket_create,
                 prepared,
             })),
@@ -787,6 +811,7 @@ impl CodexBackendClient {
             }
             PreparedResponseRoute::WebSocket(route) => {
                 let PreparedWebSocketRoute {
+                    automatic_continuation,
                     request: websocket_request,
                     prepared,
                 } = *route;
@@ -806,6 +831,7 @@ impl CodexBackendClient {
                     websocket_request,
                     request.generate(),
                     prepared,
+                    requirement.allows_pre_send_http_fallback(),
                     control,
                     context
                         .trace
@@ -825,6 +851,31 @@ impl CodexBackendClient {
                             "transport.fallback", serde_json::json!({
                                 "to": "http_sse", "reason": "websocket_message_too_large", "closeCode": 1009,
                                 "requirement": requirement.as_str(), "payloadBytes": payload_bytes,
+                            }),
+                        );
+                        let mut metrics = metrics;
+                        metrics.decision =
+                            Some(CodexTransportDecision::Http2WebSocketMessageTooLarge);
+                        return self
+                            .http_stream_with_metrics(request, context, metrics)
+                            .await;
+                    }
+                    Err(error)
+                        if error.is_empty_close()
+                            && requirement.allows_pre_send_http_fallback() =>
+                    {
+                        // 分片大包上传中途收到上游无码 Close，跳过重复 WS 重试直接转 HTTP SSE
+                        if let Some(budget) = &self.connection_budget {
+                            budget.complete();
+                        }
+                        context.trace.cloned().unwrap_or_default().record(
+                            "transport.fallback",
+                            serde_json::json!({
+                                "to": "http_sse",
+                                "reason": "websocket_upload_interrupted_close",
+                                "closeCode": serde_json::Value::Null,
+                                "requirement": requirement.as_str(),
+                                "payloadBytes": payload_bytes,
                             }),
                         );
                         let mut metrics = metrics;
@@ -861,6 +912,7 @@ impl CodexBackendClient {
                     Ok(frame)
                 });
                 Ok(CodexBackendStreamingResponse {
+                    automatic_continuation,
                     final_chunk: None,
                     routing_affinity: (self.protocol == OpenAiUpstreamProtocol::Codex)
                         .then_some(exchange.routing_affinity)
