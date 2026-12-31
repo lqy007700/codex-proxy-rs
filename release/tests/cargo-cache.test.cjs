@@ -59,7 +59,7 @@ for (const image of ['', 'rust:1.99.1-bookworm@sha256:fixture']) {
     try {
       assert.equal(result.status, 0, result.stderr);
       const args = readFileSync(path.join(directory, 'compiler-arguments'), 'utf8');
-      assert.match(args, /cargo build --release --locked --timings --target x86_64-unknown-linux-gnu --bin codex-proxy-rs|^build --release --locked --timings --target x86_64-unknown-linux-gnu --bin codex-proxy-rs/);
+      assert.match(args, /cargo build --config apps\/gateway\/jemalloc\.toml --release --locked --timings --target x86_64-unknown-linux-gnu --bin codex-proxy-rs|^build --config apps\/gateway\/jemalloc\.toml --release --locked --timings --target x86_64-unknown-linux-gnu --bin codex-proxy-rs/);
       if (image) {
         for (const field of ['CPR_VERSION', 'CPR_GIT_SHA', 'CPR_BUILD_TIME', 'CPR_BUILD_TYPE'])
           assert.ok(args.includes(`-e ${field}`));
