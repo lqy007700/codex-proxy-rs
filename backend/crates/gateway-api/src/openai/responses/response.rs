@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use bytes::Bytes;
 use gateway_core::event::{GatewayEvent, ProtocolWireEvent, ProviderEvent};
+use gateway_protocol::openai::is_model_refresh_header;
 use gateway_protocol::openai::sse::{
     encode_sse_event_with_metadata, response_failed_sse_data_from_error_event,
 };
@@ -335,10 +336,11 @@ fn client_payload(wire: &ProtocolWireEvent) -> Option<Value> {
         .flat_map(|value| value.split(','))
         .map(|name| name.trim().to_ascii_lowercase())
         .collect();
-    if headers
-        .keys()
-        .all(|name| super::response_header_is_forwardable(name, &connection_options))
-    {
+    let forwardable = |name: &str| {
+        super::response_header_is_forwardable(name, &connection_options)
+            && !is_model_refresh_header(name)
+    };
+    if headers.keys().all(|name| forwardable(name)) {
         return None;
     }
     // 只剥离既有响应头隔离策略禁止的字段，metadata 业务扩展保持不透明
@@ -346,7 +348,7 @@ fn client_payload(wire: &ProtocolWireEvent) -> Option<Value> {
     projected
         .get_mut("headers")?
         .as_object_mut()?
-        .retain(|name, _| super::response_header_is_forwardable(name, &connection_options));
+        .retain(|name, _| forwardable(name));
     Some(projected)
 }
 

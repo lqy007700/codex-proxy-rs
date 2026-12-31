@@ -25,9 +25,12 @@ pub(super) async fn receive(
 ) -> Result<Received, RequestDecodeError> {
     // 鉴权通过后先检查编码，避免等待或缓存无法处理的上传
     let encoding = RequestEncoding::from_headers(headers)?;
+    let upper = body
+        .size_hint()
+        .upper()
+        .and_then(|n| usize::try_from(n).ok());
     if matches!(encoding, RequestEncoding::Gzip | RequestEncoding::Deflate)
-        || (encoding == RequestEncoding::Identity
-            && body.size_hint().upper().is_some_and(|n| n < 128 * 1024))
+        || (encoding == RequestEncoding::Identity && upper.is_some_and(|n| n < 128 * 1024))
     {
         let bytes = axum::body::to_bytes(body, usize::MAX)
             .await
@@ -37,6 +40,7 @@ pub(super) async fn receive(
 
     let mut output = JsonBodyBuffer::default();
     let mut decoder = None;
+    let mut encoded_bytes = 0usize;
     while let Some(frame) = body.frame().await {
         let Ok(data) = frame
             .map_err(|_| RequestDecodeError::MalformedJson)?
@@ -47,6 +51,7 @@ pub(super) async fn receive(
         if data.is_empty() {
             continue;
         }
+        encoded_bytes = encoded_bytes.saturating_add(data.len());
         if decoder.is_none() && output.is_empty() {
             // 单帧没有可重叠的上传时间，直接复用已有正文
             if body.is_end_stream() {
@@ -59,8 +64,9 @@ pub(super) async fn receive(
         if let Some(decoder) = &mut decoder {
             decoder.push(&data, &mut output, limit)?;
         } else {
-            // 沿用普通正文不受解压大小设置约束的合同
-            output.append(&data, usize::MAX);
+            // 只限制未压缩正文的扩容幅度，不按声明长度提前分配或拒绝实际收到的数据
+            let capacity = upper.filter(|&n| n >= encoded_bytes).unwrap_or(usize::MAX);
+            output.append(&data, capacity);
         }
     }
     if decoder.is_some_and(|decoder| !decoder.finished) {

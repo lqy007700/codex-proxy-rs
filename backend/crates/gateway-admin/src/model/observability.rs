@@ -835,6 +835,8 @@ pub struct DashboardObservation {
     pub analytics: AnalyticsMetadata,
     pub range: TimeRange,
     pub totals: DashboardTotals,
+    /// 查询区间的请求汇总，与趋势各时间桶来自同一快照
+    pub requests: RequestMetrics,
     pub yesterday: RequestMetrics,
     pub provider_accounts: AccountPoolMetrics,
     pub runtime_slots: Option<DashboardRuntimeSlots>,
@@ -1365,9 +1367,9 @@ pub struct TrendSummary {
     pub average_latency_ms: Option<u64>,
     pub max_latency_ms: Option<u64>,
     pub min_latency_ms: Option<u64>,
-    pub peak_first_token_p95_ms: Option<f64>,
-    pub peak_latency_p95_ms: Option<f64>,
-    pub minimum_output_throughput_p50: Option<u64>,
+    pub first_token_p95_ms: Option<PercentileMilliseconds>,
+    pub latency_p95_ms: Option<PercentileMilliseconds>,
+    pub output_throughput_p50: Option<u64>,
     pub success_rate: Option<f64>,
     pub cache_hit_request_rate: Option<f64>,
     pub costs: Vec<CurrencyCost>,
@@ -1704,4 +1706,24 @@ pub struct DiagnosticsResult {
     pub analytics: AnalyticsMetadata,
     pub dimension: DiagnosticDimension,
     pub items: Vec<DiagnosticsItem>,
+}
+
+/// 活跃租约与等待队位独立读取，无法观测时保留未知
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QueueCounts {
+    pub in_flight: Option<usize>,
+    pub waiting: Option<usize>,
+}
+
+/// 账号普通池与 Guardian 预留池的实时队列快照
+pub struct AccountQueues {
+    pub account_id: gateway_core::account::ProviderAccountId,
+    pub ordinary: QueueCounts,
+    pub reserved: QueueCounts,
+}
+
+/// 管理端批量查询返回的账号与 Client Key 实时队列快照
+pub struct QueueSnapshot {
+    pub accounts: Vec<AccountQueues>,
+    pub client_keys: Vec<(gateway_core::policy::ClientApiKeyId, QueueCounts)>,
 }

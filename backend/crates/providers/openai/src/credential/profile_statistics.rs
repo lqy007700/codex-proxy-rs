@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use gateway_core::account::ProviderAccountId;
+use gateway_core::account::{ProviderAccount, ProviderAccountId};
 use gateway_core::provider_ports::ProviderRuntimePolicyPort;
 use reqwest::Client;
 use thiserror::Error;
@@ -19,12 +19,20 @@ use crate::transport::{
     CodexProfileStatistics,
 };
 
-use super::{CodexCredentialRepository, account_request::AccountRequestIdentity};
+use super::{
+    CodexCredentialRepository, CredentialRepositoryError, account_request::AccountRequestIdentity,
+};
 
 const PROFILE_AVATAR_SOURCE_TTL: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Error)]
 pub enum CodexProfileStatisticsError {
+    #[error("Codex profile queries require an OAuth account")]
+    UnsupportedAuthentication,
+    #[error("Codex subscription proxy binding changed")]
+    ProxyBindingChanged,
+    #[error("Codex account changed while loading credentials")]
+    AccountChanged,
     #[error("Codex profile-statistics credential data is invalid")]
     InvalidCredentialData,
     #[error("Codex OAuth access token must be refreshed before querying profile statistics")]
@@ -46,6 +54,9 @@ pub enum CodexProfileStatisticsError {
 impl std::fmt::Debug for CodexProfileStatisticsError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::UnsupportedAuthentication => formatter.write_str("UnsupportedAuthentication"),
+            Self::ProxyBindingChanged => formatter.write_str("ProxyBindingChanged"),
+            Self::AccountChanged => formatter.write_str("AccountChanged"),
             Self::InvalidCredentialData => formatter.write_str("InvalidCredentialData"),
             Self::CredentialRefreshRequired { .. } => {
                 formatter.write_str("CredentialRefreshRequired { upstream_body: <redacted> }")
@@ -153,10 +164,15 @@ impl CodexCredentialProfileService {
     /// 订阅只按需读取；不缓存、不刷新凭据，也不更新额度状态
     pub async fn subscription(
         &self,
-        account_id: &ProviderAccountId,
+        account: ProviderAccount,
+        expected_proxy: Option<&gateway_core::account::OutboundProxy>,
     ) -> Result<Option<CodexSubscription>, CodexProfileStatisticsError> {
-        let identity = self.account_identity(account_id).await?;
-        let Some(upstream_account_id) = identity.account.upstream_account_id() else {
+        if expected_proxy.is_some() && account.outbound_proxy() != expected_proxy {
+            return Err(CodexProfileStatisticsError::ProxyBindingChanged);
+        }
+        let identity = self.authenticate(account).await?;
+        let account = &identity.account;
+        let Some(upstream_account_id) = account.upstream_account_id() else {
             return Ok(None);
         };
         let request_id = format!("subscription_{}", Uuid::now_v7().simple());
@@ -165,19 +181,21 @@ impl CodexCredentialProfileService {
             .await?
             .fetch_subscription(identity.context(&request_id), upstream_account_id)
             .await;
-        // 请求期间重新授权、换绑或删除账号时，丢弃旧身份的结果
+        // 请求期间重新授权、变更代理、换绑或删除账号时，丢弃旧身份或旧出口的结果
         let current = self
             .repository
             .store()
-            .get_account(account_id)
+            .get_account(account.id())
             .await
             .map_err(|error| CodexProfileStatisticsError::Store {
                 detail: error.to_string(),
             })?;
         if !current.is_some_and(|current| {
-            current.provider() == identity.account.provider()
-                && current.revision() == identity.account.revision()
+            current.provider() == account.provider()
+                && current.revision() == account.revision()
+                && current.upstream_user_id() == account.upstream_user_id()
                 && current.upstream_account_id() == Some(upstream_account_id)
+                && current.outbound_proxy() == account.outbound_proxy()
         }) {
             return Ok(None);
         }
@@ -225,6 +243,16 @@ impl CodexCredentialProfileService {
             })?
             .filter(|account| account.provider().as_str() == "openai")
             .ok_or(CodexProfileStatisticsError::NotFound)?;
+        self.authenticate(account).await
+    }
+
+    async fn authenticate(
+        &self,
+        account: ProviderAccount,
+    ) -> Result<AccountRequestIdentity, CodexProfileStatisticsError> {
+        if account.authentication_kind() != crate::credential::CODEX_AUTHENTICATION_KIND_OAUTH {
+            return Err(CodexProfileStatisticsError::UnsupportedAuthentication);
+        }
         if account
             .access_token_expires_at()
             .is_some_and(|expires_at| expires_at <= SystemTime::now())
@@ -236,7 +264,17 @@ impl CodexCredentialProfileService {
         self.repository
             .load_account_request_identity(account)
             .await
-            .map_err(|_| CodexProfileStatisticsError::InvalidCredentialData)
+            .map_err(|error| match error {
+                CredentialRepositoryError::RevisionConflict(_) => {
+                    CodexProfileStatisticsError::AccountChanged
+                }
+                CredentialRepositoryError::Store(error) => CodexProfileStatisticsError::Store {
+                    detail: error.to_string(),
+                },
+                CredentialRepositoryError::InvalidCredentialData(_) => {
+                    CodexProfileStatisticsError::InvalidCredentialData
+                }
+            })
     }
 
     pub async fn profile_avatar(

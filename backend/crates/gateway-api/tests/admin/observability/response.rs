@@ -25,6 +25,7 @@ async fn dashboard_summary_should_include_quota_exhaustion_in_unavailable_headli
         .dashboard_observation
         .lock()
         .expect("dashboard observation") = Some(DashboardObservation {
+        requests: Default::default(),
         yesterday: Default::default(),
         analytics: gateway_admin::model::observability::AnalyticsMetadata {
             coverage_start: Some(now - Duration::hours(1)),
@@ -131,6 +132,7 @@ async fn dashboard_summary_should_keep_yesterday_comparison_separate_from_today_
         .dashboard_observation
         .lock()
         .expect("dashboard observation") = Some(DashboardObservation {
+        requests: Default::default(),
         yesterday: RequestMetrics {
             request_count: 7,
             input_tokens: 400,
@@ -224,6 +226,7 @@ async fn dashboard_summary_should_default_to_current_deployment_day() {
         .dashboard_observation
         .lock()
         .expect("dashboard observation") = Some(DashboardObservation {
+        requests: Default::default(),
         yesterday: Default::default(),
         analytics: Default::default(),
         runtime_slots: None,
@@ -1327,6 +1330,7 @@ async fn calendar_queries_and_display_follow_deployment_timezone_with_one_anchor
         let fixture = AdminTestFixture::with_timezone(timezone).await;
         fixture.auth.insert_session("valid-session");
         *fixture.dashboard_observation.lock().unwrap() = Some(DashboardObservation {
+            requests: Default::default(),
             yesterday: Default::default(),
             analytics: gateway_admin::model::observability::AnalyticsMetadata {
                 coverage_start: Some(range.start),
@@ -1997,4 +2001,164 @@ pub(super) fn ops_error_record() -> gateway_admin::model::observability::OpsErro
         occurred_at: Utc::now(),
         stable_sort_id: "model_request:req_err".to_owned(),
     }
+}
+
+#[tokio::test]
+async fn dashboard_latency_summary_keeps_labels_and_uses_range_percentiles() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode, header},
+    };
+    use chrono::Duration;
+    use gateway_admin::model::observability::{
+        DashboardObservation, Granularity, LatencyPercentiles, PercentileMilliseconds,
+        RequestMetricPoint, RequestMetrics, TimeRange,
+    };
+    use gateway_api::admin::observability;
+    use tower::ServiceExt as _;
+
+    use crate::admin::{AdminTestFixture, AdminTestState};
+
+    let fixture = AdminTestFixture::new().await;
+    fixture.auth.insert_session("valid-session");
+    let now = Utc::now();
+    let requests = RequestMetrics {
+        request_count: 10,
+        first_token_latency_percentiles: LatencyPercentiles {
+            p95_ms: Some(PercentileMilliseconds::new(500.5).unwrap()),
+            ..Default::default()
+        },
+        latency_percentiles: LatencyPercentiles {
+            p95_ms: Some(PercentileMilliseconds::new(47_250.0).unwrap()),
+            ..Default::default()
+        },
+        output_throughput_p50: Some(29),
+        ..Default::default()
+    };
+    let bucket_metrics = RequestMetrics {
+        request_count: 2,
+        first_token_latency_percentiles: LatencyPercentiles {
+            p95_ms: Some(PercentileMilliseconds::new(1_200.0).unwrap()),
+            ..Default::default()
+        },
+        latency_percentiles: LatencyPercentiles {
+            p95_ms: Some(PercentileMilliseconds::new(9_000.0).unwrap()),
+            ..Default::default()
+        },
+        output_throughput_p50: Some(12),
+        ..Default::default()
+    };
+    *fixture.dashboard_observation.lock().unwrap() = Some(DashboardObservation {
+        requests,
+        yesterday: Default::default(),
+        analytics: Default::default(),
+        runtime_slots: None,
+        range: TimeRange::new(now - Duration::hours(1), now).unwrap(),
+        totals: Default::default(),
+        provider_accounts: Default::default(),
+        trend: vec![RequestMetricPoint {
+            bucket_start: now - Duration::minutes(15),
+            granularity: Granularity::FifteenMinutes,
+            metrics: bucket_metrics,
+            cost_coverage: Default::default(),
+            costs: Vec::new(),
+        }],
+        account_usage: Vec::new(),
+        recent_requests: Vec::new(),
+    });
+    let response = observability::router::<AdminTestState>()
+        .with_state(fixture.state())
+        .oneshot(
+            Request::builder()
+                .uri("/api/admin/dashboard/summary?kind=latency")
+                .header(header::COOKIE, "cpr_session=valid-session")
+                .header("x-request-id", "req_dashboard_latency_summary")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    let summary = body["data"]["trend"]["summary"].as_array().unwrap();
+    assert_eq!(
+        summary,
+        &vec![
+            json!({"label": "首字 P95", "value": "501 ms", "ratio": null}),
+            json!({"label": "总耗时 P95", "value": "47.3 s", "ratio": null}),
+            json!({"label": "速率 P50", "value": "29 tok/s", "ratio": null}),
+        ]
+    );
+    assert_eq!(
+        body["data"]["trend"]["points"][0]["firstTokenP95Ms"],
+        1200.0
+    );
+}
+
+#[tokio::test]
+async fn live_queues_require_admin_and_reject_invalid_or_unbounded_queries() {
+    use crate::admin::AdminTestFixture;
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode, header},
+    };
+    use tower::ServiceExt as _;
+
+    let fixture = AdminTestFixture::new().await;
+    fixture.auth.insert_session("valid-session");
+    let app = gateway_api::admin::router().with_state(fixture.state());
+    let query = async |body: serde_json::Value, authenticated: bool| {
+        let mut req = Request::post("/api/admin/queues")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-request-id", "queue-query");
+        if authenticated {
+            req = req.header(header::COOKIE, "cpr_session=valid-session");
+        }
+        app.clone()
+            .oneshot(req.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap()
+    };
+    let valid = json!({"accountIds":["acct_b","acct_a","acct_b"],"clientKeyIds":["key-1"]});
+    assert_eq!(
+        query(valid.clone(), false).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let mut unknown = valid.clone();
+    unknown["extra"] = json!(1);
+    assert_eq!(
+        query(unknown, true).await.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let page = json!({"clientKeyIds": (0..200).map(|n| format!("key-{n}")).collect::<Vec<_>>()});
+    assert_eq!(query(page, true).await.status(), StatusCode::OK);
+    for body in [
+        json!({}),
+        json!({"accountIds":["invalid"]}),
+        json!({"clientKeyIds":[""]}),
+        json!({"accountIds":["acct_a"],"clientKeyIds":vec!["key";200]}),
+    ] {
+        assert_eq!(query(body, true).await.status(), StatusCode::BAD_REQUEST);
+    }
+    let response = query(valid, true).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    let data = &body["data"];
+    assert_eq!(
+        data["accounts"][0],
+        json!({"accountId":"acct_b","ordinary":{"inFlight":4,"waiting":null},"reserved":{"inFlight":null,"waiting":null}})
+    );
+    assert_eq!(
+        data["accounts"][1],
+        json!({"accountId":"acct_a","ordinary":{"inFlight":null,"waiting":null},"reserved":{"inFlight":null,"waiting":null}})
+    );
+    assert_eq!(data["accounts"][2]["accountId"], "acct_b");
+    assert_eq!(
+        data["clientKeys"],
+        json!([{"clientKeyId":"key-1","inFlight":null,"waiting":null}])
+    );
 }

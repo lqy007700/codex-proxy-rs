@@ -519,6 +519,24 @@ impl RedisCredentialLeaseRepository {
         ])
     }
 
+    pub(super) async fn active_counts(
+        &self,
+        ids: &[ProviderAccountId],
+        pool: ProviderConcurrencyPool,
+    ) -> Option<Vec<usize>> {
+        let scope = CredentialLeaseScope::scheduling(pool);
+        super::queues::live_counts(&self.connection, ids, |id| {
+            let request = CredentialLeaseRequest {
+                scope,
+                resource_id: id.as_str().to_owned(),
+                owner_id: String::new(),
+                ttl: Duration::ZERO,
+            };
+            self.keys(&request).ok().map(|[active, _, _]| active)
+        })
+        .await
+    }
+
     fn lease_member(
         request: &CredentialLeaseRequest,
         grant: &CredentialLeaseGrant,

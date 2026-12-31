@@ -64,5 +64,7 @@ pub struct QuotaPauseDecision {
     /// 独立观测无需合并，依赖旧快照的判断必须随写入校验版本
     pub merge_base: Option<QuotaMergeBase>,
     pub limits: AccountQuotaLimits,
+    /// 与快照时间共同校验合并基线，防止同一快照时间内的访问更新被覆盖
+    pub expected_access_observed_at: Option<std::time::SystemTime>,
     pub paused: bool,
 }

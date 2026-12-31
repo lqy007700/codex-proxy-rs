@@ -34,7 +34,7 @@ use crate::{
             ConsumeProviderResetCredit, PrepareCredentialRefresh, ProviderModelCatalogDocument,
             ProviderModels, ProviderProfileAvatar, ProviderQuota, ProviderQuotaReadRequest,
             ProviderQuotaRequest, ProviderQuotaWindow, ProviderResetCreditResult,
-            ProviderResetCredits, QuotaLocalUsageAttribution,
+            ProviderResetCredits, ProviderSubscription, QuotaLocalUsageAttribution,
         },
         quota_forecast::{
             AccountQuotaForecastReport, account_quota_forecasts, quota_forecast_source_window,
@@ -113,6 +113,14 @@ pub trait AccountsService: Send + Sync {
         &self,
         account_id: &ProviderAccountId,
     ) -> Result<AccountQuotaForecastReport, AdminError>;
+
+    async fn subscription(
+        &self,
+        _account_id: &ProviderAccountId,
+        _expected_proxy_id: Option<&str>,
+    ) -> Result<Option<ProviderSubscription>, AdminError> {
+        Err(AdminError::invalid("该服务商不支持订阅查询"))
+    }
 
     async fn personal_info(
         &self,
@@ -897,6 +905,7 @@ impl AccountsService for DefaultAccountsService {
                         crate::model::accounts::PreparedQuotaPause {
                             revision: item.account.credential_revision,
                             observed_at: quota.observed_at,
+                            access_observed_at: item.account.quota.observed_at().map(Into::into),
                             paused: !quota.paused_windows.is_empty(),
                         },
                     );
@@ -1075,6 +1084,30 @@ impl AccountsService for DefaultAccountsService {
         })
     }
 
+    async fn subscription(
+        &self,
+        account_id: &ProviderAccountId,
+        expected_proxy_id: Option<&str>,
+    ) -> Result<Option<ProviderSubscription>, AdminError> {
+        let (item, provider) = self.provider_for_account(account_id).await?;
+        let account = &item.account;
+        // 预期代理只约束当前绑定，调用方不能借此指定新的出口
+        let expected_proxy = match (expected_proxy_id, account.outbound_proxy.as_ref()) {
+            (None, _) => None,
+            (Some(id), Some(proxy))
+                if account.outbound_proxy_enabled
+                    && account.outbound_proxy_id.as_deref() == Some(id) =>
+            {
+                Some(proxy)
+            }
+            _ => return Err(AdminError::conflict("账号代理绑定已变化或不可用")),
+        };
+        provider
+            .subscription(account, expected_proxy)
+            .await
+            .map_err(|error| map_provider_error(error, "provider subscription"))
+    }
+
     async fn personal_info(
         &self,
         account_id: &ProviderAccountId,
@@ -1083,14 +1116,15 @@ impl AccountsService for DefaultAccountsService {
         // 两项读取相互独立；不因其中一项失败而取消另一项，也不触发凭据或额度刷新
         let (profile, subscription) = futures::join!(
             provider.profile_statistics(account_id),
-            provider.subscription(account_id),
+            provider.subscription(&initial.account, None),
         );
         let profile =
             profile.map_err(|error| map_provider_error(error, "provider profile statistics"));
         let subscription = subscription
             .map_err(|error| map_provider_error(error, "provider subscription"))
             .ok()
-            .flatten();
+            .flatten()
+            .filter(|value| value.expires_at.is_some());
 
         // 汇聚等待期间发生重新授权、换绑或删除时，不返回混合身份的数据
         let current = self.load_account(account_id).await?;

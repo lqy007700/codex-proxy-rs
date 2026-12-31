@@ -302,6 +302,7 @@ pub struct BatchUpdateAccounts {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedQuotaPause {
     pub observed_at: Option<DateTime<Utc>>,
+    pub access_observed_at: Option<DateTime<Utc>>,
     pub revision: Revision,
     pub paused: bool,
 }

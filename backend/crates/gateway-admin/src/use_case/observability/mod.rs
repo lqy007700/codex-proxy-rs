@@ -8,18 +8,21 @@ use std::{
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
-use gateway_core::{account::ProviderAccountId, routing::ProviderKind};
+use gateway_core::{
+    account::ProviderAccountId, policy::ClientApiKeyId, provider_ports::ProviderConcurrencyPool,
+    routing::ProviderKind,
+};
 
 use crate::{
     model::{
-        AdminError,
+        AdminError, PageSize,
         observability::{
-            CostCoverage, CurrencyCost, DashboardAccountUsage, DashboardCapacity,
+            AccountQueues, CostCoverage, CurrencyCost, DashboardAccountUsage, DashboardCapacity,
             DashboardPeriodMetrics, DashboardQuery, DashboardResult, DashboardScope, DecimalAmount,
             DiagnosticDimension, DiagnosticsItem, DiagnosticsResult, Granularity, HealthStatus,
             HealthTimeline, HealthTimelinePoint, OpsErrorPage, OpsErrorQuery, ProviderBillingInput,
-            RequestHealth, RequestMetricPoint, RequestMetrics, TimeRange, Trend, TrendKind,
-            TrendPoint, TrendSummary, UsageBilling, UsageBillingProjection,
+            QueueSnapshot, RequestHealth, RequestMetricPoint, RequestMetrics, TimeRange, Trend,
+            TrendKind, TrendPoint, TrendSummary, UsageBilling, UsageBillingProjection,
             UsageCalculatedBillingFact, UsageConcurrencyPoint, UsageDetail, UsageFilter,
             UsageInsights, UsageInsightsCost, UsageInsightsCostPoint, UsageInsightsHealth,
             UsageInsightsHealthPoint, UsageInsightsLoad, UsageInsightsPerformance,
@@ -30,7 +33,7 @@ use crate::{
     ports::{
         provider::{ProviderAdminErrorKind, ProviderAdminRegistry},
         store::{
-            AccountStore, AdminStoreResult, ObservabilityStore, SettingsStore,
+            AccountStore, AdminStoreResult, ObservabilityStore, QueueStore, SettingsStore,
             UsageBillingProjector,
         },
     },
@@ -51,6 +54,11 @@ pub(crate) use store_cache::CachedObservabilityStore;
 /// API 消费的观测控制面服务
 #[async_trait]
 pub trait ObservabilityService: Send + Sync {
+    async fn queue_snapshot(
+        &self,
+        accounts: Vec<ProviderAccountId>,
+        keys: Vec<ClientApiKeyId>,
+    ) -> Result<QueueSnapshot, AdminError>;
     async fn dashboard_summary(
         &self,
         range: TimeRange,
@@ -98,6 +106,7 @@ pub trait ObservabilityService: Send + Sync {
 pub(crate) struct DefaultObservabilityService {
     timezone: gateway_core::time::DeploymentTimeZone,
     store: Arc<dyn ObservabilityStore>,
+    queues: Arc<dyn QueueStore>,
     accounts: Arc<dyn AccountStore>,
     settings: Arc<dyn SettingsStore>,
     providers: ProviderAdminRegistry,
@@ -108,6 +117,7 @@ impl DefaultObservabilityService {
     #[must_use]
     pub(crate) fn new(
         store: Arc<dyn ObservabilityStore>,
+        queues: Arc<dyn QueueStore>,
         accounts: Arc<dyn AccountStore>,
         settings: Arc<dyn SettingsStore>,
         providers: ProviderAdminRegistry,
@@ -117,6 +127,7 @@ impl DefaultObservabilityService {
         Self {
             timezone,
             store,
+            queues,
             accounts,
             settings,
             providers,
@@ -176,19 +187,13 @@ impl DefaultObservabilityService {
             observation.totals.cached_input_tokens,
             observation.totals.input_tokens,
         );
-        let (first_token_latency_sum_ms, first_token_latency_count) = observation
-            .trend
-            .iter()
-            .fold((0_u64, 0_u64), |(sum, count), point| {
-                (
-                    sum.saturating_add(point.metrics.first_token_latency_sum_ms),
-                    count.saturating_add(point.metrics.first_token_latency_count),
-                )
-            });
-        let average_first_token_latency_ms =
-            average(first_token_latency_sum_ms, first_token_latency_count);
+        let average_first_token_latency_ms = average(
+            observation.requests.first_token_latency_sum_ms,
+            observation.requests.first_token_latency_count,
+        );
         let trend = trend(
             kind,
+            &observation.requests,
             observation.trend.clone(),
             observation.analytics.clone(),
         )?;
@@ -239,6 +244,42 @@ impl DefaultObservabilityService {
 
 #[async_trait]
 impl ObservabilityService for DefaultObservabilityService {
+    async fn queue_snapshot(
+        &self,
+        accounts: Vec<ProviderAccountId>,
+        keys: Vec<ClientApiKeyId>,
+    ) -> Result<QueueSnapshot, AdminError> {
+        let limit = usize::from(PageSize::MAX);
+        if !(1..=limit).contains(&(accounts.len() + keys.len())) {
+            return Err(AdminError::invalid(format!(
+                "账号和 Key 的 ID 数量合计须为 1 到 {limit} 个"
+            )));
+        }
+        let (ordinary, reserved, counts) = tokio::join!(
+            self.queues
+                .accounts(&accounts, ProviderConcurrencyPool::Shared),
+            self.queues
+                .accounts(&accounts, ProviderConcurrencyPool::Reserved),
+            self.queues.keys(&keys),
+        );
+        Ok(QueueSnapshot {
+            accounts: accounts
+                .into_iter()
+                .enumerate()
+                .map(|(i, account_id)| AccountQueues {
+                    account_id,
+                    ordinary: ordinary.get(i).copied().unwrap_or_default(),
+                    reserved: reserved.get(i).copied().unwrap_or_default(),
+                })
+                .collect(),
+            client_keys: keys
+                .into_iter()
+                .enumerate()
+                .map(|(i, id)| (id, counts.get(i).copied().unwrap_or_default()))
+                .collect(),
+        })
+    }
+
     async fn export_diagnostics(
         &self,
         target: crate::model::diagnostics::DiagnosticTarget,
@@ -269,7 +310,12 @@ impl ObservabilityService for DefaultObservabilityService {
             )
             .await
             .map_err(|error| map_store_error(error, "dashboard trend"))?;
-        trend(kind, observation.trend, observation.overview.analytics)
+        trend(
+            kind,
+            &observation.overview.requests,
+            observation.trend,
+            observation.overview.analytics,
+        )
     }
 
     async fn usage_records(&self, query: UsageQuery) -> Result<UsagePage, AdminError> {
@@ -1060,14 +1106,13 @@ pub(super) fn health_timeline_at(
 
 fn trend(
     kind: TrendKind,
+    metrics: &RequestMetrics,
     points: Vec<RequestMetricPoint>,
     analytics: crate::model::analytics::AnalyticsMetadata,
 ) -> Result<Trend, AdminError> {
-    let mut metrics = RequestMetrics::default();
     let mut coverage = CostCoverage::default();
     let mut costs = BTreeMap::<String, DecimalAmount>::new();
     for point in &points {
-        add_request_metrics(&mut metrics, &point.metrics);
         coverage.provider_reported_count = coverage
             .provider_reported_count
             .saturating_add(point.cost_coverage.provider_reported_count);
@@ -1094,27 +1139,13 @@ fn trend(
         }
     }
     let average_latency_ms = average(metrics.latency_sum_ms, metrics.latency_count);
-    let health = RequestHealth::from_metrics(&metrics);
+    let health = RequestHealth::from_metrics(metrics);
     let error_count = health.non_success_requests();
     let success_rate = health.success_ratio();
     let cache_hit_request_rate = ratio(
         metrics.cache_hit_request_count,
         metrics.cache_eligible_request_count,
     );
-    let peak_first_token_p95_ms = points
-        .iter()
-        .filter_map(|point| point.metrics.first_token_latency_percentiles.p95_ms)
-        .map(|value| value.as_f64())
-        .reduce(f64::max);
-    let peak_latency_p95_ms = points
-        .iter()
-        .filter_map(|point| point.metrics.latency_percentiles.p95_ms)
-        .map(|value| value.as_f64())
-        .reduce(f64::max);
-    let minimum_output_throughput_p50 = points
-        .iter()
-        .filter_map(|point| point.metrics.output_throughput_p50)
-        .min();
     Ok(Trend {
         analytics,
         kind,
@@ -1129,9 +1160,9 @@ fn trend(
             average_latency_ms,
             max_latency_ms: metrics.max_latency_ms,
             min_latency_ms: metrics.min_latency_ms,
-            peak_first_token_p95_ms,
-            peak_latency_p95_ms,
-            minimum_output_throughput_p50,
+            first_token_p95_ms: metrics.first_token_latency_percentiles.p95_ms,
+            latency_p95_ms: metrics.latency_percentiles.p95_ms,
+            output_throughput_p50: metrics.output_throughput_p50,
             success_rate,
             cache_hit_request_rate,
             costs: costs
@@ -1185,54 +1216,6 @@ fn dashboard_period_metrics<'a>(
     result.cached_token_rate = rate_or_zero(result.cached_input_tokens, result.input_tokens);
     result.observed_cached_token_rate = ratio(result.cached_input_tokens, result.input_tokens);
     result
-}
-
-fn add_request_metrics(total: &mut RequestMetrics, value: &RequestMetrics) {
-    total.request_count = total.request_count.saturating_add(value.request_count);
-    total.success_count = total.success_count.saturating_add(value.success_count);
-    total.retry_count = total.retry_count.saturating_add(value.retry_count);
-    total.failure_count = total.failure_count.saturating_add(value.failure_count);
-    total.cancelled_count = total.cancelled_count.saturating_add(value.cancelled_count);
-    total.incomplete_count = total
-        .incomplete_count
-        .saturating_add(value.incomplete_count);
-    total.caller_error_count = total
-        .caller_error_count
-        .saturating_add(value.caller_error_count);
-    total.input_tokens = total.input_tokens.saturating_add(value.input_tokens);
-    total.output_tokens = total.output_tokens.saturating_add(value.output_tokens);
-    total.cached_input_tokens = total
-        .cached_input_tokens
-        .saturating_add(value.cached_input_tokens);
-    total.cache_write_input_tokens = total
-        .cache_write_input_tokens
-        .saturating_add(value.cache_write_input_tokens);
-    total.reasoning_output_tokens = total
-        .reasoning_output_tokens
-        .saturating_add(value.reasoning_output_tokens);
-    total.total_tokens = total.total_tokens.saturating_add(value.total_tokens);
-    total.first_token_latency_sum_ms = total
-        .first_token_latency_sum_ms
-        .saturating_add(value.first_token_latency_sum_ms);
-    total.first_token_latency_count = total
-        .first_token_latency_count
-        .saturating_add(value.first_token_latency_count);
-    total.latency_sum_ms = total.latency_sum_ms.saturating_add(value.latency_sum_ms);
-    total.latency_count = total.latency_count.saturating_add(value.latency_count);
-    total.min_latency_ms = match (total.min_latency_ms, value.min_latency_ms) {
-        (Some(left), Some(right)) => Some(left.min(right)),
-        (left, right) => left.or(right),
-    };
-    total.max_latency_ms = match (total.max_latency_ms, value.max_latency_ms) {
-        (Some(left), Some(right)) => Some(left.max(right)),
-        (left, right) => left.or(right),
-    };
-    total.cache_eligible_request_count = total
-        .cache_eligible_request_count
-        .saturating_add(value.cache_eligible_request_count);
-    total.cache_hit_request_count = total
-        .cache_hit_request_count
-        .saturating_add(value.cache_hit_request_count);
 }
 
 fn average(sum: u64, count: u64) -> Option<u64> {

@@ -69,6 +69,7 @@ async fn quota_pause_merge_requires_current_policy_and_exact_snapshot_version() 
         let mut value = observation(id.as_str(), 1, at);
         value.quota_pause = Some(QuotaPauseDecision {
             limits: limits(95),
+            expected_access_observed_at: None,
             paused,
             merge_base: Some(QuotaMergeBase { observed_at: base }),
         });
@@ -172,6 +173,41 @@ async fn quota_pause_merge_requires_current_policy_and_exact_snapshot_version() 
             .unwrap()
             .quota_paused()
     );
+    let current_at = later + Duration::from_secs(1);
+    let mid = current_at - Duration::from_millis(500);
+    let mut fill_access = merged(Some(current_at), current_at, false);
+    fill_access.state = QuotaState::allowed(mid);
+    assert_eq!(
+        repository
+            .compare_and_swap_quota(fill_access)
+            .await
+            .unwrap(),
+        QuotaWriteOutcome::Updated
+    );
+    assert_eq!(
+        repository
+            .compare_and_swap_quota(merged(
+                Some(current_at),
+                current_at + Duration::from_secs(1),
+                true,
+            ))
+            .await
+            .unwrap(),
+        QuotaWriteOutcome::Conflict
+    );
+    let mut matching_access = merged(Some(current_at), current_at + Duration::from_secs(1), true);
+    matching_access
+        .quota_pause
+        .as_mut()
+        .unwrap()
+        .expected_access_observed_at = Some(mid);
+    assert_eq!(
+        repository
+            .compare_and_swap_quota(matching_access)
+            .await
+            .unwrap(),
+        QuotaWriteOutcome::Updated
+    );
     database.close().await;
 }
 
@@ -212,19 +248,21 @@ async fn batch_quota_limits_roll_back_stale_preparations_and_preserve_omitted_po
                 id.to_owned(),
                 PreparedQuotaPause {
                     observed_at: Some(start.into()),
+                    access_observed_at: None,
                     revision: gateway_admin::model::Revision::new(1).unwrap(),
                     paused: true,
                 },
             )
         })
         .collect();
-    for stale_revision in [true, false] {
+    for stale_case in ["revision", "observed", "access"] {
         let mut stale = pauses.clone();
         let pause = stale.get_mut("acct_b").unwrap();
-        if stale_revision {
-            pause.revision = gateway_admin::model::Revision::new(2).unwrap();
-        } else {
-            pause.observed_at = Some((start - Duration::from_secs(1)).into());
+        match stale_case {
+            "revision" => pause.revision = gateway_admin::model::Revision::new(2).unwrap(),
+            "observed" => pause.observed_at = Some((start - Duration::from_secs(1)).into()),
+            "access" => pause.access_observed_at = Some(start.into()),
+            _ => unreachable!(),
         }
         let mut update = command.clone();
         update.enabled = Some(false);
@@ -299,6 +337,7 @@ async fn batch_quota_limits_roll_back_stale_preparations_and_preserve_omitted_po
     let mut stale = observation("acct_a", 1, start + Duration::from_secs(1));
     stale.quota_pause = Some(QuotaPauseDecision {
         limits: limits(95),
+        expected_access_observed_at: None,
         paused: true,
         merge_base: None,
     });
@@ -355,6 +394,7 @@ async fn proxy_changes_preserve_pause_evidence_and_reject_inflight_quota() {
         initial.expected_connection = Some(connection.clone());
         initial.quota_pause = Some(QuotaPauseDecision {
             limits: limits(95),
+            expected_access_observed_at: None,
             paused: true,
             merge_base: None,
         });
@@ -366,6 +406,7 @@ async fn proxy_changes_preserve_pause_evidence_and_reject_inflight_quota() {
         stale.expected_connection = Some(connection);
         stale.quota_pause = Some(QuotaPauseDecision {
             limits: limits(95),
+            expected_access_observed_at: None,
             paused: false,
             merge_base: Some(QuotaMergeBase {
                 observed_at: Some(start),
@@ -544,6 +585,7 @@ async fn credential_and_identity_revisions_preserve_confirmed_pause_snapshots() 
     let mut initial = observation(id.as_str(), 1, start);
     initial.quota_pause = Some(QuotaPauseDecision {
         limits: limits(95),
+        expected_access_observed_at: None,
         paused: true,
         merge_base: None,
     });

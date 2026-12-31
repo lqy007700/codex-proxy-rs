@@ -1487,15 +1487,6 @@ impl CodexCredentialSelector {
             {
                 excluded.extend(state.excluded_accounts().iter().cloned());
             }
-            // 本地用量上限是临时调度门禁，插件也不能绕过
-            if !diagnostic {
-                excluded.extend(
-                    candidates
-                        .iter()
-                        .filter(|candidate| candidate.account.quota_paused())
-                        .map(|candidate| candidate.account.id().clone()),
-                );
-            }
             // 原生续写归属和显式固定账号优先于会话偏好，不能把增量状态发送给其他账号
             if let Some(required) = pinned_account.as_ref() {
                 excluded.extend(
@@ -1509,6 +1500,18 @@ impl CodexCredentialSelector {
                     .is_some_and(|bound| bound != required)
                 {
                     affinity.escape(AffinityEscapeReason::PinnedAccount);
+                }
+            }
+            // 本地用量上限是临时调度门禁，不可被选号旁路绕过
+            // 记录仅因本地暂停被排除的候选，避免掩盖同时发生的上游耗尽
+            let mut quota_paused_excluded = std::collections::BTreeSet::new();
+            if !diagnostic {
+                for candidate in &candidates {
+                    if candidate.account.quota_paused()
+                        && excluded.insert(candidate.account.id().clone())
+                    {
+                        quota_paused_excluded.insert(candidate.account.id().clone());
+                    }
                 }
             }
             let mut shortest_retry = None;
@@ -1758,8 +1761,10 @@ impl CodexCredentialSelector {
                     }
                     // 只判断本次账号范围；空池、认证失效和租约失败不能伪装成额度耗尽
                     // 策略排除与临时容量阻塞分开，保留繁忙账号的可恢复语义
+                    // 仅因本地暂停被排除的候选仍需参与耗尽判定，保留 429 与重置时间提示
                     let remaining = candidates.iter().filter(|candidate| {
                         !context.excluded_accounts.contains(candidate.account.id())
+                            || quota_paused_excluded.contains(candidate.account.id())
                     });
                     let mut statuses = remaining.clone().map(|candidate| {
                         candidate

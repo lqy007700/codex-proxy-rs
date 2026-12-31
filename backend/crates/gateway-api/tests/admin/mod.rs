@@ -65,7 +65,7 @@ use gateway_admin::{
         store::{
             AccountGroupStore, AccountRuntimeStore, AccountStore, AdminAccountStorePorts,
             AdminStoreError, AdminStoreErrorKind, AdminStorePorts, AdminStoreResult, AuthStore,
-            ClientKeyStore, ObservabilityStore, SettingsStore,
+            ClientKeyStore, ObservabilityStore, QueueStore, SettingsStore,
         },
         system::{
             SystemOperationError, SystemOperationErrorKind, SystemOperations,
@@ -196,6 +196,7 @@ impl AdminTestFixture {
             ),
             auth.clone(),
             client_keys.clone(),
+            unused.clone(),
             unused,
             settings.clone(),
             gateway_admin::ports::backup::BackupStorePorts::disabled(),
@@ -1207,6 +1208,33 @@ struct UnusedStore {
 }
 
 struct UnusedClientKeyVerifier;
+
+#[async_trait]
+impl QueueStore for UnusedStore {
+    async fn accounts(
+        &self,
+        ids: &[ProviderAccountId],
+        pool: gateway_core::provider_ports::ProviderConcurrencyPool,
+    ) -> Vec<gateway_admin::model::observability::QueueCounts> {
+        ids.iter()
+            .map(|id| gateway_admin::model::observability::QueueCounts {
+                in_flight: (id.as_str() == "acct_b"
+                    && pool == gateway_core::provider_ports::ProviderConcurrencyPool::Shared)
+                    .then_some(4),
+                waiting: None,
+            })
+            .collect()
+    }
+
+    async fn keys(
+        &self,
+        ids: &[ClientApiKeyId],
+    ) -> Vec<gateway_admin::model::observability::QueueCounts> {
+        ids.iter()
+            .map(|_| gateway_admin::model::observability::QueueCounts::default())
+            .collect()
+    }
+}
 
 impl ClientKeyVerifier for UnusedClientKeyVerifier {
     fn verify_client_key(&self, _: &str) -> Result<ClientApiKeyId, ClientAuthenticationError> {

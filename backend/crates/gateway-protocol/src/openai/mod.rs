@@ -40,8 +40,8 @@ pub use guardian::{
     codex_guardian_role,
 };
 pub use headers::{
-    RETRY_AFTER_HEADERS, is_transport_managed_request_header, parse_retry_after_seconds,
-    response_header_is_forwardable,
+    MODEL_ETAG_HEADER, MODELS_ETAG_HEADER, RETRY_AFTER_HEADERS, is_model_refresh_header,
+    is_transport_managed_request_header, parse_retry_after_seconds, response_header_is_forwardable,
 };
 
 /// 视频 MCP 工具名由本地工具发现与上游调用校验共用

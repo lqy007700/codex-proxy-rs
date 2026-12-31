@@ -62,41 +62,36 @@ host:
 
 ### 小内存优化
 
-Linux/glibc 部署可选择更积极地归还请求结束后的空闲内存，适合内存紧张且请求后 RSS 长时间偏高的机器。
-该选项默认关闭，官方 Linux 镜像支持；更频繁的映射与回收可能增加 CPU 开销，应结合实际负载观察
+源码在 Linux x86_64 与 aarch64 上编译接入 [jemalloc](https://github.com/tikv/jemallocator)，本发行仅发布 **Linux amd64** 产物
+镜像和独立二进制共用[网关的 jemalloc 配置](../backend/apps/gateway/jemalloc.toml)，无需安装共享库或设置 `LD_PRELOAD`；macOS 和 Windows 继续使用系统分配器
 
-在 `deploy/config.yaml` 的 `services.app-runtime.environment` 中设置 `GLIBC_TUNABLES`，空字符串表示不启用额外调优：
+- `narenas:4` 限制自动分配的 arena 数量，减少分散的空闲块；高并发下应同时观察 CPU 和请求延迟
+- `background_thread:true` 开启后台回收，`dirty_decay_ms:50` 和 `muzzy_decay_ms:50` 控制两类空闲页的渐进回收时间（毫秒）；缩短时间可能增加 CPU 开销
+- `thp:never` 让 jemalloc 对其管理的用户数据映射禁用透明大页，宿主机和线程栈策略不变
+
+默认保留 `deploy/config.yaml` 中的 `services.app-runtime.environment: {}`
+需要调整时，使用 `_RJEM_MALLOC_CONF` 覆盖指定参数并保留其他环境变量；例如高并发部署对比分配区数量对延迟的影响：
 
 ```yaml
 services:
   app-runtime:
     environment:
-      GLIBC_TUNABLES: 'glibc.malloc.mmap_threshold=131072:glibc.malloc.trim_threshold=131072'
+      _RJEM_MALLOC_CONF: 'narenas:8'
 ```
 
-Compose 从 `services.app-runtime` 取得参数；不开启优化时保留该段并将值设为 `''`。
-PostgreSQL 和 Redis 的凭据桥接配置与该段并列，无需在 `compose.yaml` 重复填写参数
+删除该变量即可恢复编译时默认值；直接运行二进制时可用 `_RJEM_MALLOC_CONF='narenas:8' ./codex-proxy-rs`
+变量在进程启动时读取，管理端不支持热更新
+`GLIBC_TUNABLES` 中的 `glibc.malloc.*` 只影响使用 glibc 分配的代码，仅为网关 Rust 堆设置的旧参数可移除
 
-校验并重建应用容器使配置生效；`docker compose restart` 不会更新容器环境变量：
+更改 Compose 环境变量后校验并重建应用容器，只重启容器或在线更新二进制不会刷新容器环境：
 
 ```bash
 docker compose -f deploy/compose.yaml config --quiet
-docker compose -f deploy/compose.yaml up -d --no-build --no-deps --force-recreate codex-proxy-rs
+docker compose -f deploy/compose.yaml up -d --no-build --no-deps --force-recreate --wait codex-proxy-rs
 ```
 
-此配置将 glibc 的 mmap 与 trim 阈值固定为 128 KiB，关闭对应的动态阈值调整。
-如已有 `GLIBC_TUNABLES`，用冒号合并这两个参数，避免重复同名项；同时检查是否另设了 `MALLOC_MMAP_THRESHOLD_` 或 `MALLOC_TRIM_THRESHOLD_`，统一在一处维护。
-参数含义见 [glibc 文档](https://sourceware.org/glibc/manual/latest/html_node/Memory-Allocation-Tunables.html)
-
-关闭时删除这两个参数；没有其他 tunable 时将值恢复为 `''`，然后再次重建应用容器。
-`services` 是 Compose 桥接区，直接运行二进制不会读取这一段。Linux/glibc 二进制部署需由启动器在进程启动前设置同一环境变量，例如：
-
-```bash
-GLIBC_TUNABLES=glibc.malloc.mmap_threshold=131072:glibc.malloc.trim_threshold=131072 ./codex-proxy-rs
-```
-
-该变量由 glibc 在进程启动时读取，不支持管理端热更新。
-它不设置内存上限，不释放仍被请求或连接持有的缓冲，也不处理容器文件缓存；观察时分别比较进程 RSS、cgroup 的 `anon` 与 `file`
+这些[分配器参数](https://jemalloc.net/jemalloc.3.html)不设置进程内存上限，也不会释放仍由请求或连接持有的缓冲
+在相同请求大小和并发下，比较网关 `/proc/<pid>/smaps_rollup` 中的 `Anonymous`、`AnonHugePages` 和 `Rss`，分别记录负载期间和停流后相同时间点的数据，同时观察 CPU 和请求延迟
 
 ## 部署结构
 

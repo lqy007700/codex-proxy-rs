@@ -884,7 +884,78 @@ async fn passive_credit_updates_replace_balance_without_changing_quota_access() 
 }
 
 #[tokio::test]
+async fn quota_retry_rejects_feedback_from_an_older_credential_revision() {
+    use provider_openai::transport::CodexRateLimitObservation;
+
+    let store = Arc::new(MemoryAccountStore::default());
+    let id = "acct_old_quota_response";
+    create_account(&store, id).await;
+    let original = store.account(id).unwrap();
+    let repository = store.repository();
+    let data = repository.load_complete_data(&original).await.unwrap();
+    repository
+        .compare_and_swap_data(&original, data)
+        .await
+        .unwrap();
+    let service = quota_service(&store);
+    let observations = [CodexRateLimitObservation {
+        observed_at: SystemTime::now(),
+        rate_limits: gateway_protocol::openai::events::parse_rate_limit_headers(&[
+            ("x-codex-primary-used-percent".to_owned(), "95".to_owned()),
+            (
+                "x-codex-primary-window-minutes".to_owned(),
+                "300".to_owned(),
+            ),
+        ])
+        .unwrap(),
+    }];
+    assert!(
+        !service
+            .synchronize_passive_observations(&original, &observations)
+            .await
+            .unwrap()
+    );
+    assert!(store.quota_json(id).is_none());
+}
+
+#[tokio::test]
+async fn refresh_rechecks_a_limit_saved_during_the_quota_read() {
+    let store = Arc::new(MemoryAccountStore::default());
+    let id = "acct_changed_threshold";
+    create_account(&store, id).await;
+    let account = store.account(id).unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/codex/usage"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "rate_limit": {"primary_window": {"limit_window_seconds": 18000, "used_percent": 95}}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let service = quota_service_with_base_url(&store, reqwest::Client::new(), server.uri());
+    let (read, commit) = store.hold_next_quota_read();
+    let mut refresh = std::pin::pin!(service.refresh_account(account.id()));
+    tokio::select! {
+        result = &mut refresh => panic!("refresh completed before configuration: {result:?}"),
+        ready = read => ready.unwrap(),
+    }
+    store.set_quota_limits(
+        id,
+        serde_json::from_value(json!({"codex:18000s": 95})).unwrap(),
+    );
+    commit.send(()).unwrap();
+    refresh.await.unwrap();
+    assert!(store.account(id).unwrap().quota_paused());
+}
+
+#[tokio::test]
 async fn concurrent_named_usage_preserves_newly_paused_general_window() {
+    check_concurrent_named_usage(false).await;
+    check_concurrent_named_usage(true).await;
+}
+
+async fn check_concurrent_named_usage(named_first: bool) {
     let store = Arc::new(MemoryAccountStore::default());
     let id = "acct_concurrent_threshold";
     create_account(&store, id).await;
@@ -917,7 +988,7 @@ async fn concurrent_named_usage_preserves_newly_paused_general_window() {
             "300".to_owned(),
         ),
     ];
-    // 两次读取都看到空快照，主动刷新先提交达限结论
+    // 两次读取都看到空快照，按两种顺序提交
     let (read, commit_refresh) = store.hold_next_quota_read();
     let mut refresh = std::pin::pin!(service.refresh_account(account.id()));
     tokio::select! {
@@ -930,20 +1001,156 @@ async fn concurrent_named_usage_preserves_newly_paused_general_window() {
         result = &mut passive => panic!("passive write finished before merge: {result:?}"),
         ready = read => ready.unwrap(),
     }
-    commit_refresh.send(()).unwrap();
-    refresh.await.unwrap();
-    assert!(store.account(id).unwrap().quota_paused());
-    commit_passive.send(()).unwrap();
-    assert!(passive.await.unwrap());
+    if named_first {
+        commit_passive.send(()).unwrap();
+        assert!(passive.await.unwrap());
+        commit_refresh.send(()).unwrap();
+        refresh.await.unwrap();
+    } else {
+        commit_refresh.send(()).unwrap();
+        refresh.await.unwrap();
+        assert!(store.account(id).unwrap().quota_paused());
+        commit_passive.send(()).unwrap();
+        assert!(passive.await.unwrap());
+    }
     assert!(store.account(id).unwrap().quota_paused());
     let snapshot = service.read_account(account.id()).await.unwrap().unwrap();
     for (source, percent) in [("codex", 96.0), ("codex_bengalfox", 13.0)] {
         assert!(
             snapshot.windows().iter().any(|window| {
                 window.source() == source && window.used_percent() == Some(percent)
-            })
+            }),
+            "named_first={named_first}"
         );
     }
+}
+
+#[tokio::test]
+async fn delayed_general_feedback_keeps_newer_metadata_and_recovers_only_on_new_usage() {
+    use provider_openai::transport::CodexRateLimitObservation;
+
+    let store = Arc::new(MemoryAccountStore::default());
+    let id = "acct_delayed_general";
+    create_account(&store, id).await;
+    store.set_quota_limits(
+        id,
+        serde_json::from_value(json!({"codex:18000s": 95})).unwrap(),
+    );
+    let account = store.account(id).unwrap();
+    let latest = SystemTime::now();
+    let observe = |pairs: Vec<(String, String)>, observed_at| CodexRateLimitObservation {
+        observed_at,
+        rate_limits: gateway_protocol::openai::events::parse_rate_limit_headers(&pairs).unwrap(),
+    };
+    let general = |age: u64, used: u8| {
+        observe(
+            vec![
+                ("x-codex-plan-type".to_owned(), "plus".to_owned()),
+                ("x-codex-primary-used-percent".to_owned(), used.to_string()),
+                (
+                    "x-codex-primary-window-minutes".to_owned(),
+                    "300".to_owned(),
+                ),
+            ],
+            latest - Duration::from_secs(age),
+        )
+    };
+    let named = observe(
+        vec![
+            ("x-codex-plan-type".to_owned(), "pro".to_owned()),
+            (
+                "x-codex-bengalfox-primary-used-percent".to_owned(),
+                "13".to_owned(),
+            ),
+            (
+                "x-codex-bengalfox-primary-window-minutes".to_owned(),
+                "300".to_owned(),
+            ),
+        ],
+        latest,
+    );
+    let service = quota_service(&store);
+    let initial = [general(5, 94), named];
+    assert!(
+        service
+            .synchronize_passive_observations(&account, &initial)
+            .await
+            .unwrap()
+    );
+    for (age, used, applied, paused) in [
+        (3, 95, true, true),
+        (4, 94, false, true),
+        (1, 94, true, false),
+        (2, 96, false, false),
+    ] {
+        let service = quota_service(&store);
+        assert_eq!(
+            service
+                .synchronize_passive_observations(&account, &[general(age, used)])
+                .await
+                .unwrap(),
+            applied
+        );
+        let current = store.account(id).unwrap();
+        assert_eq!(current.quota_paused(), paused);
+        assert_eq!(current.plan_type(), Some("pro"));
+        let snapshot = service.read_account(account.id()).await.unwrap().unwrap();
+        assert_eq!(snapshot.observed_at(), latest);
+        assert!(snapshot.windows().iter().any(|window| {
+            window.source() == "codex_bengalfox" && window.used_percent() == Some(13.0)
+        }));
+    }
+}
+
+#[tokio::test]
+async fn partial_update_in_the_same_stream_keeps_the_other_windows_limit() {
+    use provider_openai::transport::CodexRateLimitObservation;
+
+    let store = Arc::new(MemoryAccountStore::default());
+    let id = "acct_partial_stream";
+    create_account(&store, id).await;
+    store.set_quota_limits(
+        id,
+        serde_json::from_value(json!({
+            "codex:18000s": 95,
+            "codex:604800s": 98
+        }))
+        .unwrap(),
+    );
+    let account = store.account(id).unwrap();
+    let service = quota_service(&store);
+    let reading = |minutes, used| {
+        parse_rate_limits_event(&json!({
+            "type": "codex.rate_limits",
+            "rate_limits": {"primary": {"used_percent": used, "window_minutes": minutes}}
+        }))
+        .unwrap()
+    };
+    let now = SystemTime::now();
+    let stream = [
+        CodexRateLimitObservation {
+            observed_at: now,
+            rate_limits: reading(300, 95),
+        },
+        CodexRateLimitObservation {
+            observed_at: now + Duration::from_millis(1),
+            rate_limits: reading(10080, 97),
+        },
+    ];
+    service
+        .synchronize_passive_observations(&account, &stream)
+        .await
+        .unwrap();
+    assert!(store.account(id).unwrap().quota_paused());
+    let recovered = [CodexRateLimitObservation {
+        observed_at: now + Duration::from_secs(1),
+        rate_limits: reading(300, 94),
+    }];
+    service
+        .synchronize_passive_observations(&account, &recovered)
+        .await
+        .unwrap();
+    assert!(!store.account(id).unwrap().quota_paused());
 }
 
 #[tokio::test]
@@ -1097,7 +1304,10 @@ async fn quota_policy_and_proxy_races_cannot_clear_confirmed_pause() {
         );
         let service = quota_service(&store);
         let account = store.account(id).unwrap();
-        for (used, concurrent) in [(95, false), (2, true)] {
+        // 策略并发收紧时重读最新上限并按新策略重估，高于新上限的观测不能清除暂停
+        // 代理并发变更时以原始连接约束拒绝旧出口观测，不覆盖已保存快照
+        let concurrent_used = if change == "policy" { 91 } else { 2 };
+        for (used, concurrent) in [(95, false), (concurrent_used, true)] {
             let observations = [parse_rate_limits_event(&json!({
                 "type":"codex.rate_limits",
                 "rate_limits":{"primary":{"used_percent":used,"window_minutes":300}}
@@ -1136,10 +1346,17 @@ async fn quota_policy_and_proxy_races_cannot_clear_confirmed_pause() {
                 );
             }
             commit.send(()).unwrap();
-            assert!(!update.await.unwrap());
+            let applied = update.await.unwrap();
             let current = store.account(id).unwrap();
             assert_eq!(current.revision(), account.revision());
             assert!(current.quota_paused());
+            let expected_percent = if change == "policy" {
+                assert!(applied);
+                91.0
+            } else {
+                assert!(!applied);
+                95.0
+            };
             assert_eq!(
                 service
                     .read_account(current.id())
@@ -1148,7 +1365,7 @@ async fn quota_policy_and_proxy_races_cannot_clear_confirmed_pause() {
                     .unwrap()
                     .windows()[0]
                     .used_percent(),
-                Some(95.0)
+                Some(expected_percent)
             );
         }
     }

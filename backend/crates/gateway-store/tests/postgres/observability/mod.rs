@@ -3527,6 +3527,90 @@ fn assert_percentile(actual: Option<f64>, expected: Option<f64>) {
 }
 
 #[tokio::test]
+async fn dashboard_matches_usage_percentiles_across_full_and_partial_buckets() {
+    let Some(database) = TestDatabase::create("dashboard_percentiles").await else {
+        return;
+    };
+    let start = "2026-09-01T10:00:00Z".parse().unwrap();
+    let range = admin_observability::TimeRange::new(start, start + TimeDelta::minutes(37)).unwrap();
+    // 首桶 20 个样本，中间空桶，末桶未完整且含一个慢重试请求
+    for index in 0..=20 {
+        let minute = if index == 20 { 32 } else { 1 };
+        super::analytics::seed(
+            &database.pool,
+            &format!("request_{index}"),
+            start + TimeDelta::minutes(minute),
+            &[],
+        )
+        .await;
+    }
+    sqlx::query(
+        r#"update model_requests set
+            attempt_count = case when id = 'request_20' then 3 else attempt_count end,
+            upstream_send_state = case when id = 'request_20' then 'sent' else upstream_send_state end,
+            provider_kind = case when id = 'request_20' then 'openai' else provider_kind end,
+            provider_account_ref = case when id = 'request_20' then 'acct_analytics' else provider_account_ref end,
+            upstream_transport = case when id = 'request_20' then 'http_sse' else upstream_transport end,
+            request_observation_json = jsonb_set(
+                request_observation_json, '{timings}',
+                case when id='request_20' then
+                  '{"local":{"firstTokenMs":1460,"latencyMs":12000},"upstream":{"responseMs":10000}}'::jsonb
+                else
+                  '{"local":{"firstTokenMs":200,"latencyMs":1500},"upstream":{"responseMs":1000}}'::jsonb
+                end)"#,
+    )
+    .execute(&database.pool)
+    .await
+    .unwrap();
+    super::drain_analytics(&database.pool).await;
+    let store = admin_observability_store(&database.pool);
+    let base_query = admin_observability::DashboardQuery::new(range, Default::default()).unwrap();
+    let granularity = base_query.granularity;
+    let full = store
+        .usage_insights_observation(range, Default::default(), granularity)
+        .await
+        .unwrap();
+    for scope in [
+        admin_observability::DashboardScope::Full,
+        admin_observability::DashboardScope::Overview,
+        admin_observability::DashboardScope::Usage,
+    ] {
+        let mut query = base_query.clone();
+        query.scope = scope;
+        let dashboard = store.dashboard_summary(query, range.end).await.unwrap();
+        assert_eq!(dashboard.requests, full.overview.requests);
+        assert_eq!(dashboard.requests.retry_count, 2);
+        assert_eq!(dashboard.trend.len(), full.trend.len());
+        for (point, expected) in dashboard.trend.iter().zip(&full.trend) {
+            assert_eq!(point.metrics, expected.metrics);
+            assert_eq!(point.cost_coverage, expected.cost_coverage);
+        }
+        assert_eq!(dashboard.requests.first_token_latency_count, 21);
+        assert_eq!(dashboard.trend[1].metrics.first_token_latency_count, 0);
+        assert_eq!(dashboard.trend[2].metrics.first_token_latency_count, 1);
+        assert_eq!(dashboard.trend[2].metrics.retry_count, 2);
+        for (metrics, ttft, latency, throughput) in [
+            (&dashboard.requests, 200.0, 1_500.0, 20),
+            (&dashboard.trend[2].metrics, 1_460.0, 12_000.0, 2),
+        ] {
+            assert_percentile(
+                metrics
+                    .first_token_latency_percentiles
+                    .p95_ms
+                    .map(|ms| ms.as_f64()),
+                Some(ttft),
+            );
+            assert_percentile(
+                metrics.latency_percentiles.p95_ms.map(|ms| ms.as_f64()),
+                Some(latency),
+            );
+            assert_eq!(metrics.output_throughput_p50, Some(throughput));
+        }
+    }
+    database.close().await;
+}
+
+#[tokio::test]
 async fn diagnostic_export_reads_exact_targets_and_prioritizes_final_error() {
     use gateway_admin::model::diagnostics::DiagnosticTarget;
     let Some(database) = TestDatabase::create("diagnostic_export").await else {

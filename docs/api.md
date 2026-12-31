@@ -1171,6 +1171,7 @@ config 返回 `{ name, plaintextKey }`，仅读取服务端会话绑定的当前
 | `GET` | `/api/admin/accounts/quota-forecast` | `accountId` | 按需读取周/月容量预测、源窗口剩余估算与采样依据，不刷新上游额度 |
 | `POST` | `/api/admin/accounts/quota/refresh` | `{ accountId }` | 访问 Provider 并刷新额度，同时同步额度所属状态 |
 | `GET` | `/api/admin/accounts/personal-info` | `accountId` | 按需汇聚 Provider 上游个人资料、累计活动与订阅信息，不更新额度或 credential |
+| `GET` | `/api/admin/accounts/subscription` | `accountId`、可选 `expectedProxyId` | 独立按需查询账号实时订阅、套餐与宽限期状态，不拉取个人资料，不更新额度或 credential |
 | `GET` | `/api/admin/accounts/profile-avatar` | `accountId`、可选 `version` | 返回支持头像能力的 Provider 字节流，需要管理员会话；`version` 仅区分浏览器缓存 |
 | `GET` | `/api/admin/accounts/reset-credits` | `accountId` | 查询支持该能力的 Provider 重置卡，不读取本地库存 |
 | `POST` | `/api/admin/accounts/reset-credits` | `{ accountId, creditId?, redeemRequestId }` | 使用 UUIDv4 幂等键消费一张 Provider 重置卡 |
@@ -1860,20 +1861,28 @@ OAuth 账号的额度、个人资料、订阅与重置卡请求先使用 `openai
 OpenAI 使用当前凭据、绑定的上游账号 ID 和账号出站代理访问 `/backend-api/subscriptions?account_id=...`，
 不枚举其他账号，不返回上游订阅 ID 或原始响应
 
-`subscription` 为 `null`（未获得可用订阅周期），或包含以下字段：
+`GET /api/admin/accounts/subscription?accountId=...` 可单独查询实时订阅与宽限期状态，不拉取个人资料。
+可选 `expectedProxyId` 须匹配账号当前启用且绑定的出站代理 ID，否则在发向上游前返回冲突错误。
+响应 `data` 为 `null`（同时缺失 `expiresAt` 与 `planType`，或未获得可用对象）或包含以下字段。
+`GET /api/admin/accounts/personal-info` 中的 `subscription` 仅在存在 `expiresAt` 时返回同一对象结构
 
 | 字段 | 类型 | 含义 |
 | --- | --- | --- |
-| `startsAt` | RFC 3339 字符串或 null | 上游本期开始时间 |
-| `expiresAt` | RFC 3339 字符串 | 上游本期结束时间，不代表自动续费账号最终失效 |
+| `startsAt` / `startsAtDisplay` | RFC 3339 字符串、展示文本或 null | 上游本期开始时间 |
+| `expiresAt` / `expiresAtDisplay` | RFC 3339 字符串、展示文本或 null | 上游本期结束时间，不代表自动续费账号最终失效 |
+| `planType` | string 或 null | 上游返回的订阅套餐标识 |
+| `isActive` | boolean 或 null | 上游报告的活跃状态；未知不推断为 false |
+| `isDelinquent` | boolean 或 null | 上游报告的欠费/逾期状态；未知不推断为 false |
+| `delinquentSince` / `delinquentSinceDisplay` | RFC 3339 字符串、展示文本或 null | 上游进入欠费状态的时间 |
+| `graceEndsAt` / `graceEndsAtDisplay` | RFC 3339 字符串、展示文本或 null | 上游宽限期结束时间 |
 | `willRenew` | boolean 或 null | 自动续费状态；未知不推断为 false |
 | `billingPeriod` | string 或 null | 上游计费周期标识 |
 | `billingCurrency` | string 或 null | 上游计费币种 |
-| `observedAt` | RFC 3339 字符串 | 本次查询时间 |
+| `observedAt` / `observedAtDisplay` | RFC 3339 字符串与展示文本 | 本次查询时间 |
 
 订阅不写入额度快照或数据库，不参与账号状态或调度；OpenAI 查询含 404 回退共用最多 5 秒预算，响应最多 64 KiB。
-上游失败或未提供有效周期时返回未知，不据此标记免费、过期或禁用；请求期间账号身份或 credential
-revision 变化时丢弃结果
+上游失败、响应非 JSON 对象、非空 `account_id` 与绑定账号不一致时返回未知，不据此标记免费、过期或禁用；
+发起前账号身份、代理绑定或 credential revision 变化时返回冲突拒绝，请求在途期间发生变化时丢弃结果并返回未知
 
 ### 主动额度重置卡
 
@@ -2851,6 +2860,7 @@ errorCode, errorMessage, startedAt, completedAt, expiresAt, createdAt, updatedAt
 
 | 方法 | 路由 | 说明 |
 | --- | --- | --- |
+| `POST` | `/api/admin/queues` | 按账号或 Client Key ID 批量读取[实时队列](#实时队列)，只读 |
 | `GET` | `/api/admin/dashboard/summary` | Dashboard 汇总；支持 `scope`、`kind` 与统一时间范围参数 |
 | `GET` | `/api/admin/dashboard/trend` | Dashboard 趋势；`kind=usage\|latency\|errors` |
 | `GET` | `/api/admin/usage/records` | 请求记录分页列表 |
@@ -2883,6 +2893,40 @@ Dashboard 的 `accountUsage[]` 由后端提供 `usageWindow`、`metricLabel`、`
 和本地用量由 Provider/Admin 投影。套餐缺失不表示免费套餐，显示时舍入的百分比不用于判断触顶
 
 滚动窗口使用相应时间范围的本地用量，独立于 Dashboard 的今日统计范围
+
+`kind=latency` 时，`/api/admin/dashboard/summary` 与 `/api/admin/dashboard/trend` 的 `trend.summary[]`（保留 `label`：`首字 P95`、`总耗时 P95`、`速率 P50`）按整个查询区间的有效样本计算，展示精度与响应性能卡片一致；折线各点 `points[]` 仍只统计对应时间桶内的样本
+
+### 实时队列
+
+`POST /api/admin/queues` 需要管理员会话，接收 JSON 对象且拒绝未知字段，响应携带 `Cache-Control: no-store`
+可传 `accountIds`、`clientKeyIds` 中的一个或两个数组，合计 1 至 200 个 ID；响应的两个数组各自保持输入顺序与重复项，未查询的一侧为空数组
+
+请求示例
+
+```json
+{"accountIds":["acct_example"],"clientKeyIds":["key_example"]}
+```
+
+响应的 `data` 示例
+
+```json
+{
+  "accounts": [
+    {
+      "accountId": "acct_example",
+      "ordinary": {"inFlight": 4, "waiting": null},
+      "reserved": {"inFlight": 0, "waiting": null}
+    }
+  ],
+  "clientKeys": [
+    {"clientKeyId": "key_example", "inFlight": 6, "waiting": null}
+  ]
+}
+```
+
+`ordinary` 和 `reserved` 分别对应账号普通池和 Guardian 预留池，`inFlight` 统计 Redis 中尚未过期的有效租约
+`waiting` 固定返回 `null`（本进程内排队句柄未接入共享读取）；`inFlight` 不可读时同样返回 `null`
+查询不校验资源是否存在，没有有效租约时 `inFlight` 为 0；各项独立读取，不能据此保证下一次请求立即获得名额，一个请求可同时持有 Key 租约与账号租约，跨层相加会重复计数
 
 ### 请求字段与筛选
 

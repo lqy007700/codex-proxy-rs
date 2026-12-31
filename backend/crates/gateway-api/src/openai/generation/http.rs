@@ -345,7 +345,7 @@ async fn buffered_execution_middleware_response(
     Ok(pending_execution_response(
         protocol.wire().to_owned(),
         StatusCode::OK.as_u16(),
-        headers,
+        protocol.project_response_headers(headers),
         MiddlewareFrame::new(encoded, MiddlewareFraming::JsonDocument, true)
             .with_transformed(transformed),
         execution,
@@ -377,7 +377,7 @@ async fn streaming_execution_middleware_response(
     Ok(MiddlewareResponse::new(
         protocol.wire().to_owned(),
         StatusCode::OK.as_u16(),
-        headers,
+        protocol.project_response_headers(headers),
         Box::new(body),
     ))
 }
@@ -616,7 +616,7 @@ async fn guarded_http_response(
     Ok(pending_execution_response(
         protocol.wire().to_owned(),
         parts.status.as_u16(),
-        encode_headers(&parts.headers),
+        protocol.project_response_headers(encode_headers(&parts.headers)),
         MiddlewareFrame::new(bytes, MiddlewareFraming::RawBytes, true),
         execution,
     ))

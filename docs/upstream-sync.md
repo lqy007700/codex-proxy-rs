@@ -8,14 +8,14 @@
 
 | 项目 | 当前值 |
 | --- | --- |
-| 核对日期 | 2026-12-29 |
+| 核对日期 | 2026-12-31 |
 | 本仓库源码版本 | 以 [`release/version.yaml`](../release/version.yaml) 为准 |
 | 二开功能源码基线 | 当前 `main` 源码，UI `v0.11.0` |
 | 已公开发行 | 以 [本仓库 Releases](https://github.com/lqy007700/codex-proxy-rs/releases) 为准，tag 存在不代表构建与发布成功 |
 | 最近完整合并的上游稳定基线 | `v3.29.7`，`78bc57c5cf24b01a38e985cdd739bb4ae89ce11f` |
 | 同步方式 | 按主题移植上游修复，保留二开请求恢复、账号调度及审计接口 |
-| 核对过的上游稳定版 | `v3.70.0`，`e110812fe`（`upstream/main` `6e7b7729f`，含预发行 `v3.70.1-rc.1` `08c84d05c`），选择性整合 |
-| 当前同步范围 | OpenAI 听写原样透传、自动续接拒绝完整重放、OAuth 头顺序与 HTTP 建流 300 秒共享时限、单模型 ETag 目录刷新、套餐变更额度恢复、Desktop Core 重复版本后缀回退、运维上下游状态独立筛选及 Key 准入 429 错误记录；保留本地恢复预算、会话重置代次、用卡条件、分组权限、UI `v0.11.0`、零迁移与发行方式 |
+| 核对过的上游稳定版 | `v3.70.0`，`e110812fe`（`upstream/main` `11fd864f0`，含预发行 `v3.70.1-rc.1`–`v3.70.1-rc.4`），选择性整合 |
+| 当前同步范围 | OpenAI 并发额度限制保护与全池 429 提示、周额度早重置防回退、Responses 单账号模型 ETag 出站过滤、WS 迟到中断回执隔离、大请求缓冲优化、Linux jemalloc、账号订阅与宽限期独立查询、`POST /api/admin/queues` 实时并发快照、首页全区间延迟分位数及账号列表批量周期用量查询；保留本地恢复预算、点数解耦、Cron 预热、会话重置代次、用卡条件、分组权限、无插件边界、`DashboardScope`/`retry_count`/`AccountUsageWindowBasis`、UI `v0.11.0`、零迁移与 Linux amd64 发行方式 |
 | 维护分支与来源 | 在 `main` 维护，`origin` 为 `lqy007700/codex-proxy-rs`，`upstream` 为 `zyycn/codex-proxy-rs` |
 
 上游后续可能继续更新；下一次规划须重新获取远端状态，不能将上述稳定版视为实时最新版本
@@ -24,6 +24,9 @@
 
 | 范围 | 当前采用情况 |
 | --- | --- |
+| OpenAI 额度保护、WS 中断与出站 ETag | 按 `c29cf4029`、`dcf9dc82b`、`c4e04ffa1` 保护并发用量更新中的额度上限与全池暂停耗尽 429/重置时间提示，并以 `_cpr_weekly_resets` 拦截提前重置后的迟到旧周窗口回退（保留 `allowCredits`/`CreditsAvailable` 解耦、Cron 预热并剥离账号排班）；按 `add445dfe` 隔离复用 WS 上迟到的中断回执并在前导交付后保留客户端可见错误（剥离集群中继，保留客户端模型名投影与 `Retry-After`）；按 `b43ae7eaf`、`90e712454` 仅在 Responses 出站边界过滤单账号 `x-models-etag`/`x-model-etag`，保留内部目录刷新观测与其他端点同名头 |
+| 内存与统计性能 | 按 `dd001fe41` 控制长 Responses 请求上传缓冲扩容与自适应编码容量；按 `7e60d3972` 在 Linux 网关默认启用调优后的 `tikv-jemallocator`（保留本仓 Linux amd64 单平台发行与固定镜像 digest）；按 `b46a68f0c` 为账号列表 `CompletedAt` 周期用量启用批量快照与分桶计划查询（保留 `AccountUsageWindowBasis::StartedAt` 与 499 取消口径）；按 `e394da753` 将首页延迟摘要切换为全时段分布分位数（保留 `DashboardScope`、趋势 `retry_count` 与 `TrendSummaryView.label`） |
+| 订阅状态与实时并发快照 | 按 `6d75af366` 提供 `GET /api/admin/accounts/subscription` 独立查询账号订阅、逾期与宽限期并校验代理绑定，`personal-info` 保留原有效期过滤；按 `401232985` 提供 `POST /api/admin/queues` 通过只读 Redis `ZCOUNT` 返回账号普通池、Guardian 预留池与 Client Key 的实时 `inFlight`（剥离插件 SDK 与集群共享队列，`waiting` 为 `null`） |
 | OpenAI 传输、目录与额度修复 | 采用 `b0e86bdd9`（语音听写原始 multipart 与响应正文／`Content-Type` 原样保留）、`9de881874`（自动 WS 续接 400 `unsupported_persisted_item_context` 同账号完整输入重放一次）、`7dafba188`（OAuth Responses HTTP 与 WS 头顺序及重复扩展头对齐 Codex Core）、`e7647b5d1`（HTTP Responses 建流、上传与错误正文 300 秒共享时限，不触发重放）、`7b8c749f7`（按 HTTP 响应头和 WS `codex.response.metadata` 的 `x-model-etag` 刷新目录，保留文档哈希复用）及 `6e7b7729f`（确认套餐变更后按 `allowed=true` 与非触顶通用窗口恢复额度，保留 `allowCredits` 与 `CreditsAvailable` 解耦） |
 | 入口版本、筛选与 Key 限流观测 | 采用 `247322f2c`（Desktop `version` 头重复 Core 版本时改校验 UA 应用版本后缀）、`d82d430fb`（运维错误 `statusCode`／`clientStatusCode`／`upstreamStatusCode` 独立筛选，零迁移）及 `bc974cf0f`（外部请求 Key 频率／并发／排队 429 直接落库失败终态并排除执行并发与单机 RPM 恢复，保留 `caller_identity` 与零迁移） |
 | OpenAI 并发 WS 与 Cookie | 按 `f292d403b`、`71edd30eb` 对并发 HTTP 历史启用本地 3 车道有界 WS 复用（剥离多节点代理预算，保留换号首包全量重放及 `client_session_id`/`client_thread_id` 隔离）；按 `f29fd9dcb` 将 Cloudflare Cookie 移入 Redis `ReplaceWithTtl` 并按 OAuth 真实身份隔离，避免触发凭据 revision 递增与模型冷却失效 |
@@ -193,6 +196,9 @@
 
 | 提交或范围 | 上游主题 | 当前处理 | 后续核对重点 |
 | --- | --- | --- | --- |
+| `1bb546bcf`、`24619ad00`、`df0549ec9` | 插件受管 WS 大消息/断连检测、SDK 订阅查询与请求绑定设置 | 不引入插件运行时与 SDK | 本仓无对应插件挂载链 |
+| `ebdc57ca4`、`e3fddbff0` | 集群 Gateway 中继 `mesh` mTLS 与原生证书在线轮换 | 暂不引入集群跨节点中继 | 本仓维持单机网关部署边界 |
+| `ef176c75b`、`3b0bb4e34` | 上游 `.agents` 技能文档整理 | 沿用本仓库独立维护的协作规则与技能 | 不覆盖本地二开与发行流程 |
 | `4cd460d2a`、`d78415691`、`8f6b77c66`、`e11c7f26b`、`612a9361a` | 分组能力多语言文案、UI 样式与 `ZProgress` 额度条、按桶预热提前重置检测 | 保留中文界面、UI `v0.11.0` 及 Cron 账号预热 | 分组功能开关与 `ZProgress` 依赖未合入的分组特性及 UI 升级；`612a9361a` 依赖暂缓的按桶预热 `eae19e211` |
 | `596b7acc2`、`c040861b7`、`f11549d5a` | 跨账号关联标识设置、账号 RPM 与合并迁移 `0068` | 保留现有标识隔离、会话重置代次与账号调度 | 上游 `0068`–`0070` 冲突本仓冻结迁移；设置接口破坏兼容且去掉 `session_epoch` |
 | `197e567ea`、`5047ec294`、`db1d0aff7`、`cf4641d01` | 设备管理与重置卡混合触发 | 保留现有管理接口和临期触发 | 核对设备操作权限、无工作区账号、配置兼容及用卡条件 |

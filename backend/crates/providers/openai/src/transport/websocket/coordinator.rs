@@ -100,11 +100,13 @@ impl PreparedWebSocket {
         request: Option<&mut CodexResponsesRequest>,
         prefix: &mut Vec<serde_json::Value>,
     ) {
-        let previous = std::mem::take(&mut self.connection.continuation);
+        let continuation = &mut self.connection.continuation;
         if let Some(request) = request
             && matches!(self.binding, PoolBinding::Pooled { .. })
         {
-            self.connection.continuation = previous.begin_http_request(request, prefix);
+            *continuation = std::mem::take(continuation).begin_http_request(request, prefix);
+        } else {
+            continuation.begin_websocket_request();
         }
     }
 

@@ -5,6 +5,7 @@ use std::{sync::Arc, time::Duration};
 use crate::transport::response_stream::{ResponseChunk, ResponseStream};
 use gateway_core::diagnostics::{TraceContext, diagnostic_json};
 use gateway_core::engine::response_control::{InFlightInterruptPolicy, ResponseControl};
+use gateway_protocol::openai::MODELS_ETAG_HEADER;
 use serde_json::json;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -94,7 +95,7 @@ pub(in crate::transport::websocket) async fn stream_websocket_response(
     omit_etag.models_etag = None;
     omit_etag
         .client_headers
-        .retain(|(name, _)| !name.eq_ignore_ascii_case("x-models-etag"));
+        .retain(|(name, _)| !name.eq_ignore_ascii_case(MODELS_ETAG_HEADER));
     let rate_limit_updates = Arc::new(Mutex::new(Vec::new()));
     let rate_limit_updates_for_task = Arc::clone(&rate_limit_updates);
     let response_metadata_updates = Arc::new(Mutex::new(CodexWebSocketResponseMetadataUpdate {
@@ -284,10 +285,7 @@ async fn forward_websocket_response_stream(state: WebSocketStreamForwardState) {
             break;
         };
         let raw = match message {
-            tungstenite::Message::Text(text) => {
-                first_reply.take();
-                text
-            }
+            tungstenite::Message::Text(text) => text,
             tungstenite::Message::Binary(bytes) => {
                 trace.capture("upstream.binary", &bytes);
                 let error = CodexWebSocketExchangeError::UnexpectedBinaryEvent;
@@ -345,26 +343,11 @@ async fn forward_websocket_response_stream(state: WebSocketStreamForwardState) {
             }
             _ => continue,
         };
-        let reduced = match reduce_websocket_event(&raw, trace, &mut metadata, &mut continuation) {
-            Ok(reduced) => reduced,
-            Err(error) => {
-                let observation =
-                    (!matches!(error.classified(), CodexWebSocketExchangeError::Upstream(_)))
-                        .then(|| connection_observation(&websocket, &error));
-                discard_stream_websocket(
-                    websocket,
-                    pool_return,
-                    StreamWebSocketDiscardReason::UpstreamReceiveFailed,
-                )
-                .await;
-                let error = match observation {
-                    Some(observation) => error.with_connection_observation(observation),
-                    None => error,
-                };
-                let _ = delivery.send(Err(error)).await;
-                return;
-            }
+        let Some(reduced) = reduce_websocket_event(&raw, trace, &mut metadata, &mut continuation)
+        else {
+            continue;
         };
+        first_reply.take();
         if let Some(event_type) = reduced.diagnostic_event_type {
             last_event_type = Some(event_type);
         }

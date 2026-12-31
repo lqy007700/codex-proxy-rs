@@ -73,7 +73,7 @@ use gateway_admin::{
         store::{
             AccountGroupStore, AccountRuntimeStore, AccountStore, AdminAccountStorePorts,
             AdminStoreError, AdminStoreErrorKind, AdminStorePorts, AdminStoreResult, AuthStore,
-            ClientKeyStore, ObservabilityStore, SettingsStore,
+            ClientKeyStore, ObservabilityStore, QueueStore, SettingsStore,
         },
         system::{
             SystemOperationError, SystemOperationErrorKind, SystemOperations,
@@ -250,6 +250,7 @@ impl AdminHarness {
                 ),
                 self.auth,
                 self.client_keys,
+                Arc::new(UnusedQueueStore),
                 self.observability,
                 self.settings,
                 self.backup,
@@ -723,6 +724,26 @@ impl ClientKeyStore for UnavailableStore {
         _: &MutationContext,
     ) -> AdminStoreResult<Revision> {
         Err(unavailable("client key delete"))
+    }
+}
+
+struct UnusedQueueStore;
+
+#[async_trait]
+impl QueueStore for UnusedQueueStore {
+    async fn accounts(
+        &self,
+        ids: &[ProviderAccountId],
+        _: gateway_core::provider_ports::ProviderConcurrencyPool,
+    ) -> Vec<gateway_admin::model::observability::QueueCounts> {
+        vec![Default::default(); ids.len()]
+    }
+
+    async fn keys(
+        &self,
+        ids: &[gateway_core::policy::ClientApiKeyId],
+    ) -> Vec<gateway_admin::model::observability::QueueCounts> {
+        vec![Default::default(); ids.len()]
     }
 }
 

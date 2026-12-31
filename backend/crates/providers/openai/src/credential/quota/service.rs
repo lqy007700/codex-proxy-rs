@@ -350,8 +350,10 @@ impl CodexCredentialQuotaService {
     async fn read_snapshot_with_base(
         &self,
         account: &ProviderAccount,
-    ) -> Result<(QuotaMergeBase, Option<CodexAccountQuotaSnapshot>), CodexCredentialQuotaError>
-    {
+    ) -> Result<
+        (Option<QuotaObservation>, Option<CodexAccountQuotaSnapshot>),
+        CodexCredentialQuotaError,
+    > {
         if account.provider().as_str() != "openai" {
             return Err(CodexCredentialQuotaError::NotFound);
         }
@@ -362,11 +364,6 @@ impl CodexCredentialQuotaService {
             .await?
             .into_iter()
             .next();
-        let base = QuotaMergeBase {
-            observed_at: observation
-                .as_ref()
-                .map(|observation| observation.observed_at),
-        };
         let snapshot = observation
             .as_ref()
             .map(|observation| {
@@ -374,7 +371,24 @@ impl CodexCredentialQuotaService {
             })
             .transpose()?
             .flatten();
-        Ok((base, snapshot))
+        Ok((observation, snapshot))
+    }
+
+    pub(super) async fn quota_merge_account(
+        &self,
+        original: &ProviderAccount,
+        attempt: usize,
+    ) -> Result<ProviderAccount, CodexCredentialQuotaError> {
+        if attempt == 0 {
+            return Ok(original.clone());
+        }
+        self.store
+            .get_account(original.id())
+            .await?
+            .filter(|account| {
+                account.provider().as_str() == "openai" && account.revision() == original.revision()
+            })
+            .ok_or(CodexCredentialQuotaError::RevisionConflict)
     }
 
     /// 复用单账号额度解释，批量读取只改变持久层往返而不改变额度策略
@@ -485,12 +499,17 @@ impl CodexCredentialQuotaService {
     /// 同一份响应重做本地合并，观测时间与管理员策略共同隔离并发写入
     async fn persist_fetched_quota(
         &self,
-        account: &ProviderAccount,
+        original: &ProviderAccount,
         value: &Value,
         observed_at: SystemTime,
         authority: QuotaRefreshAuthority,
     ) -> Result<CodexAccountQuotaSnapshot, CodexCredentialQuotaError> {
-        for _ in 0..QUOTA_MERGE_ATTEMPTS {
+        // 出口代理约束始终绑定发起本次请求时的原始账号
+        let expected_connection = Some(gateway_core::account::UpstreamConnection::for_account(
+            original,
+        ));
+        for attempt in 0..QUOTA_MERGE_ATTEMPTS {
+            let account = self.quota_merge_account(original, attempt).await?;
             let mut object = normalize_quota_window_placeholders(
                 value
                     .as_object()
@@ -499,22 +518,31 @@ impl CodexCredentialQuotaService {
             );
             object.remove(RECOVERY_FIELD);
             object.remove(LIMIT_EVIDENCE_FIELD);
+            object.remove(WEEKLY_RESETS_FIELD);
+            let (existing, previous) = self.read_snapshot_with_base(&account).await?;
+            let base = QuotaMergeBase {
+                observed_at: existing.as_ref().map(|observation| observation.observed_at),
+            };
+            let mut snapshot_at = observed_at;
+            if let Some(current) =
+                existing.filter(|observation| observation.observed_at >= observed_at)
+            {
+                if authority != QuotaRefreshAuthority::ObserveAccess
+                    || !document::can_merge_delayed_general(&current, observed_at)
+                {
+                    return Err(CodexCredentialQuotaError::RevisionConflict);
+                }
+                snapshot_at = current.observed_at;
+                object = document::merge_delayed_usage(current, object)
+                    .ok_or(CodexCredentialQuotaError::RevisionConflict)?;
+            }
+            document::record_general_time(&mut object, snapshot_at, Some(observed_at));
             let mut snapshot = parse_account_quota_snapshot(
                 account.id().clone(),
                 account.revision(),
                 observed_at,
                 &Value::Object(object.clone()),
             )?;
-            let (merge_base, previous) =
-                if account.quota_fact().is_exhausted() || !account.quota_limits().is_empty() {
-                    let (base, previous) = self.read_snapshot_with_base(account).await?;
-                    if base.observed_at.is_some_and(|at| at >= observed_at) {
-                        return Err(CodexCredentialQuotaError::RevisionConflict);
-                    }
-                    (Some(base), previous)
-                } else {
-                    (None, None)
-                };
             // 失败后回读只允许明确可用的点数恢复访问，套餐 allowed 仍可能滞后
             let observe_access = matches!(authority, QuotaRefreshAuthority::ObserveAccess)
                 || (account.allow_credits() && snapshot.credits_usable());
@@ -545,6 +573,7 @@ impl CodexCredentialQuotaService {
                         .with_observed_at(observed_at),
                 });
             }
+            snapshot.record_weekly_resets(previous.as_ref(), &mut object);
             snapshot.retain_limit_evidence(account.quota_limits(), previous.as_ref(), &mut object);
             let state = if observe_access {
                 reconcile_refresh(
@@ -569,30 +598,36 @@ impl CodexCredentialQuotaService {
                     );
                     snapshot.recovery = Some(recovery.clone());
                 }
-                account.quota()
+                account.quota_fact()
             };
-            let snapshot = snapshot.with_quota_state(state);
+            let snapshot = snapshot
+                .with_quota_state(state)
+                .with_observed_at(snapshot_at);
+            let plan_type = if snapshot_at == observed_at {
+                observed_account_plan(account.plan_type(), snapshot.plan_type())
+            } else {
+                None
+            };
             if self
                 .store
                 .compare_and_swap_quota(QuotaObservation {
-                    expected_connection: Some(
-                        gateway_core::account::UpstreamConnection::for_account(account),
-                    ),
-                    quota_pause: Some(snapshot.pause_decision(account.quota_limits(), merge_base)),
-                    plan_type: observed_account_plan(account.plan_type(), snapshot.plan_type()),
+                    expected_connection: expected_connection.clone(),
+                    quota_pause: Some(snapshot.pause_decision(
+                        account.quota_limits(),
+                        Some(base),
+                        account.quota_fact(),
+                    )),
+                    plan_type,
                     account_id: account.id().clone(),
                     expected_revision: account.revision(),
                     quota: OpaqueProviderData::new(object),
-                    observed_at,
+                    observed_at: snapshot_at,
                     state,
                 })
                 .await?
                 == QuotaWriteOutcome::Conflict
             {
-                if merge_base.is_some() {
-                    continue;
-                }
-                return Err(CodexCredentialQuotaError::RevisionConflict);
+                continue;
             }
             self.scheduling.observe(&snapshot);
             return Ok(snapshot);

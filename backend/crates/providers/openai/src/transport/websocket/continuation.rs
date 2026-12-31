@@ -19,6 +19,11 @@ pub(super) struct WebSocketContinuationState {
 }
 
 impl WebSocketContinuationState {
+    pub(super) fn begin_websocket_request(&mut self) {
+        // 迟到的控制回执仍需按上一轮 ID 识别，保留 ID 本身不授权跨账号续接或历史前缀复用
+        self.history = None;
+    }
+
     pub(super) fn latest_response_id(&self) -> Option<&str> {
         self.latest_response_id.as_deref()
     }

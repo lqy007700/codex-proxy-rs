@@ -12,44 +12,6 @@ use gateway_admin::model::{
 
 type AccountStates = BTreeMap<(String, String), MetricState>;
 
-#[derive(Clone, Copy)]
-enum QuotaBoundary {
-    Start,
-    End,
-}
-
-fn push_quota_boundary(
-    query: &mut QueryBuilder<Postgres>,
-    range: ObservabilityRange,
-    account_ids: &[String],
-    boundary: QuotaBoundary,
-) {
-    query
-        .push(" where mr.provider_account_ref=any(")
-        .push_bind(account_ids)
-        .push("::text[]) and mr.outcome <> 'running' and mr.completed_at is not null");
-    match boundary {
-        QuotaBoundary::Start => {
-            query
-                .push(" and mr.started_at < ")
-                .push_bind(range.start)
-                .push(" and mr.completed_at >= ")
-                .push_bind(range.start)
-                .push(" and mr.completed_at < ")
-                .push_bind(range.end);
-        }
-        QuotaBoundary::End => {
-            query
-                .push(" and mr.started_at >= ")
-                .push_bind(range.start)
-                .push(" and mr.started_at < ")
-                .push_bind(range.end)
-                .push(" and mr.completed_at >= ")
-                .push_bind(range.end);
-        }
-    }
-}
-
 impl AnalyticsSnapshot<'_> {
     pub(crate) async fn account_usage_states(
         &mut self,
@@ -122,88 +84,6 @@ impl AnalyticsSnapshot<'_> {
             .collect()
     }
 
-    async fn quota_window_states(
-        &mut self,
-        range: ObservabilityRange,
-        account_ids: &[String],
-    ) -> StoreResult<AccountStates> {
-        let mut states = self.native_account_states(range, account_ids, true).await?;
-        // 时间桶按请求开始时间构建，额度窗口只校正跨边界的已完成请求
-        let incoming = self
-            .quota_boundary_states(range, account_ids, QuotaBoundary::Start)
-            .await?;
-        merge_account_states(&mut states, incoming)?;
-        let outgoing = self
-            .quota_boundary_states(range, account_ids, QuotaBoundary::End)
-            .await?;
-        for ((account, model), previous) in outgoing {
-            let state = states
-                .get_mut(&(account.clone(), model.clone()))
-                .ok_or_else(|| invalid("quota boundary state is missing"))?;
-            let rebuild = incremental::subtract(state, &previous, &MetricState::default())?;
-            if state.count("request_count") == 0 {
-                *state = MetricState::default();
-            } else if rebuild {
-                // 极值和币种存在性不能相减，只重读发生撤销的账号模型
-                let statement = format!(
-                    "select max(mr.started_at) as last_used_at,array_agg(distinct mr.cost_currency) filter(where mr.cost_currency is not null and mr.cost_amount is not null) as currencies
-                     from model_requests mr where mr.provider_account_ref=$1 and coalesce(mr.upstream_model_id,mr.requested_model_id,'')=$2
-                     and mr.completed_at >= $3 and mr.completed_at < $4 and mr.recovered_at is null and {}",
-                    completed_usage_fact_predicate("mr")
-                );
-                let row = sqlx::query(sqlx::AssertSqlSafe(statement))
-                    .bind(&account)
-                    .bind(&model)
-                    .bind(range.start)
-                    .bind(range.end)
-                    .fetch_one(&mut *self.tx)
-                    .await
-                    .map_err(|error| postgres_unavailable("repair quota window extrema", error))?;
-                state.last_used_at = get(&row, "last_used_at")?;
-                let currencies =
-                    get::<Option<Vec<String>>>(&row, "currencies")?.unwrap_or_default();
-                state
-                    .costs
-                    .retain(|currency, _| currencies.contains(currency));
-            }
-        }
-        states.retain(|_, state| state.count("request_count") > 0);
-        self.merge_account_contributions(range, account_ids, true, states)
-            .await
-    }
-
-    async fn quota_boundary_states(
-        &mut self,
-        range: ObservabilityRange,
-        account_ids: &[String],
-        boundary: QuotaBoundary,
-    ) -> StoreResult<AccountStates> {
-        let mut query = QueryBuilder::<Postgres>::new("");
-        let indexed = !self.status.building && self.projection_covers(range);
-        if indexed {
-            // 完整投影用完成时间索引定位跨界 ID，再合并尚未投影的新版本
-            // 源表只按 ID 回读，避免每个额度窗口重新扫描账号的全部历史
-            query.push("with boundary_requests as (select mr.id from request_analytics_facts mr");
-            push_quota_boundary(&mut query, range, account_ids, boundary);
-            query.push(" union select request_id from request_analytics_pending_requests) ");
-        }
-        query.push(usage_fact_aggregate_sql("model_requests", true));
-        if indexed {
-            query.push(" join boundary_requests b on b.id=mr.id");
-        }
-        push_quota_boundary(&mut query, range, account_ids, boundary);
-        push_unrecovered_request_filter(&mut query, "mr");
-        query.push(" group by mr.provider_account_ref,mr.cost_currency,coalesce(mr.upstream_model_id,mr.requested_model_id,'')");
-        let rows = query
-            .build()
-            .fetch_all(&mut *self.tx)
-            .await
-            .map_err(|error| postgres_unavailable("read quota completion boundaries", error))?;
-        let mut states = BTreeMap::new();
-        merge_account_rows(&mut states, rows)?;
-        Ok(states)
-    }
-
     async fn native_account_states(
         &mut self,
         range: ObservabilityRange,
@@ -247,7 +127,7 @@ impl AnalyticsSnapshot<'_> {
                 continue;
             }
             let mut query = QueryBuilder::<Postgres>::new(format!(
-                "with selected as materialized (select dimensions[1] as account_id,{model} as model,outcome,counts,costs,last_used_at from {table} a where collection='{collection}' and schema_version="
+                "with selected as materialized (select dimensions[1] as group_id,{model} as model,outcome,counts,costs,last_used_at from {table} a where collection='{collection}' and schema_version="
             ));
             query
                 .push_bind(SCHEMA_VERSION)
@@ -257,24 +137,7 @@ impl AnalyticsSnapshot<'_> {
                 .push_bind(account_ids)
                 .push("::text[])");
             push_summary_buckets(&mut query, &buckets);
-            let counters = usage_counter_names(by_model);
-            // 每行一次展开指标，避免对可能位于 TOAST 的同一 JSON 反复解码
-            query.push(format!(
-                "), totals as (select account_id,model,jsonb_build_object({}) as counts,max(last_used_at) as last_used_at from selected cross join lateral jsonb_to_record(counts) as metric({}) group by account_id,model),
-                currencies as (select account_id,model,c.key,sum(c.value::numeric)::text as amount from selected cross join lateral jsonb_each_text(costs) c where c.key not in ('standard_usd','no_cache_usd') group by account_id,model,c.key),
-                costs as (select account_id,model,jsonb_object_agg(key,amount) as costs from currencies group by account_id,model)
-                select totals.*,coalesce(costs.costs,'{{}}'::jsonb) as costs,'{{}}'::jsonb as distributions from totals left join costs using(account_id,model)",
-                counters.iter().map(|name| {
-                    // 旧统计桶可能把取消的 499 记入调用方错误，按终态筛选无需重建
-                    let sum = if name == "caller_error_count" {
-                        "coalesce(sum(metric.caller_error_count) filter(where outcome='failed'),0)".to_owned()
-                    } else {
-                        format!("coalesce(sum(metric.{name}),0)")
-                    };
-                    format!("'{name}',{sum}")
-                }).collect::<Vec<_>>().join(","),
-                counters.iter().map(|name| format!("{name} numeric")).collect::<Vec<_>>().join(",")
-            ));
+            push_account_summary_totals(&mut query, by_model);
             let rows = query
                 .build()
                 .fetch_all(&mut *self.tx)
@@ -405,9 +268,13 @@ impl AnalyticsSnapshot<'_> {
             .map_err(|error| postgres_unavailable("check pending account usage", error))
     }
 
-    pub(super) fn projection_covers(&self, range: ObservabilityRange) -> bool {
+    pub(super) fn projection_compatible(&self) -> bool {
         self.status.schema_version == SCHEMA_VERSION as u32
             && self.status.histogram_version == HISTOGRAM_VERSION as u32
+    }
+
+    pub(super) fn projection_covers(&self, range: ObservabilityRange) -> bool {
+        self.projection_compatible()
             && (!self.status.building
                 || (self
                     .status
@@ -551,7 +418,11 @@ impl AnalyticsSnapshot<'_> {
         pending_only: bool,
         by_model: bool,
     ) -> StoreResult<AccountStates> {
-        let mut query = QueryBuilder::<Postgres>::new(usage_fact_aggregate_sql(table, by_model));
+        let mut query = QueryBuilder::<Postgres>::new(usage_fact_aggregate_sql(
+            table,
+            by_model,
+            "mr.provider_account_ref",
+        ));
         if pending_only {
             query.push(
                 " join request_analytics_pending_requests pending on pending.request_id=mr.id",
@@ -609,7 +480,7 @@ fn merge_account_rows(
 ) -> StoreResult<()> {
     for row in rows {
         states
-            .entry((get(&row, "account_id")?, get(&row, "model")?))
+            .entry((get(&row, "group_id")?, get(&row, "model")?))
             .or_default()
             .merge(&MetricState::decode(&row)?)?;
     }
@@ -621,6 +492,44 @@ fn merge_account_states(states: &mut AccountStates, incoming: AccountStates) -> 
         states.entry(key).or_default().merge(&state)?;
     }
     Ok(())
+}
+
+pub(super) fn push_account_summary_totals(query: &mut QueryBuilder<Postgres>, by_model: bool) {
+    let counters = usage_counter_names(by_model);
+    let totals = counters
+        .iter()
+        .map(|name| {
+            // 旧统计桶可能把取消的 499 记入调用方错误，按终态筛选无需重建
+            let sum = if name == "caller_error_count" {
+                "coalesce(sum(metric.caller_error_count) filter(where outcome='failed'),0)"
+                    .to_owned()
+            } else {
+                format!("coalesce(sum(metric.{name}),0)")
+            };
+            format!("'{name}',{sum}")
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    // 每行一次展开指标，避免对可能位于 TOAST 的同一 JSON 反复解码
+    let metrics = counters
+        .iter()
+        .map(|name| format!("{name} numeric"))
+        .collect::<Vec<_>>()
+        .join(",");
+    query.push(format!(
+        "), totals as (
+            select group_id,model,jsonb_build_object({totals}) as counts,max(last_used_at) as last_used_at
+            from selected cross join lateral jsonb_to_record(counts) as metric({metrics}) group by group_id,model
+         ), currencies as (
+            select group_id,model,c.key,sum(c.value::numeric)::text as amount
+            from selected cross join lateral jsonb_each_text(costs) c
+            where c.key not in ('standard_usd','no_cache_usd') group by group_id,model,c.key
+         ), costs as (
+            select group_id,model,jsonb_object_agg(key,amount) as costs from currencies group by group_id,model
+         )
+         select totals.*,coalesce(costs.costs,'{{}}'::jsonb) as costs,'{{}}'::jsonb as distributions
+         from totals left join costs using(group_id,model)"
+    ));
 }
 
 fn usage_counter_names(by_model: bool) -> Vec<String> {
@@ -655,7 +564,7 @@ fn usage_counter_names(by_model: bool) -> Vec<String> {
     names
 }
 
-fn usage_fact_aggregate_sql(table: &str, by_model: bool) -> String {
+pub(super) fn usage_fact_aggregate_sql(table: &str, by_model: bool, group: &str) -> String {
     let model = if by_model {
         "coalesce(mr.upstream_model_id,mr.requested_model_id,'')"
     } else {
@@ -700,7 +609,7 @@ fn usage_fact_aggregate_sql(table: &str, by_model: bool) -> String {
     } else {
         "true".to_owned()
     };
-    format!("select mr.provider_account_ref as account_id,{model} as model,
+    format!("select {group} as group_id,{model} as model,
          jsonb_build_object({}) as counts,case when mr.cost_currency is not null and sum(mr.cost_amount) filter(where is_completed_usage) is not null
            then jsonb_build_object(mr.cost_currency,(sum(mr.cost_amount) filter(where is_completed_usage))::text) else '{{}}'::jsonb end as costs,
          '{{}}'::jsonb as distributions,max(mr.started_at) filter(where is_completed_usage) as last_used_at
@@ -713,97 +622,125 @@ pub(crate) async fn account_usage_windows(
     basis: AccountUsageWindowBasis,
 ) -> StoreResult<Vec<AccountUsageWindowResult>> {
     let mut snapshot = AnalyticsSnapshot::new_for_accounts(connection).await?;
-    // 相同窗口一次查询所有账号，避免列表逐账号重复读取同一套时间桶
-    let mut grouped = BTreeMap::<(DateTime<Utc>, DateTime<Utc>), BTreeSet<String>>::new();
-    for window in windows {
-        grouped
-            .entry((window.range.start, window.range.end))
-            .or_default()
-            .insert(window.account_id.clone());
-    }
     let mut results = Vec::with_capacity(windows.len());
-    for ((start, end), accounts) in grouped {
-        let ids = accounts.into_iter().collect::<Vec<_>>();
-        let range = ObservabilityRange { start, end };
-        let states = match basis {
-            AccountUsageWindowBasis::StartedAt => {
-                snapshot.account_usage_states(range, &ids).await?
+    match basis {
+        AccountUsageWindowBasis::StartedAt => {
+            // 相同窗口一次查询所有账号，避免列表逐账号重复读取同一套时间桶
+            let mut grouped = BTreeMap::<(DateTime<Utc>, DateTime<Utc>), BTreeSet<String>>::new();
+            for window in windows {
+                grouped
+                    .entry((window.range.start, window.range.end))
+                    .or_default()
+                    .insert(window.account_id.clone());
             }
-            AccountUsageWindowBasis::CompletedAt => {
-                snapshot.quota_window_states(range, &ids).await?
-            }
-        };
-        for window in windows
-            .iter()
-            .filter(|window| window.range.start == start && window.range.end == end)
-        {
-            let mut total = MetricState::default();
-            let mut models = Vec::new();
-            for ((account, model), state) in &states {
-                if account != &window.account_id
-                    || window
-                        .models
-                        .as_ref()
-                        .is_some_and(|ids| !ids.contains(model))
+            for ((start, end), accounts) in grouped {
+                let ids = accounts.into_iter().collect::<Vec<_>>();
+                let range = ObservabilityRange { start, end };
+                let states = snapshot.account_usage_states(range, &ids).await?;
+                for window in windows
+                    .iter()
+                    .filter(|window| window.range.start == start && window.range.end == end)
                 {
-                    continue;
-                }
-                total.merge(state)?;
-                if !model.is_empty() {
-                    models.push(AccountModelUsage {
-                        model: model.clone(),
-                        request_count: state.count("completed_request_count"),
-                        health: state.request_health(),
-                        input_tokens: state.optional_count("input_tokens"),
-                        output_tokens: state.optional_count("output_tokens"),
-                        cached_input_tokens: state.optional_count("cached_input_tokens"),
-                        cache_write_input_tokens: state.optional_count("cache_write_input_tokens"),
-                        reasoning_output_tokens: state.optional_count("reasoning_output_tokens"),
-                        image_input_tokens: state.optional_count("image_input_tokens"),
-                        image_output_tokens: state.optional_count("image_output_tokens"),
-                        total_tokens: Some(state.count("window_total_tokens")),
-                        image_request_count: state.count("image_request_count"),
-                        image_request_failed_count: state.count("image_request_failed_count"),
-                        cost_coverage: admin_cost_coverage(state.coverage()),
-                        costs: account_costs(state)?,
-                        last_used_at: state.last_used_at(),
+                    let entries = states.iter().filter_map(|((account, model), state)| {
+                        (account == &window.account_id).then_some((model, state))
                     });
+                    results.push(build_account_usage_window_result(window, entries)?);
                 }
             }
-            models.sort_by(|a, b| {
-                b.request_count
-                    .cmp(&a.request_count)
-                    .then(a.model.cmp(&b.model))
-            });
-            results.push(AccountUsageWindowResult {
-                account_id: window.account_id.clone(),
-                key: window.key.clone(),
-                usage: AccountUsage {
-                    account_id: window.account_id.clone(),
-                    request_count: total.count("completed_request_count"),
-                    success_count: total.count("completed_request_count"),
-                    input_tokens: total.optional_count("input_tokens"),
-                    output_tokens: total.optional_count("output_tokens"),
-                    cached_input_tokens: total.optional_count("cached_input_tokens"),
-                    cache_write_input_tokens: total.optional_count("cache_write_input_tokens"),
-                    reasoning_output_tokens: total.optional_count("reasoning_output_tokens"),
-                    image_input_tokens: total.optional_count("image_input_tokens"),
-                    image_output_tokens: total.optional_count("image_output_tokens"),
-                    total_tokens: Some(total.count("window_total_tokens")),
-                    image_request_count: total.count("image_request_count"),
-                    image_request_failed_count: total.count("image_request_failed_count"),
-                    cost_coverage: admin_cost_coverage(total.coverage()),
-                    costs: account_costs(&total)?,
-                    last_used_at: total.last_used_at(),
-                    request_buckets: Vec::new(),
-                    models,
-                },
-            });
+        }
+        AccountUsageWindowBasis::CompletedAt => {
+            // 同账号、同时间范围只汇总一次，模型分组在复用结果时独立筛选
+            let mut grouped = BTreeMap::<_, Vec<_>>::new();
+            for window in windows {
+                grouped
+                    .entry((
+                        window.account_id.as_str(),
+                        window.range.start,
+                        window.range.end,
+                    ))
+                    .or_default()
+                    .push(window);
+            }
+            let states = snapshot
+                .quota_window_states(grouped.keys().copied())
+                .await?;
+            for (group_windows, states) in grouped.into_values().zip(states) {
+                for window in group_windows {
+                    results.push(build_account_usage_window_result(window, states.iter())?);
+                }
+            }
         }
     }
     snapshot.finish().await?;
     results.sort_by(|a, b| a.account_id.cmp(&b.account_id).then(a.key.cmp(&b.key)));
     Ok(results)
+}
+
+fn build_account_usage_window_result<'a>(
+    window: &AccountUsageWindowQuery,
+    entries: impl Iterator<Item = (&'a String, &'a MetricState)>,
+) -> StoreResult<AccountUsageWindowResult> {
+    let mut total = MetricState::default();
+    let mut models = Vec::new();
+    for (model, state) in entries {
+        if window
+            .models
+            .as_ref()
+            .is_some_and(|ids| !ids.contains(model))
+        {
+            continue;
+        }
+        total.merge(state)?;
+        if !model.is_empty() {
+            models.push(AccountModelUsage {
+                model: model.clone(),
+                request_count: state.count("completed_request_count"),
+                health: state.request_health(),
+                input_tokens: state.optional_count("input_tokens"),
+                output_tokens: state.optional_count("output_tokens"),
+                cached_input_tokens: state.optional_count("cached_input_tokens"),
+                cache_write_input_tokens: state.optional_count("cache_write_input_tokens"),
+                reasoning_output_tokens: state.optional_count("reasoning_output_tokens"),
+                image_input_tokens: state.optional_count("image_input_tokens"),
+                image_output_tokens: state.optional_count("image_output_tokens"),
+                total_tokens: Some(state.count("window_total_tokens")),
+                image_request_count: state.count("image_request_count"),
+                image_request_failed_count: state.count("image_request_failed_count"),
+                cost_coverage: admin_cost_coverage(state.coverage()),
+                costs: account_costs(state)?,
+                last_used_at: state.last_used_at(),
+            });
+        }
+    }
+    models.sort_by(|a, b| {
+        b.request_count
+            .cmp(&a.request_count)
+            .then(a.model.cmp(&b.model))
+    });
+    Ok(AccountUsageWindowResult {
+        account_id: window.account_id.clone(),
+        key: window.key.clone(),
+        usage: AccountUsage {
+            account_id: window.account_id.clone(),
+            request_count: total.count("completed_request_count"),
+            success_count: total.count("completed_request_count"),
+            input_tokens: total.optional_count("input_tokens"),
+            output_tokens: total.optional_count("output_tokens"),
+            cached_input_tokens: total.optional_count("cached_input_tokens"),
+            cache_write_input_tokens: total.optional_count("cache_write_input_tokens"),
+            reasoning_output_tokens: total.optional_count("reasoning_output_tokens"),
+            image_input_tokens: total.optional_count("image_input_tokens"),
+            image_output_tokens: total.optional_count("image_output_tokens"),
+            total_tokens: Some(total.count("window_total_tokens")),
+            image_request_count: total.count("image_request_count"),
+            image_request_failed_count: total.count("image_request_failed_count"),
+            cost_coverage: admin_cost_coverage(total.coverage()),
+            costs: account_costs(&total)?,
+            last_used_at: total.last_used_at(),
+            request_buckets: Vec::new(),
+            models,
+        },
+    })
 }
 
 fn account_costs(state: &MetricState) -> StoreResult<Vec<AccountCost>> {

@@ -174,7 +174,7 @@ impl PgObservabilityRepository {
     ) -> StoreResult<DashboardObservation> {
         let range = store_range(query.range)?;
         let yesterday_range = store_range(query.yesterday_range)?;
-        let (totals, yesterday, trend, analytics, account_usage) = self
+        let (totals, yesterday, requests, trend, analytics, account_usage) = self
             .query_budget
             .run(
                 &self.pool,
@@ -189,14 +189,8 @@ impl PgObservabilityRepository {
                     } else {
                         (DashboardTotals::default(), RequestMetrics::default())
                     };
-                    let trend = snapshot
-                        .trend(
-                            range,
-                            &UsageRecordFilter::default(),
-                            query.granularity,
-                            self.timezone,
-                            false,
-                        )
+                    let (requests, trend) = snapshot
+                        .dashboard_metrics(range, query.granularity, self.timezone)
                         .await?;
                     let account_usage = if query.scope.includes_statistics() {
                         let account_usage_query =
@@ -208,7 +202,7 @@ impl PgObservabilityRepository {
                     };
                     let metadata = snapshot.metadata();
                     snapshot.finish().await?;
-                    Ok((totals, yesterday, trend, metadata, account_usage))
+                    Ok((totals, yesterday, requests, trend, metadata, account_usage))
                 },
             )
             .await?;
@@ -247,6 +241,7 @@ impl PgObservabilityRepository {
             analytics,
             range,
             totals,
+            requests,
             yesterday,
             provider_accounts,
             runtime_slots,

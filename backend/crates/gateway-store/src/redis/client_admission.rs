@@ -11,6 +11,7 @@ use gateway_core::engine::admission::{
     ClientAdmissionRequest as CoreAdmissionRequest,
     ClientAdmissionRestoreResult as CoreAdmissionRestoreResult,
 };
+use gateway_core::policy::ClientApiKeyId;
 use redis::{Script, aio::ConnectionManager};
 
 use crate::{StoreError, StoreResult, redis_unavailable, require_nonempty};
@@ -266,6 +267,13 @@ impl RedisClientAdmissionRepository {
             format!("{}:client:{tag}:active", self.namespace),
             format!("{}:client:{tag}:requests", self.namespace),
         ])
+    }
+
+    pub(super) async fn active_counts(&self, ids: &[ClientApiKeyId]) -> Option<Vec<usize>> {
+        super::queues::live_counts(&self.connection, ids, |id| {
+            self.keys(id.as_str()).ok().map(|[active, _]| active)
+        })
+        .await
     }
 }
 

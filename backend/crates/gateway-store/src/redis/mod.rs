@@ -17,6 +17,7 @@ mod oauth_pending;
 mod provider_history_exclusion;
 mod provider_session_affinity;
 mod provider_session_exclusion;
+mod queues;
 mod runtime_change;
 pub(crate) mod worker_lease;
 
@@ -34,6 +35,7 @@ pub use oauth_pending::*;
 pub use provider_history_exclusion::*;
 pub use provider_session_affinity::*;
 pub use provider_session_exclusion::*;
+pub use queues::RedisQueueStore;
 pub use runtime_change::*;
 
 use crate::{StoreError, StoreResult, require_nonempty};

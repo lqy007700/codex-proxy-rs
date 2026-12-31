@@ -179,6 +179,14 @@ async fn connect(
         pool.clone(),
         observability_query_budget.clone(),
     ));
+    let client_admissions = Arc::new(redis::RedisClientAdmissionRepository::new(
+        redis_connection.clone(),
+        REDIS_NAMESPACE,
+    )?);
+    let queues = Arc::new(redis::RedisQueueStore::new(
+        credential_leases.clone(),
+        Arc::clone(&client_admissions),
+    ));
     let admin_ports = AdminStorePorts::new(
         AdminAccountStorePorts::new(
             Arc::new(postgres::PgAdminAccountStore::new(
@@ -203,6 +211,7 @@ async fn connect(
             state: redis::RedisAuthStateRepository::new(redis_connection.clone(), REDIS_NAMESPACE)?,
         }),
         Arc::new(postgres::PgAdminClientKeyStore::new(pool.clone())),
+        queues,
         Arc::new(
             postgres::PgAdminObservabilityStore::new(
                 pool.clone(),
@@ -240,9 +249,8 @@ async fn connect(
     let (client_key_usage, client_key_usage_writer) =
         postgres::PgClientApiKeyUsageSink::new(pool.clone());
     let retention = Arc::new(postgres::PgRetentionRepository::new(pool.clone()));
-    let admissions: Arc<dyn gateway_core::engine::admission::ClientAdmissionPort> = Arc::new(
-        redis::RedisClientAdmissionRepository::new(redis_connection.clone(), REDIS_NAMESPACE)?,
-    );
+    let admissions: Arc<dyn gateway_core::engine::admission::ClientAdmissionPort> =
+        client_admissions;
     // Continuation affinity 是下一轮请求的路由事实，Core 必须直接等待 Redis 确认
     let continuation: Arc<dyn gateway_core::engine::continuation::NativeContinuationPort> =
         Arc::new(redis::RedisNativeContinuationRepository::new(

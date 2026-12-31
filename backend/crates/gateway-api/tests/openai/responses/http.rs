@@ -1736,6 +1736,7 @@ async fn streaming_response_should_append_ordinary_headers_and_skip_unrepresenta
     let trace = Arc::new(Trace::default());
     let headers = vec![
         ProviderResponseHeader::new("x-models-etag", Bytes::from_static(b"models-v2")),
+        ProviderResponseHeader::new("X-Model-Etag", Bytes::from_static(b"model-row-v2")),
         ProviderResponseHeader::new(
             "x-codex-turn-state",
             Bytes::from_static(b"turn-state-from-upstream"),
@@ -1763,13 +1764,8 @@ async fn streaming_response_should_append_ordinary_headers_and_skip_unrepresenta
 
     let response = stream_execution_response(Box::new(session), None).await;
 
-    assert_eq!(
-        response
-            .headers()
-            .get("x-models-etag")
-            .and_then(|value| value.to_str().ok()),
-        Some("models-v2")
-    );
+    assert!(response.headers().get("x-models-etag").is_none());
+    assert!(response.headers().get("x-model-etag").is_none());
     assert_eq!(
         response
             .headers()
@@ -1925,6 +1921,8 @@ async fn streaming_failure_before_first_frame_should_return_safe_observed_header
         )))],
     )
     .with_response_headers(vec![
+        ProviderResponseHeader::new("X-Models-ETag", Bytes::from_static(b"catalog")),
+        ProviderResponseHeader::new("x-model-etag", Bytes::from_static(b"row")),
         ProviderResponseHeader::new(
             "x-codex-turn-state",
             Bytes::from_static(b"turn-state-before-close"),
@@ -1938,6 +1936,8 @@ async fn streaming_failure_before_first_frame_should_return_safe_observed_header
     let response = stream_execution_response(Box::new(session), None).await;
 
     assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert!(!response.headers().contains_key("x-models-etag"));
+    assert!(!response.headers().contains_key("x-model-etag"));
     assert_eq!(
         response
             .headers()
@@ -2002,6 +2002,8 @@ async fn streaming_upstream_http_failure_before_first_frame_should_preserve_raw_
             .with_headers(vec![
                 ProviderResponseHeader::new("retry-after", Bytes::from_static(b"17")),
                 ProviderResponseHeader::new("x-request-id", Bytes::from_static(b"req-failure")),
+                ProviderResponseHeader::new("x-models-etag", Bytes::from_static(b"catalog-v2")),
+                ProviderResponseHeader::new("X-Model-Etag", Bytes::from_static(b"row-v2")),
                 ProviderResponseHeader::new("x-future-error", Bytes::from_static(b"first")),
                 ProviderResponseHeader::new("x-future-error", Bytes::from_static(b"second")),
                 ProviderResponseHeader::new("x-future-bytes", Bytes::from_static(b"\xffopaque")),
@@ -2015,6 +2017,8 @@ async fn streaming_upstream_http_failure_before_first_frame_should_preserve_raw_
     let response = stream_execution_response(Box::new(session), None).await;
 
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(!response.headers().contains_key("x-models-etag"));
+    assert!(!response.headers().contains_key("x-model-etag"));
     assert_eq!(
         response
             .headers()
@@ -2066,11 +2070,17 @@ async fn buffered_upstream_http_failure_should_preserve_raw_response() {
     let trace = Arc::new(Trace::default());
     let raw_body = Bytes::from_static(b"not-json\xffstill-upstream");
     let error = ProviderError::new(ProviderErrorKind::Unavailable, UpstreamSendState::Sent)
-        .with_client_visible_upstream_response(ClientVisibleUpstreamResponse::new(
-            503,
-            Some(b"application/octet-stream".to_vec()),
-            raw_body.clone(),
-        ));
+        .with_client_visible_upstream_response(
+            ClientVisibleUpstreamResponse::new(
+                503,
+                Some(b"application/octet-stream".to_vec()),
+                raw_body.clone(),
+            )
+            .with_headers(vec![
+                ProviderResponseHeader::new("x-models-etag", Bytes::from_static(b"catalog-v2")),
+                ProviderResponseHeader::new("X-Model-Etag", Bytes::from_static(b"row-v2")),
+            ]),
+        );
     let session = FakeSession::buffered(Arc::clone(&trace), vec![started(), completed()])
         .with_collect_error(EngineError::Provider(error))
         .with_response_headers(vec![
@@ -2087,6 +2097,8 @@ async fn buffered_upstream_http_failure_should_preserve_raw_response() {
     let response = collect_execution_response(Box::new(session)).await;
 
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!response.headers().contains_key("x-models-etag"));
+    assert!(!response.headers().contains_key("x-model-etag"));
     assert_eq!(
         response
             .headers()
@@ -3134,14 +3146,23 @@ async fn buffered_response_middleware_rejects_missing_terminal_fields_or_duplica
 }
 
 #[tokio::test]
-async fn buffered_response_forwards_long_ordinary_provider_header_values() {
+async fn buffered_response_preserves_long_model_names_without_account_refresh_hints() {
     let trace = Arc::new(Trace::default());
     let model = format!("gpt-{}", "x".repeat(512));
     let header = ProviderResponseHeader::new("openai-model", Bytes::from(model.clone()));
     let session = FakeSession::buffered(Arc::clone(&trace), vec![started(), completed()])
-        .with_response_headers(vec![header]);
+        .with_response_headers(vec![
+            header,
+            ProviderResponseHeader::new("X-Models-ETag", Bytes::from_static(b"catalog")),
+            ProviderResponseHeader::new("x-model-etag", Bytes::from_static(b"row")),
+            ProviderResponseHeader::new("etag", Bytes::from_static(br#""body-v1""#)),
+        ]);
 
     let response = collect_execution_response(Box::new(session)).await;
+
+    assert!(!response.headers().contains_key("x-models-etag"));
+    assert!(!response.headers().contains_key("x-model-etag"));
+    assert_eq!(response.headers()["etag"], r#""body-v1""#);
 
     assert_eq!(
         response

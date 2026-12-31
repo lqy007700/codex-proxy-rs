@@ -481,13 +481,16 @@ impl ProviderAccountAdminRepository for PgProviderAccountRepository {
                     let updated = sqlx::query(
                         "update provider_accounts set quota_limits = $2, quota_paused = $3
                          where id = $1 and ($4::bigint is null or
-                           (credential_revision = $4 and quota_observed_at is not distinct from $5))",
+                           (credential_revision = $4
+                            and quota_observed_at is not distinct from $5
+                            and quota_access_observed_at is not distinct from $6))",
                     )
                     .bind(id)
                     .bind(sqlx::types::Json(limits))
                     .bind(!limits.is_empty() && pause.is_some_and(|pause| pause.paused))
                     .bind(pause.map(|pause| to_i64(pause.revision.get())).transpose()?)
                     .bind(pause.and_then(|pause| pause.observed_at))
+                    .bind(pause.and_then(|pause| pause.access_observed_at))
                     .execute(&mut *transaction)
                     .await
                     .map_err(|source| postgres_unavailable("set account quota limits", source))?;
@@ -1305,6 +1308,12 @@ where
         .quota_pause
         .as_ref()
         .and_then(|decision| decision.merge_base);
+    // 合并必须推进版本，快照时间不变时只允许补入严格介于两次观测之间的访问事实
+    let expected_access = observation
+        .quota_pause
+        .as_ref()
+        .and_then(|decision| decision.expected_access_observed_at)
+        .map(DateTime::<Utc>::from);
     let result = sqlx::query(
         "update provider_accounts
              set provider_quota_json = $3, quota_observed_at = $4,
@@ -1334,7 +1343,10 @@ where
              where id = $1 and credential_revision = $2
                and (quota_observed_at is null or quota_observed_at <= $4)
                and quota_limits = coalesce($11::jsonb, '{}'::jsonb)
-               and ($11::jsonb is null or quota_observed_at is distinct from $4)
+               and ($11::jsonb is null or quota_access_observed_at is not distinct from $15)
+               and (quota_observed_at is distinct from $4
+                    or $11::jsonb is null
+                    or ($12 and $7 < $4 and ($15 is null or $15 < $7)))
                and (not $12 or quota_observed_at is not distinct from $13)",
     )
     .bind(account_id)
@@ -1365,6 +1377,7 @@ where
             .map(DateTime::<Utc>::from),
     )
     .bind(state.limit_window_minutes().map(i32::from))
+    .bind(expected_access)
     .execute(executor)
     .await
     .map_err(|source| postgres_unavailable("compare and swap provider quota", source))?;

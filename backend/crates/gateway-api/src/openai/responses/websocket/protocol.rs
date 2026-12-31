@@ -6,7 +6,9 @@ use axum::http::{HeaderName, HeaderValue, StatusCode};
 use gateway_core::engine::EngineError;
 use gateway_core::error::{GatewayError, ProviderErrorKind};
 use gateway_core::event::ProviderResponseHeader;
-use gateway_protocol::openai::{RETRY_AFTER_HEADERS, events::error_event_header};
+use gateway_protocol::openai::{
+    RETRY_AFTER_HEADERS, events::error_event_header, is_model_refresh_header,
+};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 
@@ -139,7 +141,9 @@ fn response_event_headers(response_headers: &[ProviderResponseHeader]) -> Map<St
     let connection_options = super::super::response_connection_options(response_headers);
     let mut headers = Map::new();
     for header in response_headers {
-        if !super::super::response_header_is_forwardable(header.name(), &connection_options) {
+        if is_model_refresh_header(header.name())
+            || !super::super::response_header_is_forwardable(header.name(), &connection_options)
+        {
             continue;
         }
         let Ok(name) = HeaderName::from_bytes(header.name().as_bytes()) else {
@@ -162,20 +166,29 @@ fn response_event_headers(response_headers: &[ProviderResponseHeader]) -> Map<St
     headers
 }
 
-pub(super) fn initial_engine_error_event(
+pub(super) fn engine_error_event(
     error: &EngineError,
     request_id: &str,
-    response_headers: &[ProviderResponseHeader],
+    opening_headers: Option<&[ProviderResponseHeader]>,
 ) -> String {
     let gateway = gateway_error_from_engine(error);
     let provider = match error {
-        EngineError::Provider(provider) => Some(provider),
+        // 已交付前导后只采用明确的客户端响应，其他流内错误沿用网关错误合同
+        EngineError::Provider(provider)
+            if opening_headers.is_some()
+                || provider.client_visible_upstream_response().is_some() =>
+        {
+            Some(provider)
+        }
         _ => None,
     };
     let upstream = provider.and_then(|error| error.client_visible_upstream_response());
     // 最终失败响应优先于会话快照，避免混入先前 attempt 或 opening 的关联头
-    let mut headers =
-        response_event_headers(upstream.map_or(response_headers, |response| response.headers()));
+    let mut headers = response_event_headers(
+        upstream.map_or(opening_headers.unwrap_or_default(), |response| {
+            response.headers()
+        }),
+    );
     if provider.is_some_and(|error| error.kind() != ProviderErrorKind::UpstreamCapacityUnavailable)
         && let Some(upstream) = upstream
         && let Ok(body) = serde_json::from_slice::<Value>(upstream.body())

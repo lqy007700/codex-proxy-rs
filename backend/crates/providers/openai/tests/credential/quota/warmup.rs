@@ -167,6 +167,41 @@ async fn warmup_ignores_model_specific_windows_and_account_scheduling_roles() {
 }
 
 #[tokio::test]
+async fn global_warmup_skips_an_account_paused_by_its_weekly_limit() {
+    let server = MockServer::start().await;
+    let store = Arc::new(MemoryAccountStore::default());
+    let id = "acct_weekly_threshold";
+    create_account(&store, id).await;
+    store.set_quota_limits(
+        id,
+        serde_json::from_value(json!({"codex:604800s": 98})).unwrap(),
+    );
+    let account = store.account(id).unwrap();
+    let service = quota_service_with_base_url(&store, reqwest::Client::new(), server.uri());
+    for (weekly, expected) in [(98, 0), (97, 1)] {
+        server.reset().await;
+        mount_completion(&server, expected).await;
+        Mock::given(method("GET"))
+            .and(path("/api/codex/usage"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"rate_limit": {
+                    "allowed": true,
+                    "primary_window": short_window(Some(0.0), None, Some(18_000)),
+                    "secondary_window": {"used_percent": weekly, "limit_window_seconds": 604_800}
+                }})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        service.refresh_account(account.id()).await.unwrap();
+        assert_eq!(store.account(id).unwrap().quota_paused(), expected == 0);
+        let summary = service.execute_warmup("test-model").await.unwrap();
+        assert_eq!(summary.warmed_up, expected);
+        server.verify().await;
+    }
+}
+
+#[tokio::test]
 async fn warmup_skips_real_exhaustion_weekly_limits_and_local_pause_without_quota_queries() {
     for scenario in ["account", "snapshot", "weekly", "paused"] {
         let server = MockServer::start().await;

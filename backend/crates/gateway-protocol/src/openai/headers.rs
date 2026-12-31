@@ -1,7 +1,19 @@
-//! OpenAI 头部的传输边界与重试时间解析
+//! OpenAI 头部的传输边界、模型刷新提示与重试时间解析
 
 /// 可交付给客户端的秒级与毫秒级重试等待头
 pub const RETRY_AFTER_HEADERS: [&str; 2] = ["retry-after", "retry-after-ms"];
+
+/// 整份模型目录的版本提示
+pub const MODELS_ETAG_HEADER: &str = "x-models-etag";
+/// 本轮所用模型的版本提示
+pub const MODEL_ETAG_HEADER: &str = "x-model-etag";
+
+/// Codex 用于核对模型目录或单个模型版本的响应头
+#[must_use]
+pub fn is_model_refresh_header(name: &str) -> bool {
+    let name = name.trim();
+    name.eq_ignore_ascii_case(MODELS_ETAG_HEADER) || name.eq_ignore_ascii_case(MODEL_ETAG_HEADER)
+}
 
 /// 解析 HTTP 和流内错误共用的 Retry-After，保留零延迟并向上取整剩余秒数
 pub fn parse_retry_after_seconds(value: &str) -> Option<u64> {

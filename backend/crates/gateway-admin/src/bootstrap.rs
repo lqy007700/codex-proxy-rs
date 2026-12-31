@@ -148,6 +148,7 @@ pub async fn initialize(
         client_distribution: Arc::new(DefaultClientDistributionService::new(client_distribution)),
         observability: Arc::new(DefaultObservabilityService::new(
             observations.clone(),
+            store.queues(),
             store.accounts(),
             store.settings(),
             providers.clone(),

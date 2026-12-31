@@ -686,9 +686,19 @@ impl ProviderAccountStore for MemoryAccountStore {
             return Ok(QuotaWriteOutcome::Conflict);
         }
         let current_version = stored.quota.as_ref().map(|quota| quota.observed_at);
+        let current = stored.account.quota_fact();
+        let merge_base = observation
+            .quota_pause
+            .as_ref()
+            .and_then(|decision| decision.merge_base);
+        let advances_access = merge_base.is_some()
+            && observation.state.observed_at().is_some_and(|at| {
+                at < observation.observed_at && current.observed_at().is_none_or(|prior| at > prior)
+            });
         if observation.quota_pause.as_ref().is_some_and(|decision| {
             &decision.limits != stored.account.quota_limits()
-                || current_version == Some(observation.observed_at)
+                || decision.expected_access_observed_at != current.observed_at()
+                || (current_version == Some(observation.observed_at) && !advances_access)
                 || decision
                     .merge_base
                     .is_some_and(|base| base.observed_at != current_version)
@@ -703,7 +713,6 @@ impl ProviderAccountStore for MemoryAccountStore {
             return Ok(QuotaWriteOutcome::Conflict);
         }
         // 与 PostgreSQL 一致，展示快照与访问事实分别按各自观察时间隔离
-        let current = stored.account.quota_fact();
         let quota = if observation
             .state
             .observed_at()

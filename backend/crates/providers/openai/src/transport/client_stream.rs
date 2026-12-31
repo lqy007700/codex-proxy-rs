@@ -29,7 +29,7 @@ use crate::transport::{
     headers::{core_http_response_headers, websocket_header_pairs},
     protocol::{
         responses::{
-            CodexResponsesRequest, HistoryProtocol, TransportRequirement,
+            CodexResponsesRequest, HistoryProtocol, TransportRequirement, encode_request_body,
             is_replaceable_response_prelude, transport_requirement,
         },
         websocket::{
@@ -127,7 +127,7 @@ impl CodexBackendClient {
                 .cloned()
                 .unwrap_or_default()
                 .exchange("http_sse");
-            let capacity = projection.body.as_object().map_or(0, |body| {
+            let _ = projection.body.as_object().map(|body| {
                 super::diagnostics::evidence::record_outbound(
                     &trace,
                     if self.outbound_middleware.is_some() {
@@ -141,7 +141,7 @@ impl CodexBackendClient {
                     projection.original.input_evidence.as_deref(),
                 )
             });
-            let encoded = encode_json_body(&projection.body, capacity)
+            let encoded = encode_request_body(&projection.body, projection.body.as_object())
                 .map_err(CodexClientError::RequestBodyEncode)?;
             (encoded, trace)
         };
@@ -1197,18 +1197,6 @@ fn observe_http_sse_rate_limits(
             yield Ok(ResponseChunk::HttpEnd(tail));
         }
     })
-}
-
-fn encode_json_body(
-    body: &serde_json::Value,
-    capacity: usize,
-) -> Result<Vec<u8>, serde_json::Error> {
-    if capacity <= 128 {
-        return serde_json::to_vec(body);
-    }
-    let mut encoded = Vec::with_capacity(capacity);
-    serde_json::to_writer(&mut encoded, body)?;
-    Ok(encoded)
 }
 
 async fn append_http_sse_rate_limit_updates(frames: &[SseFrame], updates: &CodexRateLimitUpdates) {

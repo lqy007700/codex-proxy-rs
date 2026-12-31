@@ -249,6 +249,199 @@ async fn fresh_reset_observation_should_clear_previous_scheduling_signals() {
 }
 
 #[tokio::test]
+async fn late_weekly_feedback_after_an_early_reset_keeps_the_new_window() {
+    use provider_openai::transport::CodexRateLimitObservation;
+
+    let store = Arc::new(MemoryAccountStore::default());
+    let id = "acct_early_weekly_reset";
+    let start = SystemTime::now();
+    let at = |seconds: i64| {
+        if seconds >= 0 {
+            start + Duration::from_secs(seconds as u64)
+        } else {
+            start - Duration::from_secs((-seconds) as u64)
+        }
+    };
+    let new_reset = timestamp(start) + 604_800;
+    let old_reset = new_reset - 25 * 3600;
+    let account = persist_snapshot(
+        &store,
+        id,
+        at(-180),
+        json!({"primary_window": {
+            "used_percent": 29,
+            "limit_window_seconds": 604_800,
+            "reset_at": old_reset
+        }}),
+    )
+    .await;
+    let reading = |seconds, used, reset| CodexRateLimitObservation {
+        observed_at: at(seconds),
+        rate_limits: super::parse_rate_limits_event(&json!({
+            "type": "codex.rate_limits",
+            "rate_limits": {"primary": {
+                "used_percent": used,
+                "window_minutes": 10080,
+                "reset_at": reset
+            }}
+        }))
+        .unwrap(),
+    };
+    let service = quota_service(&store);
+    // 旧连接取到旧快照后遇到并发提前重置，重试时须重新核对周期
+    let late = [reading(35, 30, old_reset)];
+    let (read, commit) = store.hold_next_quota_read();
+    let mut pending = std::pin::pin!(service.synchronize_passive_observations(&account, &late));
+    tokio::select! {
+        result = &mut pending => panic!("feedback finished before reset: {result:?}"),
+        ready = read => ready.unwrap(),
+    }
+    assert!(
+        service
+            .synchronize_passive_observations(&account, &[reading(20, 1, new_reset)])
+            .await
+            .unwrap()
+    );
+    commit.send(()).unwrap();
+    assert!(!pending.await.unwrap());
+    let saved = service.read_account(account.id()).await.unwrap().unwrap();
+    assert_eq!(saved.windows()[0].used_percent(), Some(1.0));
+    assert_eq!(
+        saved.windows()[0].reset_at().map(|r| r.timestamp() as u64),
+        Some(new_reset)
+    );
+    // 1 分钟容差内的秒级偏差视为同一周期，仍可正常更新
+    assert!(
+        service
+            .synchronize_passive_observations(&account, &[reading(40, 2, new_reset - 30)])
+            .await
+            .unwrap()
+    );
+    let saved = service.read_account(account.id()).await.unwrap().unwrap();
+    assert_eq!(saved.windows()[0].used_percent(), Some(2.0));
+    // 早超过 1 分钟的旧周窗口会被拒绝，不覆盖当前窗口
+    assert!(
+        !service
+            .synchronize_passive_observations(&account, &[reading(50, 99, old_reset)])
+            .await
+            .unwrap()
+    );
+    let saved = service.read_account(account.id()).await.unwrap().unwrap();
+    assert_eq!(saved.windows()[0].used_percent(), Some(2.0));
+}
+
+#[tokio::test]
+async fn weekly_reset_guard_survives_partial_feedback_and_restart() {
+    use provider_openai::transport::CodexRateLimitObservation;
+
+    let store = Arc::new(MemoryAccountStore::default());
+    let id = "acct_partial_week";
+    let now = SystemTime::now();
+    let reset = timestamp(now) + 6 * 86_400;
+    let old = reset - 86_400;
+    let account = persist_snapshot(
+        &store,
+        id,
+        now - Duration::from_secs(60),
+        json!({"secondary_window": {
+            "used_percent": 1,
+            "limit_window_seconds": 604_800,
+            "reset_at": reset
+        }}),
+    )
+    .await;
+    let observe = |age: u64, pairs: &[(&str, &str)]| {
+        [CodexRateLimitObservation {
+            observed_at: now - Duration::from_secs(age),
+            rate_limits: gateway_protocol::openai::events::parse_rate_limit_headers(
+                &pairs
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        }]
+    };
+    let current = reset.to_string();
+    let old_str = old.to_string();
+    let service = quota_service(&store);
+    assert!(
+        !service
+            .synchronize_passive_observations(
+                &account,
+                &observe(
+                    40,
+                    &[
+                        ("x-codex-primary-window-minutes", "10080"),
+                        ("x-codex-primary-used-percent", "30"),
+                        ("x-codex-primary-reset-at", &old_str),
+                    ],
+                ),
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        service
+            .synchronize_passive_observations(
+                &account,
+                &observe(
+                    30,
+                    &[
+                        ("x-codex-primary-window-minutes", "10080"),
+                        ("x-codex-primary-used-percent", "3"),
+                        ("x-codex-primary-reset-at", &current),
+                    ],
+                ),
+            )
+            .await
+            .unwrap()
+    );
+    let partial = observe(
+        20,
+        &[
+            ("x-codex-primary-window-minutes", "300"),
+            ("x-codex-primary-used-percent", "7"),
+        ],
+    );
+    quota_service(&store)
+        .synchronize_passive_observations(&account, &partial)
+        .await
+        .unwrap();
+    let mixed = observe(
+        10,
+        &[
+            ("x-codex-primary-window-minutes", "10080"),
+            ("x-codex-primary-used-percent", "100"),
+            ("x-codex-primary-reset-at", &old_str),
+            ("x-codex-limit-reached", "true"),
+            ("x-codex-bengalfox-primary-window-minutes", "10080"),
+            ("x-codex-bengalfox-primary-used-percent", "12"),
+            ("x-codex-bengalfox-primary-reset-at", &old_str),
+        ],
+    );
+    let restarted = quota_service(&store);
+    restarted
+        .synchronize_passive_observations(&account, &mixed)
+        .await
+        .unwrap();
+    let saved = restarted.read_account(account.id()).await.unwrap().unwrap();
+    assert!(!saved.quota().is_exhausted());
+    let windows: Vec<_> = saved
+        .windows()
+        .iter()
+        .map(|w| (w.key(), w.used_percent()))
+        .collect();
+    assert_eq!(
+        windows,
+        [
+            ("codex:18000s", Some(7.0)),
+            ("codex_bengalfox:604800s", Some(12.0)),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn reset_window_should_not_clear_confirmed_exhaustion() {
     let store = Arc::new(MemoryAccountStore::default());
     let now = SystemTime::now();

@@ -137,7 +137,7 @@ async fn assert_no_duplicate_failure(socket: &mut TestSocket) {
 
 async fn initial_error(error: EngineError, response_headers: Vec<ProviderResponseHeader>) -> Value {
     let trace = Arc::new(AtomicFailureTrace {
-        initial_errors: Mutex::new(VecDeque::from([error])),
+        pending_errors: Mutex::new(VecDeque::from([error])),
         ..AtomicFailureTrace::default()
     });
     let (mut socket, _server) = connect(Arc::clone(&trace), response_headers).await;
@@ -150,6 +150,26 @@ async fn initial_error(error: EngineError, response_headers: Vec<ProviderRespons
     assert_no_duplicate_failure(&mut socket).await;
     socket.close(None).await.unwrap();
     error
+}
+
+async fn error_after_created(error: EngineError) -> Value {
+    let trace = Arc::new(AtomicFailureTrace {
+        first_batch: Mutex::new(Some(CoordinatedEvent::single(
+            super::created_event().with_replayable_prelude(),
+            CommitRequirement::CommitBeforeDelivery,
+        ))),
+        pending_errors: Mutex::new(VecDeque::from([error])),
+        ..AtomicFailureTrace::default()
+    });
+    let (mut socket, _server) = connect(Arc::clone(&trace), Vec::new()).await;
+    send_request(&mut socket).await;
+    assert_eq!(next_event(&mut socket).await["type"], "response.metadata");
+    assert_eq!(next_event(&mut socket).await["type"], "response.created");
+    let after_created = next_error(&mut socket).await;
+    assert!(trace.committed.load(Ordering::Acquire));
+    assert_no_duplicate_failure(&mut socket).await;
+    socket.close(None).await.unwrap();
+    after_created
 }
 
 fn header(name: &str, value: &'static [u8]) -> ProviderResponseHeader {
@@ -204,7 +224,7 @@ async fn initial_failure_retains_execution_until_request_middleware_returns() {
     let drops = Arc::new(AtomicUsize::new(0));
     let middleware = Arc::new(InspectFailureMiddleware(Arc::clone(&drops)));
     let trace = Arc::new(AtomicFailureTrace {
-        initial_errors: Mutex::new(VecDeque::from([EngineError::EmptyRoutingPlan])),
+        pending_errors: Mutex::new(VecDeque::from([EngineError::EmptyRoutingPlan])),
         session_drops: Arc::clone(&drops),
         middleware: Some(FrozenMiddlewarePlan::new(
             middleware.clone(),
@@ -380,6 +400,12 @@ async fn provider_failure_facts_survive_without_a_complete_http_response() {
         error["error"]["message"],
         "Upstream service is unavailable."
     );
+
+    // 没有明确客户端响应时，流中断仍按网关的传输错误返回
+    let transport = ProviderError::new(ProviderErrorKind::Transport, UpstreamSendState::Ambiguous)
+        .with_status(429);
+    let error = error_after_created(EngineError::Provider(transport)).await;
+    assert_eq!(error["status"], 502);
 }
 
 #[tokio::test]
@@ -390,6 +416,8 @@ async fn initial_error_headers_apply_the_response_security_boundary() {
         vec![
             header("X-Request-Id", b"req_safe"),
             header("x-gateway-request-id", b"upstream-cannot-claim-gateway-id"),
+            header("X-Models-ETag", b"catalog"),
+            header("x-model-etag", b"row"),
             header("x-future-header", b"first"),
             header("x-future-header", b"second"),
             header("cf-ray", b"synthetic-ray"),
@@ -470,7 +498,7 @@ async fn opening_ids_stay_in_metadata_but_do_not_identify_initial_failures() {
         ),
     ] {
         let trace = Arc::new(AtomicFailureTrace {
-            initial_errors: Mutex::new(VecDeque::from([failure])),
+            pending_errors: Mutex::new(VecDeque::from([failure])),
             ..AtomicFailureTrace::default()
         });
         let (mut socket, _server) = connect(
@@ -479,6 +507,8 @@ async fn opening_ids_stay_in_metadata_but_do_not_identify_initial_failures() {
                 header("x-request-id", b"req_old_opening"),
                 header("x-oai-request-id", b"req_observed"),
                 header("x-codex-turn-state", b"observed-turn-state"),
+                header("x-models-etag", br#"W/"upstream-catalog""#),
+                header("X-Model-Etag", b"upstream-row"),
                 header("x-future-header", b"future-value"),
             ],
         )
@@ -524,7 +554,7 @@ async fn errors_on_a_reused_connection_keep_their_own_upstream_ids() {
         )
     });
     let trace = Arc::new(AtomicFailureTrace {
-        initial_errors: Mutex::new(VecDeque::from(errors)),
+        pending_errors: Mutex::new(VecDeque::from(errors)),
         ..AtomicFailureTrace::default()
     });
     let mut opening = axum::http::HeaderMap::new();
@@ -605,29 +635,39 @@ async fn deliverable_business_failures_are_not_rewritten_or_followed_by_a_second
 }
 
 #[tokio::test]
-async fn initial_quota_recovery_delivers_client_projection_instead_of_upstream_status() {
+async fn quota_recovery_preserves_the_client_projection_before_and_after_created() {
     let detail = json!({"message":"Previous response was not found. Retrying the full request.","code":"previous_response_not_found","type":"invalid_request_error"});
-    let provider = ProviderError::new(ProviderErrorKind::QuotaExhausted, UpstreamSendState::Sent)
-        .with_status(429)
-        .with_retry_after(Duration::from_secs(129_600))
-        .with_client_visible_upstream_error(ClientVisibleUpstreamError::new(
-            detail["message"].as_str().unwrap(),
-            Some("previous_response_not_found".to_owned()),
-            Some("invalid_request_error".to_owned()),
-        ))
-        .with_client_visible_upstream_response(
-            ClientVisibleUpstreamResponse::new(
-                400,
-                Some(b"application/json".to_vec()),
-                Bytes::from(json!({"error":detail}).to_string()),
-            )
-            .with_headers(vec![header("x-request-id", b"req-quota-rejected")]),
-        );
-    let error = initial_error(EngineError::Provider(provider), Vec::new()).await;
-    assert_eq!(error["status"], 400);
-    assert_eq!(error["error"], detail);
-    assert_eq!(error["headers"]["x-request-id"], "req-quota-rejected");
-    assert!(error["headers"].get("retry-after").is_none());
+    let failure = || {
+        EngineError::Provider(
+            ProviderError::new(ProviderErrorKind::QuotaExhausted, UpstreamSendState::Sent)
+                .with_status(429)
+                .with_retry_after(Duration::from_secs(129_600))
+                .with_client_visible_upstream_error(ClientVisibleUpstreamError::new(
+                    detail["message"].as_str().unwrap(),
+                    Some("previous_response_not_found".to_owned()),
+                    Some("invalid_request_error".to_owned()),
+                ))
+                .with_client_visible_upstream_response(
+                    ClientVisibleUpstreamResponse::new(
+                        400,
+                        Some(b"application/json".to_vec()),
+                        Bytes::from(
+                            json!({"error":detail, "headers":{"Retry-After-Ms":"777"}}).to_string(),
+                        ),
+                    )
+                    .with_headers(vec![header("x-request-id", b"req-quota-rejected")]),
+                ),
+        )
+    };
+    let initial = initial_error(failure(), Vec::new()).await;
+    let after_created = error_after_created(failure()).await;
+    for error in [initial, after_created] {
+        assert_eq!(error["status"], 400);
+        assert_eq!(error["error"], detail);
+        assert_eq!(error["headers"]["x-request-id"], "req-quota-rejected");
+        assert!(error["headers"].get("retry-after").is_none());
+        assert_eq!(error["headers"]["retry-after-ms"], "777");
+    }
 }
 
 #[tokio::test]

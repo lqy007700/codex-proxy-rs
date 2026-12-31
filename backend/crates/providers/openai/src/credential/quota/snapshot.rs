@@ -110,6 +110,9 @@ impl CodexQuotaWindow {
     }
 }
 
+// 同一周期的重置时间可能有秒级偏差
+const WEEKLY_RESET_TOLERANCE: chrono::Duration = chrono::Duration::minutes(1);
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CodexAccountQuotaSnapshot {
     account_id: ProviderAccountId,
@@ -122,18 +125,87 @@ pub struct CodexAccountQuotaSnapshot {
     quota: QuotaState,
     windows: Vec<CodexQuotaWindow>,
     unconfirmed_limits: BTreeMap<String, f64>,
+    weekly_resets: BTreeMap<String, DateTime<Utc>>,
     pub(super) recovery: Option<QuotaRecovery>,
 }
 
 impl CodexAccountQuotaSnapshot {
+    pub(super) fn regresses_weekly_window(
+        &self,
+        incoming: &Map<String, Value>,
+    ) -> Result<bool, CodexCredentialQuotaError> {
+        let mut windows = Vec::new();
+        parse_rate_limit_windows(DEFAULT_CODEX_LIMIT_ID, true, None, incoming, &mut windows)?;
+        Ok(windows
+            .iter()
+            .filter(|window| window.kind() == CodexQuotaWindowKind::Weekly)
+            .any(|window| {
+                // 优先比对当前快照中的周窗口，局部响应缺少周窗口时再看已记录的周期
+                let previous = self
+                    .windows
+                    .iter()
+                    .find(|prior| prior.key() == window.key())
+                    .and_then(CodexQuotaWindow::reset_at)
+                    .or_else(|| self.weekly_resets.get(window.key()).copied());
+                previous
+                    .zip(window.reset_at())
+                    .is_some_and(|(last, end)| last - end > WEEKLY_RESET_TOLERANCE)
+            }))
+    }
+
+    pub(super) fn retain_weekly_resets(
+        &mut self,
+        previous: &Self,
+        document: &mut Map<String, Value>,
+    ) {
+        self.weekly_resets.clone_from(&previous.weekly_resets);
+        write_weekly_resets(document, &self.weekly_resets);
+    }
+
+    pub(super) fn record_weekly_resets(
+        &mut self,
+        previous: Option<&Self>,
+        document: &mut Map<String, Value>,
+    ) {
+        // 局部响应可能暂时缺少周窗口，保留上次周期边界以便识别迟到回退
+        let mut resets = previous
+            .map(|prior| prior.weekly_resets.clone())
+            .unwrap_or_default();
+        if let Some(prior) = previous {
+            for window in prior.windows.iter().filter(|window| {
+                window.is_account_wide() && window.kind() == CodexQuotaWindowKind::Weekly
+            }) {
+                if let Some(reset_at) = window.reset_at() {
+                    resets.entry(window.key().to_owned()).or_insert(reset_at);
+                }
+            }
+        }
+        for window in self.windows.iter().filter(|window| {
+            window.is_account_wide() && window.kind() == CodexQuotaWindowKind::Weekly
+        }) {
+            match window.reset_at() {
+                Some(reset_at) => {
+                    resets.insert(window.key().to_owned(), reset_at);
+                }
+                None => {
+                    resets.remove(window.key());
+                }
+            }
+        }
+        write_weekly_resets(document, &resets);
+        self.weekly_resets = resets;
+    }
+
     pub(super) fn pause_decision(
         &self,
         limits: &gateway_core::account::AccountQuotaLimits,
         merge_base: Option<super::QuotaMergeBase>,
+        prior: QuotaState,
     ) -> gateway_core::account::QuotaPauseDecision {
         gateway_core::account::QuotaPauseDecision {
             merge_base,
             limits: limits.clone(),
+            expected_access_observed_at: prior.observed_at(),
             paused: self
                 .limit_usage()
                 .any(|(key, used)| limits.reached(key, Some(used))),
@@ -298,6 +370,17 @@ fn parse_codex_quota_object(
     })
 }
 
+fn write_weekly_resets(
+    document: &mut Map<String, Value>,
+    resets: &BTreeMap<String, DateTime<Utc>>,
+) {
+    if resets.is_empty() {
+        document.remove(super::WEEKLY_RESETS_FIELD);
+    } else {
+        document.insert(super::WEEKLY_RESETS_FIELD.into(), serde_json::json!(resets));
+    }
+}
+
 fn canonical_quota_object(usage: &Value) -> Result<Map<String, Value>, CodexCredentialQuotaError> {
     Ok(canonicalize_rate_limit_document(
         usage
@@ -421,7 +504,10 @@ pub(crate) fn parse_account_quota_snapshot(
             &limit.source,
             limit.account_wide,
             limit.limit_name.as_deref(),
-            limit.rate_limit,
+            limit
+                .rate_limit
+                .as_object()
+                .ok_or(CodexCredentialQuotaError::InvalidCredentialData)?,
             &mut windows,
         )?;
     }
@@ -455,6 +541,11 @@ pub(crate) fn parse_account_quota_snapshot(
             .map(|value| serde_json::from_value(value.clone()))
             .transpose()
             .map_err(|_| CodexCredentialQuotaError::InvalidCredentialData)?
+            .unwrap_or_default(),
+        // 周重置边界损坏时丢弃，不影响额度快照与访问状态读取
+        weekly_resets: object
+            .get(super::WEEKLY_RESETS_FIELD)
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
             .unwrap_or_default(),
         recovery,
     })
@@ -618,12 +709,9 @@ fn parse_rate_limit_windows(
     source: &str,
     account_wide: bool,
     limit_name: Option<&str>,
-    value: &Value,
+    object: &Map<String, Value>,
     output: &mut Vec<CodexQuotaWindow>,
 ) -> Result<(), CodexCredentialQuotaError> {
-    let object = value
-        .as_object()
-        .ok_or(CodexCredentialQuotaError::InvalidCredentialData)?;
     let start = output.len();
     for (name, role) in [
         ("primary_window", CodexQuotaWindowRole::Primary),

@@ -123,28 +123,13 @@ impl AnalyticsSnapshot<'_> {
             // 缺少归属维度的贡献只进入总量，不分配给虚构的未知分组
             q.push(format!(" and dimensions[{index}]<>''"));
         }
-        q.push("), entries as (select output_bucket,name,'count' as kind,c.key,c.value::numeric as value from matching cross join lateral jsonb_each_text(counts) c");
-        if let Some(counters) = selection.counters {
-            q.push(" where c.key=any(").push_bind(counters).push(")");
-        }
-        if account_models.is_some() {
-            // 每条补录独立决定是否回退到分项，避免同组其他记录的总量掩盖缺失值
-            q.push(" union all select output_bucket,name,'count','window_total_tokens',
-                coalesce((counts->>'total_tokens')::numeric,
-                    coalesce((counts->>'input_tokens')::numeric,0) + coalesce((counts->>'output_tokens')::numeric,0))
-                from matching");
-        }
-        if selection.costs {
-            q.push(" union all select output_bucket,name,'cost',c.key,c.value::numeric from matching cross join lateral jsonb_each_text(costs) c");
-        }
-        if model_providers {
-            q.push(" union all select distinct output_bucket,name,'provider',provider_kind,0::numeric from matching where provider_kind <> ''");
-        }
-        q.push("), totals as (select output_bucket,name,kind,key,sum(value)::text as value from entries group by output_bucket,name,kind,key) select output_bucket,name,jsonb_object_agg(key,value) filter(where kind='count') as counts,jsonb_object_agg(key,value) filter(where kind='cost') as costs");
-        if model_providers {
-            q.push(",array_agg(key) filter(where kind='provider') as providers");
-        }
-        q.push(" from totals group by output_bucket,name");
+        push_contribution_totals(
+            &mut q,
+            selection.counters,
+            selection.costs,
+            account_models.is_some(),
+            model_providers,
+        );
         let mut rows = q.build().fetch(&mut *self.tx);
         while let Some(row) = rows
             .try_next()
@@ -168,50 +153,89 @@ impl AnalyticsSnapshot<'_> {
                     .providers
                     .extend(get::<Option<Vec<String>>>(&row, "providers")?.unwrap_or_default());
             }
-            let counts =
-                get::<Option<sqlx::types::Json<BTreeMap<String, String>>>>(&row, "counts")?
-                    .map(|v| v.0)
-                    .unwrap_or_default();
-            for (name, value) in &counts {
-                let delta = value
-                    .parse::<i128>()
-                    .map_err(|_| invalid("aggregate counter exceeds arithmetic range"))?;
-                apply_count(state, name, delta)?;
-                if metrics::TOKEN_METRICS.contains(&name.as_str()) {
-                    // 只标记指标已知，不虚构请求明细、延迟样本或费用覆盖率
-                    state.increment(&format!("{name}_known_count"), 1)?;
-                }
-            }
-            let costs = get::<Option<sqlx::types::Json<BTreeMap<String, String>>>>(&row, "costs")?
-                .map(|v| v.0)
-                .unwrap_or_default();
-            for (currency, value) in costs {
-                let current = state
-                    .costs
-                    .get(&currency)
-                    .map(String::as_str)
-                    .unwrap_or("0");
-                let current = current
-                    .parse::<gateway_core::metering::Decimal>()
-                    .map_err(|_| invalid("native cost exceeds decimal range"))?;
-                let magnitude = value
-                    .strip_prefix('-')
-                    .unwrap_or(&value)
-                    .parse::<gateway_core::metering::Decimal>()
-                    .map_err(|_| invalid("aggregate cost exceeds decimal range"))?;
-                let scaled = if value.starts_with('-') {
-                    current.scaled().checked_sub(magnitude.scaled())
-                } else {
-                    current.scaled().checked_add(magnitude.scaled())
-                }
-                .ok_or_else(|| invalid("aggregate cost is outside native result range"))?;
-                let amount = gateway_core::metering::Decimal::from_scaled(scaled)
-                    .map_err(|_| invalid("aggregate cost exceeds native result range"))?;
-                state.costs.insert(currency, amount.canonical());
-            }
+            merge_contribution_row(state, &row)?;
         }
         Ok(())
     }
+}
+
+pub(super) fn push_contribution_totals(
+    q: &mut QueryBuilder<Postgres>,
+    counters: Option<&[&str]>,
+    costs: bool,
+    account_models: bool,
+    model_providers: bool,
+) {
+    q.push("), entries as (select output_bucket,name,'count' as kind,c.key,c.value::numeric as value from matching cross join lateral jsonb_each_text(counts) c");
+    if let Some(counters) = counters {
+        q.push(" where c.key=any(").push_bind(counters).push(")");
+    }
+    if account_models {
+        // 每条补录独立决定是否回退到分项，避免同组其他记录的总量掩盖缺失值
+        q.push(" union all select output_bucket,name,'count','window_total_tokens',
+                coalesce((counts->>'total_tokens')::numeric,
+                    coalesce((counts->>'input_tokens')::numeric,0) + coalesce((counts->>'output_tokens')::numeric,0))
+                from matching");
+    }
+    if costs {
+        q.push(" union all select output_bucket,name,'cost',c.key,c.value::numeric from matching cross join lateral jsonb_each_text(costs) c");
+    }
+    if model_providers {
+        q.push(" union all select distinct output_bucket,name,'provider',provider_kind,0::numeric from matching where provider_kind <> ''");
+    }
+    q.push("), totals as (select output_bucket,name,kind,key,sum(value)::text as value from entries group by output_bucket,name,kind,key) select output_bucket,name,jsonb_object_agg(key,value) filter(where kind='count') as counts,jsonb_object_agg(key,value) filter(where kind='cost') as costs");
+    if model_providers {
+        q.push(",array_agg(key) filter(where kind='provider') as providers");
+    }
+    q.push(" from totals group by output_bucket,name");
+}
+
+pub(super) fn merge_contribution_row(
+    state: &mut MetricState,
+    row: &sqlx::postgres::PgRow,
+) -> StoreResult<()> {
+    let counts = get::<Option<sqlx::types::Json<BTreeMap<String, String>>>>(row, "counts")?
+        .map(|v| v.0)
+        .unwrap_or_default();
+    for (name, value) in &counts {
+        let delta = value
+            .parse::<i128>()
+            .map_err(|_| invalid("aggregate counter exceeds arithmetic range"))?;
+        apply_count(state, name, delta)?;
+        if metrics::TOKEN_METRICS.contains(&name.as_str()) {
+            // 只标记指标已知，不虚构请求明细、延迟样本或费用覆盖率
+            state.increment(&format!("{name}_known_count"), 1)?;
+        }
+    }
+    let costs = get::<Option<sqlx::types::Json<BTreeMap<String, String>>>>(row, "costs")?
+        .map(|v| v.0)
+        .unwrap_or_default();
+    for (currency, value) in costs {
+        apply_cost(state, &currency, &value)?;
+    }
+    Ok(())
+}
+
+fn apply_cost(state: &mut MetricState, currency: &str, value: &str) -> StoreResult<()> {
+    let current = state.costs.get(currency).map(String::as_str).unwrap_or("0");
+    let current = current
+        .parse::<gateway_core::metering::Decimal>()
+        .map_err(|_| invalid("native cost exceeds decimal range"))?;
+    let magnitude = value
+        .strip_prefix('-')
+        .unwrap_or(value)
+        .parse::<gateway_core::metering::Decimal>()
+        .map_err(|_| invalid("aggregate cost exceeds decimal range"))?;
+    let scaled = if value.starts_with('-') {
+        current.scaled().checked_sub(magnitude.scaled())
+    } else {
+        current.scaled().checked_add(magnitude.scaled())
+    }
+    .ok_or_else(|| invalid("aggregate cost is outside native result range"))?;
+    let amount = gateway_core::metering::Decimal::from_scaled(scaled)
+        .map_err(|_| invalid("aggregate cost exceeds native result range"))?;
+    state.costs.insert(currency.to_owned(), amount.canonical());
+    Ok(())
 }
 fn apply_count(state: &mut MetricState, name: &str, delta: i128) -> StoreResult<()> {
     let total = i128::from(state.count(name))

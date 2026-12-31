@@ -271,6 +271,52 @@ impl<'a> AnalyticsSnapshot<'a> {
         metric_points(range, granularity, timezone, &states, include_costs)
     }
 
+    pub async fn dashboard_metrics(
+        &mut self,
+        range: ObservabilityRange,
+        granularity: ObservationGranularity,
+        timezone: gateway_core::time::DeploymentTimeZone,
+    ) -> StoreResult<(RequestMetrics, Vec<RequestMetricPoint>)> {
+        // 首页合并请求指标（含重试数）和费用覆盖率，跳过尝试次数、图片计数与调度分布
+        let (total, trend, _) = self
+            .selected_trend(
+                range,
+                &UsageRecordFilter::default(),
+                granularity,
+                timezone,
+                ReadSelection {
+                    distributions: true,
+                    costs: false,
+                    keys: None,
+                    counters: Some(&[
+                        "request_count",
+                        "success_count",
+                        "retry_count",
+                        "failure_count",
+                        "cancelled_count",
+                        "incomplete_count",
+                        "caller_error_count",
+                        "input_tokens",
+                        "output_tokens",
+                        "cached_input_tokens",
+                        "cache_write_input_tokens",
+                        "reasoning_output_tokens",
+                        "total_tokens",
+                        "cache_eligible_request_count",
+                        "cache_hit_request_count",
+                        "first_token_ms_sum",
+                        "latency_ms_sum",
+                        "provider_reported_count",
+                        "calculated_count",
+                        "unavailable_count",
+                    ]),
+                    distribution_names: Some(&["latency_ms", "first_token_ms", "throughput"]),
+                },
+            )
+            .await?;
+        Ok((total.request_metrics()?, trend))
+    }
+
     pub async fn insights(
         &mut self,
         range: ObservabilityRange,
@@ -283,32 +329,69 @@ impl<'a> AnalyticsSnapshot<'a> {
         Vec<admin_observability::UsageProjectedCostPoint>,
         Vec<admin_observability::UsageConcurrencyPoint>,
     )> {
-        let states = self
-            .load(range, filter, None, Some(granularity), timezone, true)
+        let (total, trend, costs) = self
+            .selected_trend(
+                range,
+                filter,
+                granularity,
+                timezone,
+                ReadSelection {
+                    distributions: true,
+                    costs: true,
+                    keys: None,
+                    counters: None,
+                    distribution_names: None,
+                },
+            )
             .await?;
-        let trend = metric_points(range, granularity, timezone, &states, true)?;
-        let costs = states
-            .iter()
-            .map(|((bucket_start, _), state)| {
-                Ok(admin_observability::UsageProjectedCostPoint {
-                    bucket_start: *bucket_start,
-                    standard_amount: state.projected_cost("standard_usd")?,
-                    no_cache_amount: state.projected_cost("no_cache_usd")?,
-                })
-            })
-            .collect::<StoreResult<Vec<_>>>()?;
         let concurrency = self
             .concurrency(range, filter, granularity, timezone)
             .await?;
-        // 趋势已包含可合并的完整指标和情景费用，概览直接复用同一份状态
-        // 精确分位数不可跨桶合并，明细回退时仍按完整区间单独计算概览
-        let overview = if states.values().any(MetricState::has_exact_percentiles) {
-            self.overview(range, filter).await?
-        } else {
-            self.overview_from_state(range, filter, merge_states(states.into_values())?)
-                .await?
-        };
+        let overview = self.overview_from_state(range, filter, total).await?;
         Ok((overview, trend, costs, concurrency))
+    }
+
+    async fn selected_trend(
+        &mut self,
+        range: ObservabilityRange,
+        filter: &UsageRecordFilter,
+        granularity: ObservationGranularity,
+        timezone: gateway_core::time::DeploymentTimeZone,
+        selection: ReadSelection<'_>,
+    ) -> StoreResult<(
+        MetricState,
+        Vec<RequestMetricPoint>,
+        Vec<admin_observability::UsageProjectedCostPoint>,
+    )> {
+        let states = self
+            .load_selected(range, filter, None, Some(granularity), timezone, selection)
+            .await?;
+        let trend = metric_points(range, granularity, timezone, &states, selection.costs)?;
+        let projected_costs = if selection.costs {
+            states
+                .iter()
+                .map(|((bucket_start, _), state)| {
+                    Ok(admin_observability::UsageProjectedCostPoint {
+                        bucket_start: *bucket_start,
+                        standard_amount: state.projected_cost("standard_usd")?,
+                        no_cache_amount: state.projected_cost("no_cache_usd")?,
+                    })
+                })
+                .collect::<StoreResult<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
+        // 全区间分位数复用各桶分布，明细查询算出的精确分位数不能跨桶合并
+        let total = if states.values().any(MetricState::has_exact_percentiles) {
+            merge_states(
+                self.load_selected(range, filter, None, None, timezone, selection)
+                    .await?
+                    .into_values(),
+            )?
+        } else {
+            merge_states(states.into_values())?
+        };
+        Ok((total, trend, projected_costs))
     }
 
     async fn concurrency(
@@ -651,73 +734,24 @@ impl<'a> AnalyticsSnapshot<'a> {
         range: ObservabilityRange,
         use_hourly: bool,
     ) -> StoreResult<BucketPlan> {
-        // 只查询待重建桶，汇总区间取事实区间的补集，避免数据库时间精度截断使两者重叠
-        let spans = self.uncovered_spans(range).await?;
-        let mut clean = Vec::new();
-        let mut cursor = range.start;
-        for (start, end) in spans.iter().copied().chain([(range.end, range.end)]) {
-            if cursor < start {
-                clean.push(ObservabilityRange {
-                    start: cursor,
-                    end: start,
-                });
-            }
-            cursor = end;
-        }
-        let (hours, quarters) = if use_hourly {
-            split_complete_buckets(clean, 3600)?
-        } else {
-            (Vec::new(), clean)
-        };
-        Ok(BucketPlan {
-            hours,
-            quarters,
-            spans,
-        })
+        let dirty = self.dirty_buckets(range).await?;
+        BucketPlan::for_range(range, use_hourly, &dirty)
     }
 
-    async fn uncovered_spans(
+    pub(super) async fn dirty_buckets(
         &mut self,
         range: ObservabilityRange,
-    ) -> StoreResult<Vec<(DateTime<Utc>, DateTime<Utc>)>> {
-        let first = bucket_for(range.start, 900)?;
-        let complete_start = if first == range.start {
-            first
-        } else {
-            first
-                .checked_add_signed(TimeDelta::minutes(15))
-                .unwrap_or(range.end)
-        };
-        let complete_end = bucket_for(range.end, 900)?;
-        let mut spans = Vec::new();
-        if range.start < complete_start {
-            spans.push((range.start, complete_start.min(range.end)));
+    ) -> StoreResult<Vec<DateTime<Utc>>> {
+        let (start, end) = complete_quarters(range)?;
+        if start >= end {
+            return Ok(Vec::new());
         }
-        let right_start = complete_end.max(complete_start).max(range.start);
-        if right_start < range.end {
-            spans.push((right_start, range.end));
-        }
-        if complete_start < complete_end {
-            let dirty:Vec<DateTime<Utc>>=sqlx::query_scalar("select bucket_start from request_analytics_pending_buckets where bucket_start >= $1 and bucket_start < $2 order by bucket_start")
-                .bind(complete_start).bind(complete_end).fetch_all(&mut *self.tx).await.map_err(|error|postgres_unavailable("plan bounded analytics fact spans",error))?;
-            spans.extend(
-                dirty
-                    .into_iter()
-                    .map(|start| (start, start + TimeDelta::minutes(15))),
-            );
-        }
-        spans.sort_unstable();
-        let mut merged: Vec<(DateTime<Utc>, DateTime<Utc>)> = Vec::new();
-        for (start, end) in spans {
-            if let Some(previous) = merged.last_mut()
-                && previous.1 == start
-            {
-                previous.1 = end;
-            } else {
-                merged.push((start, end));
-            }
-        }
-        Ok(merged)
+        sqlx::query_scalar("select bucket_start from request_analytics_pending_buckets where bucket_start >= $1 and bucket_start < $2 order by bucket_start")
+            .bind(start)
+            .bind(end)
+            .fetch_all(&mut *self.tx)
+            .await
+            .map_err(|error| postgres_unavailable("plan bounded analytics fact spans", error))
     }
 
     async fn load(
@@ -1002,6 +1036,74 @@ impl<'a> AnalyticsSnapshot<'a> {
             }
         }
         Ok(result)
+    }
+}
+
+fn complete_quarters(range: ObservabilityRange) -> StoreResult<(DateTime<Utc>, DateTime<Utc>)> {
+    let first = bucket_for(range.start, 900)?;
+    let complete_start = if first == range.start {
+        first
+    } else {
+        first
+            .checked_add_signed(TimeDelta::minutes(15))
+            .unwrap_or(range.end)
+    };
+    let complete_end = bucket_for(range.end, 900)?;
+    Ok((complete_start, complete_end))
+}
+
+impl BucketPlan {
+    pub(super) fn for_range(
+        range: ObservabilityRange,
+        use_hourly: bool,
+        dirty: &[DateTime<Utc>],
+    ) -> StoreResult<Self> {
+        // 汇总区间取事实区间的补集，避免数据库时间精度截断使两者重叠
+        let (complete_start, complete_end) = complete_quarters(range)?;
+        // 同一快照下的多个窗口共享有序待重建桶，只取本窗口内的完整桶
+        let left = dirty.partition_point(|start| *start < complete_start);
+        let right = dirty.partition_point(|start| *start < complete_end);
+        let mut spans: Vec<(DateTime<Utc>, DateTime<Utc>)> = Vec::new();
+        let mut add_span = |start, end| {
+            if start >= end {
+                return;
+            }
+            if let Some(previous) = spans.last_mut()
+                && previous.1 == start
+            {
+                previous.1 = end;
+            } else {
+                spans.push((start, end));
+            }
+        };
+        add_span(range.start, complete_start.min(range.end));
+        if left < right {
+            for &start in &dirty[left..right] {
+                add_span(start, start + TimeDelta::minutes(15));
+            }
+        }
+        add_span(complete_end.max(complete_start), range.end);
+        let mut clean = Vec::new();
+        let mut cursor = range.start;
+        for (start, end) in spans.iter().copied().chain([(range.end, range.end)]) {
+            if cursor < start {
+                clean.push(ObservabilityRange {
+                    start: cursor,
+                    end: start,
+                });
+            }
+            cursor = end;
+        }
+        let (hours, quarters) = if use_hourly {
+            split_complete_buckets(clean, 3600)?
+        } else {
+            (Vec::new(), clean)
+        };
+        Ok(BucketPlan {
+            hours,
+            quarters,
+            spans,
+        })
     }
 }
 

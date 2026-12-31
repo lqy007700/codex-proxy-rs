@@ -503,3 +503,55 @@ async fn queued_admission_checks_rpm_without_consuming_it_or_overtaking_the_head
     );
     delete_namespace_keys(&mut connection, &namespace).await;
 }
+
+#[tokio::test]
+async fn live_queue_counts_follow_key_admission_and_release() {
+    use std::sync::Arc;
+
+    use gateway_admin::{model::observability::QueueCounts, ports::store::QueueStore};
+    use gateway_core::policy::ClientApiKeyId;
+
+    let Some((repository, mut connection, namespace)) = repository().await else {
+        return;
+    };
+    let repository = Arc::new(repository);
+    let leases =
+        gateway_store::redis::RedisCredentialLeaseRepository::new(connection.clone(), &namespace)
+            .unwrap();
+    let queues = gateway_store::redis::RedisQueueStore::new(leases, Arc::clone(&repository));
+    let key = ClientApiKeyId::new("key-live-queue").unwrap();
+    let ids = std::slice::from_ref(&key);
+    assert_eq!(
+        queues.keys(ids).await,
+        [QueueCounts {
+            in_flight: Some(0),
+            waiting: None,
+        }]
+    );
+    let request = admission_request("req_live_queue", key.as_str(), Duration::from_secs(30));
+    assert_eq!(
+        repository.admit_client_request(&request).await.unwrap(),
+        ClientAdmissionDecision::Granted
+    );
+    assert_eq!(
+        queues.keys(ids).await,
+        [QueueCounts {
+            in_flight: Some(1),
+            waiting: None,
+        }]
+    );
+    assert!(
+        repository
+            .release_client_request(key.as_str(), "req_live_queue")
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        queues.keys(ids).await,
+        [QueueCounts {
+            in_flight: Some(0),
+            waiting: None,
+        }]
+    );
+    delete_namespace_keys(&mut connection, &namespace).await;
+}

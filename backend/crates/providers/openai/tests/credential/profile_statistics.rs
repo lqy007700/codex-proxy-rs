@@ -271,6 +271,12 @@ async fn subscription_is_read_only_and_makes_one_bound_account_request_per_query
     let server = MockServer::start().await;
     let (store, service) = service("acct_subscription", &server).await;
     let account = store.account("acct_subscription").expect("account");
+    let other = gateway_core::account::OutboundProxy::parse("http://proxy.example:8080").unwrap();
+    assert!(matches!(
+        service.subscription(account.clone(), Some(&other)).await,
+        Err(provider_openai::credential::CodexProfileStatisticsError::ProxyBindingChanged)
+    ));
+    assert!(server.received_requests().await.unwrap().is_empty());
     Mock::given(method("GET"))
         .and(path("/backend-api/subscriptions"))
         .and(query_param("account_id", "chatgpt-acct_subscription"))
@@ -283,13 +289,41 @@ async fn subscription_is_read_only_and_makes_one_bound_account_request_per_query
         .mount(&server)
         .await;
     for _ in 0..2 {
-        let subscription = service.subscription(account.id()).await.unwrap().unwrap();
+        let subscription = service
+            .subscription(account.clone(), None)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(subscription.will_renew, Some(true));
     }
     let after = store.account("acct_subscription").expect("account");
     assert_eq!(after.revision(), account.revision());
     assert_eq!(after.quota(), account.quota());
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn subscription_uses_the_matching_proxy_instead_of_the_origin() {
+    let origin = MockServer::start().await;
+    let proxy = MockServer::start().await;
+    let (store, service) = service("acct_bound", &origin).await;
+    let bound = gateway_core::account::OutboundProxy::parse(&proxy.uri()).unwrap();
+    store.set_egress("acct_bound", Some(bound.clone()), None);
+    Mock::given(method("GET"))
+        .and(path("/backend-api/subscriptions"))
+        .and(query_param("account_id", "chatgpt-acct_bound"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"plan_type":"plus"})))
+        .expect(1)
+        .mount(&proxy)
+        .await;
+    let account = store.account("acct_bound").unwrap();
+    let data = service
+        .subscription(account, Some(&bound))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(data.plan_type.as_deref(), Some("plus"));
+    assert!(origin.received_requests().await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -311,7 +345,7 @@ async fn subscription_discards_response_when_credential_rotates_during_query() {
         .expect(1)
         .mount(&server)
         .await;
-    let (result, ()) = tokio::join!(service.subscription(account.id()), async {
+    let (result, ()) = tokio::join!(service.subscription(account.clone(), None), async {
         tokio::time::timeout(std::time::Duration::from_secs(3), requested.notified())
             .await
             .unwrap();
@@ -325,6 +359,36 @@ async fn subscription_discards_response_when_credential_rotates_during_query() {
             )
             .await
             .unwrap();
+    });
+    assert!(result.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn subscription_discards_response_when_proxy_changes_during_query() {
+    let server = MockServer::start().await;
+    let (store, service) = service("acct_subscription_proxy_change", &server).await;
+    let account = store
+        .account("acct_subscription_proxy_change")
+        .expect("account");
+    let requested = Arc::new(tokio::sync::Notify::new());
+    let notify = Arc::clone(&requested);
+    Mock::given(path("/backend-api/subscriptions"))
+        .respond_with(move |_: &wiremock::Request| {
+            notify.notify_one();
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"active_until": "2026-10-01T00:00:00Z"}))
+                .set_delay(std::time::Duration::from_millis(100))
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    let (result, ()) = tokio::join!(service.subscription(account.clone(), None), async {
+        tokio::time::timeout(std::time::Duration::from_secs(3), requested.notified())
+            .await
+            .unwrap();
+        let next =
+            gateway_core::account::OutboundProxy::parse("http://proxy.example:8080").unwrap();
+        store.set_egress("acct_subscription_proxy_change", Some(next), None);
     });
     assert!(result.unwrap().is_none());
 }

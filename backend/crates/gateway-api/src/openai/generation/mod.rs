@@ -11,9 +11,11 @@ pub use request::{ContinuationIntent, DecodedGenerationRequest, GenerationReques
 
 use axum::http::HeaderMap;
 use gateway_core::{
+    engine::middleware::MiddlewareHeader,
     error::{GatewayError, GatewayErrorKind},
     operation::OperationKind,
 };
+use gateway_protocol::openai::is_model_refresh_header;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GenerationProtocol {
@@ -64,6 +66,17 @@ impl GenerationProtocol {
             Self::Responses | Self::Messages | Self::GenAi => OperationKind::Generate,
             Self::MessageTokenCount | Self::GenAiTokenCount => OperationKind::CountTokens,
         }
+    }
+
+    // 单账号版本无法标识网关聚合的 Codex 目录，可能触发客户端重复刷新
+    pub(crate) fn project_response_headers(
+        self,
+        mut headers: Vec<MiddlewareHeader>,
+    ) -> Vec<MiddlewareHeader> {
+        if self == Self::Responses {
+            headers.retain(|header| !is_model_refresh_header(header.name()));
+        }
+        headers
     }
 
     pub(crate) fn decode(

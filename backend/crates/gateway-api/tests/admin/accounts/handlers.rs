@@ -581,7 +581,7 @@ async fn connection_update_requires_admin_and_validates_before_calling_the_servi
 }
 
 #[tokio::test]
-async fn personal_info_requires_admin_and_a_valid_account_query() {
+async fn personal_info_and_subscription_require_admin_and_a_valid_account_query() {
     let fixture = AdminTestFixture::new().await;
     fixture.auth.insert_session("valid-session");
     for (query, authenticated, expected) in [
@@ -600,19 +600,21 @@ async fn personal_info_requires_admin_and_a_valid_account_query() {
             StatusCode::SERVICE_UNAVAILABLE,
         ),
     ] {
-        let mut request = Request::builder()
-            .uri(format!("/api/admin/accounts/personal-info{query}"))
-            .header("x-request-id", "req_personal_info");
-        if authenticated {
-            request = request.header(header::COOKIE, "cpr_session=valid-session");
+        for resource in ["personal-info", "subscription"] {
+            let mut request = Request::builder()
+                .uri(format!("/api/admin/accounts/{resource}{query}"))
+                .header("x-request-id", "req_personal_info");
+            if authenticated {
+                request = request.header(header::COOKIE, "cpr_session=valid-session");
+            }
+            let response = admin::router::<AdminTestState>()
+                .with_state(fixture.state())
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{query}");
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         }
-        let response = admin::router::<AdminTestState>()
-            .with_state(fixture.state())
-            .oneshot(request.body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(response.status(), expected, "{query}");
-        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     }
 }
 
