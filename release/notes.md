@@ -1,22 +1,26 @@
-# v3.70.0+lqy007700.v2
+# v3.70.0+lqy007700.v3
 
-## OpenAI 与 WebSocket 传输
+## 新增功能
 
-- 修复大体积分片上传（大于 1 MiB）在 WebSocket 发送中途被上游无状态码 `Close` 帧打断时重复尝试 WebSocket 导致数十秒延迟的问题；可回退请求改为同账号直接切换 HTTP/SSE，不触发账号会话降级
-- 修复 `/v1/responses` HTTP 流式自动续接被上游 WebSocket 以 400 `unsupported_persisted_item_context` 拒绝时直接报错的问题，在允许重试范围内以原账号重发一次本轮完整输入
-- OpenAI Responses 走上游 HTTP/SSE 时，连接、上传、等待响应头和读取错误正文共用 300 秒期限，收到成功响应头后按 300 秒流空闲重新计时
-- 对齐 Codex OAuth Responses 的 HTTP 与 WebSocket 请求头顺序并保留重复扩展头
-- 语音听写（`POST /v1/audio/transcriptions`）改为按原始 `multipart/form-data` 表单流式转发，并原样保留上游成功响应正文与 `Content-Type`
-- 支持按 Responses HTTP 响应头及 WebSocket `codex.response.metadata` 的 `x-model-etag` 触发单账号模型目录刷新
-- 确认 OpenAI 账号套餐变更且上游返回 `allowed=true` 与非触顶通用窗口时，立即解除旧套餐耗尽限制，无需等待旧窗口重置
+- 管理 API 新增 `GET /api/admin/accounts/subscription`，支持按 `expectedProxyId` 独立查询 OpenAI 账号的订阅套餐、活跃/欠费状态与宽限截止时间，无需拉取个人资料
+- 管理 API 新增 `POST /api/admin/queues`，支持批量查询账号（普通池与 Guardian 预留池）及 Client Key 的实时并发占用数（`inFlight`；单机进程内排队数 `waiting` 返回 `null`）
 
-## 观测、入口与排障修复
+## 优化改进
 
-- 外部请求在 Client Key 频率、并发或排队阶段返回 429 时写入请求错误记录（`errorOrigin: proxy`，含准入耗时与空平台/账号信息），并排除出执行并发统计与单机启动 RPM 恢复
-- 运维错误列表区分 `statusCode`（匹配客户端或上游）、`clientStatusCode` 与 `upstreamStatusCode` 独立筛选
-- Codex Desktop 的 `version` 请求头与 User-Agent 中的 Core 版本重复时，改为按 User-Agent 中的应用版本后缀校验最低版本
+- 长对话 Responses 请求按实际到达字节与发送字段控制上传缓冲扩容和编码容量，减少正文复制与内存峰值
+- Linux 网关默认启用调优后的 `tikv-jemallocator`，加快请求结束后空闲内存回收
+- 账号列表的周期用量（`CompletedAt` 口径）改为按快照与共享分桶计划批量查询，缩短不同重置时间账号并存时的加载耗时
+
+## 问题修复
+
+- Responses 出站边界（HTTP 成功/错误响应头、`response.metadata`、`codex.response.metadata` 与 WebSocket 错误事件）过滤单账号 `x-models-etag` / `x-model-etag`，修复官方 Codex 客户端因跨账号 ETag 不一致反复全量刷新模型列表导致的多会话并发等待问题；网关内部仍保留按账号 ETag 刷新目录
+- 复用 OpenAI WebSocket 时隔离上一轮迟到的中断回执，并在前导事件已交付后保留客户端可见上游错误与重试头，避免账号额度耗尽后阻断客户端重放重试
+- 并发更新 Codex 额度时保留已生效的调度上限与更新后的账号事实，写冲突时按最新策略重估，并拦截周额度提前重置后旧连接迟到的回退读数
+- OpenAI 账号池全部耗尽时，本地额度上限暂停不再掩盖网关返回的 429 与池内最早已知重置时间提示
+- 首页延迟摘要（首字 P95、总耗时 P95、输出速率 P50）改为基于所选时段全部有效样本分布计算，保留既有 `label` 线协议与 `retry_count` 趋势口径
 
 ## 升级说明
 
-- 从 `v3.70.0+lqy007700.v1` 升级无需数据库迁移或新增必填配置
-- 选择性整合上游 `v3.70.0..6e7b7729f`（含 `v3.70.1-rc.1`）的稳定修复，并补充超大 WebSocket 分片上传空关闭帧立即回退 HTTP/SSE 修复；保留二开恢复预算、保底账号、会话重置代次、`allowCredits` 策略、UI `v0.11.0` 与本仓库发行渠道
+- 从 `v3.70.0+lqy007700.v2` 升级无需数据库迁移或新增必填配置
+- Linux 镜像和二进制已内置 jemalloc 回收参数，原先仅用于调节网关堆回收的 `GLIBC_TUNABLES` 可移除；如需自定义回收策略请改用 `_RJEM_MALLOC_CONF`
+- 选择性整合上游 `6e7b7729f..11fd864f0`（覆盖 `v3.70.1-rc.2` 至 `v3.70.1-rc.4`）的全部适用项，剥离插件运行时与集群中继改动；保留本仓库二开恢复预算、保底账号、Cron 预热、`allowCredits` 点数解耦、`DashboardScope`、`AccountUsageWindowBasis`、UI `v0.11.0` 与 Linux amd64 发行渠道
