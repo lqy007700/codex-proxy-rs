@@ -569,6 +569,7 @@ struct FakeStore {
     state: Mutex<StoreState>,
     failures: BTreeSet<StoreWriteFailure>,
     create_gate: Mutex<Option<oneshot::Receiver<()>>>,
+    send_gate: Mutex<Option<oneshot::Receiver<()>>>,
     intermediate_gate: Mutex<Option<oneshot::Receiver<()>>>,
     finalize_gate: Mutex<Option<oneshot::Receiver<()>>>,
 }
@@ -628,6 +629,10 @@ impl ExecutionStore for FakeStore {
             .expect("store lock")
             .send_states
             .push(state);
+        let gate = self.send_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.await.expect("send released");
+        }
         Ok(())
     }
 
@@ -3224,6 +3229,55 @@ fn required_account_disables_account_retry_after_stream_creation() {
     assert_eq!(state.attempts.len(), 1);
     assert_eq!(state.intermediate_failures, 0);
     assert_eq!(state.finalizations[0].outcome, ExecutionOutcome::Failed);
+}
+
+#[test]
+fn cancelling_the_first_send_write_keeps_the_entire_validated_event() {
+    block_on(async {
+        let (release, gate) = oneshot::channel();
+        let operation = generate_operation();
+        let meta = ResponseMeta::new("charged", "gpt-5");
+        let event = ProviderEvent::canonical(GatewayEvent::Started(meta.clone()))
+            .with_fact(GatewayEvent::Usage(Usage {
+                total_tokens: Some(7),
+                ..Usage::new()
+            }))
+            .with_fact(GatewayEvent::CalculatedCost(
+                CalculatedCost::from_usd_ticks(25).unwrap(),
+            ))
+            .with_fact(GatewayEvent::Completed(meta));
+        let (coordinator, store, provider) = coordinator(vec![Script::ObservedStream {
+            account_id: "acct_first",
+            items: vec![Ok(event)],
+        }]);
+        let mut session = coordinator
+            .start(
+                model_request(&operation, SystemTime::now() + Duration::from_secs(30)),
+                operation.clone(),
+                plan(&operation),
+                None,
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        *store.send_gate.lock().unwrap() = Some(gate);
+        let mut next = Box::pin(session.next_event());
+        assert!(futures::poll!(next.as_mut()).is_pending());
+        drop(next);
+        session.cancel_and_finalize().await.unwrap();
+        assert!(release.is_canceled());
+        assert_eq!(session.budget_charge().amount_usd.scaled(), 25);
+        let state = store.state.lock().unwrap();
+        assert_eq!(state.finalizations.len(), 1);
+        let result = &state.finalizations[0];
+        assert_eq!(result.outcome, ExecutionOutcome::Cancelled);
+        assert_eq!(result.send_state, UpstreamSendState::Sent);
+        assert_eq!(result.total_tokens, Some(7));
+        assert_eq!(result.cost_ticks, Some(25));
+        assert!(!result.committed);
+        assert_eq!(provider.contexts.lock().unwrap().len(), 1);
+    });
 }
 
 #[test]

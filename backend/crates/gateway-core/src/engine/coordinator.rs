@@ -1050,24 +1050,21 @@ where
                     if let Some(observation) = event.take_observation() {
                         self.observe_response(observation);
                     }
+                    if !event.has_client_event() {
+                        continue;
+                    }
+                    // 同一事件的计量已通过校验，首次发送状态写入被取消时也要保留整批事实
                     for fact in event.canonical_facts() {
                         self.observation.observe_identity(fact);
+                        self.observation.observe_event(fact);
                     }
-                    for fact in event.canonical_facts() {
-                        self.observe_event(fact).await;
-                    }
-                    if event.wire_event().is_some() && !event.has_canonical_facts() {
-                        self.observe_wire_event().await;
-                    }
+                    self.mark_send_observed().await;
                     if self.request_observation.is_some() && event.wire_event().is_some() {
                         let websocket_attempt = self
                             .current
                             .as_ref()
                             .and_then(websocket_observation_attempt);
                         self.observe_websocket_response(&event, websocket_attempt);
-                    }
-                    if !event.has_client_event() {
-                        continue;
                     }
                     let terminal = event
                         .canonical_facts()
@@ -1880,15 +1877,6 @@ where
         true
     }
 
-    async fn observe_event(&mut self, event: &GatewayEvent) {
-        self.observation.observe_event(event);
-        self.mark_send_observed().await;
-    }
-
-    async fn observe_wire_event(&mut self) {
-        self.mark_send_observed().await;
-    }
-
     fn observe_session_update(&mut self, state: &ProviderSessionState) {
         let Some(current) = self.current.as_mut() else {
             return;
@@ -1904,6 +1892,8 @@ where
             return;
         };
         if !current.send_observed {
+            current.send_observed = true;
+            self.send_state_watermark = UpstreamSendState::Sent;
             if self.request_persisted {
                 best_effort_store_write(
                     "mark_send_state",
@@ -1914,8 +1904,6 @@ where
                 )
                 .await;
             }
-            current.send_observed = true;
-            self.send_state_watermark = UpstreamSendState::Sent;
         }
     }
 
