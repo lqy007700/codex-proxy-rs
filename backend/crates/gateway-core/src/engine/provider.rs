@@ -752,24 +752,23 @@ fn provider_event_to_middleware_frame(
         ClientTransport::HttpJson if let Some(raw) = wire.raw_http_body_bytes() => {
             (raw.clone(), MiddlewareFraming::RawBytes)
         }
-        ClientTransport::HttpJson => (
-            wire.raw_json_body()
-                .cloned()
-                .map_or_else(|| serde_json::to_vec(wire.data()).map(Bytes::from), Ok)
-                .map_err(|_| middleware_protocol_error(UpstreamSendState::Sent))?,
-            MiddlewareFraming::JsonDocument,
-        ),
-        ClientTransport::WebSocket | ClientTransport::InternalProbe => (
-            wire.raw_websocket_message()
-                .map(|raw| Bytes::copy_from_slice(raw.as_bytes()))
-                .map_or_else(|| serde_json::to_vec(wire.data()).map(Bytes::from), Ok)
-                .map_err(|_| middleware_protocol_error(UpstreamSendState::Sent))?,
-            if wire.raw_websocket_message().is_some() && !wire.has_json_data() {
-                MiddlewareFraming::RawBytes
-            } else {
-                MiddlewareFraming::JsonDocument
-            },
-        ),
+        ClientTransport::HttpJson if let Some(json) = wire.raw_json_body() => {
+            (json.clone(), MiddlewareFraming::JsonDocument)
+        }
+        // HTTP 聚合前仍是逐条上游事件，构帧和回读都以 WebSocket 原文为准
+        ClientTransport::HttpJson | ClientTransport::WebSocket | ClientTransport::InternalProbe => {
+            (
+                wire.raw_websocket_message()
+                    .map(|raw| Bytes::copy_from_slice(raw.as_bytes()))
+                    .map_or_else(|| serde_json::to_vec(wire.data()).map(Bytes::from), Ok)
+                    .map_err(|_| middleware_protocol_error(UpstreamSendState::Sent))?,
+                if wire.raw_websocket_message().is_some() && !wire.has_json_data() {
+                    MiddlewareFraming::RawBytes
+                } else {
+                    MiddlewareFraming::JsonDocument
+                },
+            )
+        }
     };
     Ok(MiddlewareFrame::from_provider_event(
         bytes, framing, terminal, event,
