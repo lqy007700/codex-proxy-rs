@@ -278,7 +278,8 @@ GenAI 短路径使用 `Authorization: Bearer <Client Key>` 或 `x-goog-api-key: 
 - GenAI 模型列表按当前 Key 可调用的上游目录顺序展示，目录项可包含可用的上游模型描述与限制。原生 SSE 在两帧之间保持静默，首帧前失败沿用 HTTP 错误状态
 - Responses 显式选择联网搜索时，使用当前 Key 与账号均可调用的搜索模型。正文引用可随 JSON 或 SSE 返回，`include` 可请求完整来源列表
 - Antigravity 的 Responses WebSocket 预热在网关内完成。生成成功后客户端重连，并在下一轮携带完整上下文
-- 会话亲和使用 `X-Http-Session-Id`，缺失时使用 `X-Session-Id`；转换入口沿用 Codex 与 Claude Code 会话解析，绑定按 Client Key、模型和入站协议隔离，共用 `openaiAccountAffinity` 设置
+- 原生生成按 `X-Http-Session-Id`、`X-Session-Id`、正文 `sessionId` 或 `session_id` 识别会话；转换入口沿用 Codex 与 Claude Code 会话解析，绑定按 Client Key、模型和入站协议隔离，共用 `openaiAccountAffinity` 设置
+- AGY 桌面端或 CLI 的原生生成带有有效的 `labels.trajectory_source`、`cascade_id`、`trajectory_id` 和 `last_step_index` 时，Cloud Code 外层 `requestId` 使用当前步骤号加一，保留 `labels.request_id`。仅在两种正文会话字段都缺失时从 `cascade_id` 派生出站 `sessionId`，不改变选号、独立搜索或计数
 - 账号列表的本地用量按部署时区汇总今天及前 6 天，`usage.windowLabelDisplay` 为 `近一周`
 - 价格档位支持 `standard`、`long_standard` 与 `image`；全局客户端画像保存在 `providerRequestProfiles.antigravity`，Key 可用 `providerRequestProfileOverrides.antigravity` 覆盖
 
@@ -1132,7 +1133,7 @@ overview 返回 `asOf`、`asOfDisplay`、`startTime`、`endTime`、`key`、`summ
 汇总和趋势返回请求数、输入、输出、缓存读写、推理、总 Tokens 与 USD 成本；输入已包含缓存读写，
 推理为输出的明细，不得把缓存或推理重复计入总消耗。趋势另含 `time` 与 `bucketSeconds`。
 `costUsd` 为十进制字符串或 null；`costIncomplete` 表示部分请求计费不完整，不能把已知费用当作完整总费用。
-空请求范围的成本为 `"0"`，缺失定价保持 null
+没有请求或只有免费输入计数时，`costUsd` 为 `"0"`，`costIncomplete` 为 `false`。缺少定价且没有已知金额时，`costUsd` 为 `null`
 
 日志只返回时间、公开请求模型、推理强度、接口、上下游传输方式、当前请求的 IP / User-Agent、
 Token 明细、费用明细、用时/首字与状态。Token 和费用复用现有展示合同；延迟仅包含当前请求的首事件、
@@ -3040,7 +3041,9 @@ OpenAI 优先采用服务端 `openai-model` / `x-openai-model` 报告（流内�
 没有执行耗时或用量，且不计入执行并发统计。其余鉴权、解析、路由与准入等入口拒绝仍记录为运维事件；请求观测仍是可能延迟或丢弃的异步投影
 
 汇总与洞察中的请求数与 outcome 分布覆盖筛选范围内全部请求；token、缓存、延迟与成本聚合仅统计
-已完整交付客户端的成功推理响应。OpenAI 的 `generate: false` 连接与上下文准备记录归类为
+已完整交付客户端的成功推理响应。成功的 `count_tokens` 请求没有上报或计算费用时计入 `costCoverage.notBillable`，保留请求次数，返回的输入计数不计入推理消耗或额度预测。已知费用按原值统计，历史汇总沿用入桶时的费用分类
+
+OpenAI 的 `generate: false` 连接与上下文准备记录归类为
 `requestKind: "prewarm"`，不进入默认用量列表、账号用量或额度预测的 Token / 费用覆盖统计，但仍可按
 请求 ID 读取审计详情，响应中的额度观测仍可用于预测配对。此分类以实际 `generate` 字段为准，
 不能仅凭客户端的同名 metadata 或输出 Token 为零排除普通推理；其他 Provider 不套用该规则

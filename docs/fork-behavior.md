@@ -180,7 +180,9 @@ Chat 空指令和匿名工具结果按[请求字段](api.md#请求字段)处理�
 SSE 等待复用注释心跳，流开始后的错误保留 Chat 错误表达，不补造成功终态。
 [Chat 转换器](../backend/crates/gateway-protocol/src/openai/chat/stream.rs)仅在协调器切换尝试时重置上游 ID 校验，客户端看到的响应 ID 和创建时间保持不变，角色帧只发送一次，见 [HTTP 回归](../backend/crates/gateway-api/tests/openai/chat/http.rs)
 
-### Antigravity 工具历史
+### Antigravity 工具历史与轨迹标识
+
+[原生生成出站](../backend/crates/providers/antigravity/src/transport/client.rs)可按 AGY 轨迹补齐标识，不把派生值送回[账号亲和](../backend/crates/providers/antigravity/src/provider/affinity.rs)。[传输回归](../backend/crates/providers/antigravity/tests/transport/client.rs)覆盖显式会话、重复标签、跨步骤重试和转换入口隔离
 
 缺失工具 ID 的补齐仅用于 Claude 原生生成，保留工具参数、结果和思考签名的原始表达。
 配对合同见 [Antigravity 原生生成](api.md#antigravity-原生生成)，回归覆盖同名并行顺序、重试稳定性和转换入口隔离，见 [tool_ids.rs](../backend/crates/providers/antigravity/tests/transport/tool_ids.rs)
@@ -250,6 +252,8 @@ Key 用量页的错误范围仅包含失败与未完成，不能将两类页面�
 明细支持模型执行 ID 包含匹配和完整时间关键词，`HH:mm:ss` 使用部署时区今天，
 `YYYY-MM-DD HH:mm:ss` 使用指定日期，整秒匹配覆盖该秒内毫秒，时间关键词优先于日期选择器。
 无效或未完成时间保持普通文本搜索
+
+免费输入计数与真实缺价分别统计，撤销已投影的跨界请求时沿用入桶分类。保留按开始时间和完成时间查询的两种口径，见[统计回归](../backend/crates/gateway-store/tests/postgres/analytics.rs)和[账号窗口回归](../backend/crates/gateway-store/tests/postgres/provider_accounts/mod.rs)
 
 查询字段与统计边界见[请求字段与筛选](api.md#请求字段与筛选)和[记录范围与统计口径](api.md#记录范围与统计口径)
 
