@@ -997,7 +997,8 @@ impl DefaultExecutionService {
         };
         loop {
             let remaining = deadline_at.bounded(REQUEST_LEASE_TTL);
-            if remaining.is_zero() {
+            // 剩余时间已不足准入租约的最小粒度，按请求截止处理而非存储故障
+            if remaining.as_millis() == 0 {
                 return Err(GatewayError::new(
                     GatewayErrorKind::Timeout,
                     "Request deadline elapsed.",
