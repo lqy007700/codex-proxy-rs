@@ -132,6 +132,44 @@ struct SystemInstruction<'a> {
     metadata: BTreeMap<String, &'a RawValue>,
 }
 
+// 轨迹标识只用于原生生成出站，不能作为本地选号或跨账号绑定依据
+fn agent_ids(fields: &super::json::Fields<'_>) -> Option<(String, String)> {
+    #[derive(Deserialize)]
+    struct Labels<'a> {
+        trajectory_source: &'a str,
+        cascade_id: &'a str,
+        trajectory_id: &'a str,
+        last_step_index: &'a str,
+    }
+    let mut labels = fields.0.iter().filter(|(name, _)| name == "labels");
+    let (_, raw) = labels.next()?;
+    if labels.next().is_some() {
+        return None;
+    }
+    let labels: Labels<'_> = serde_json::from_str(raw.get()).ok()?;
+    let cascade = labels.cascade_id;
+    let trajectory = labels.trajectory_id;
+    if !matches!(
+        labels.trajectory_source,
+        "CORTEX_TRAJECTORY_SOURCE_CLI" | "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT"
+    ) || [cascade, trajectory]
+        .iter()
+        .any(|id| id.len() != 36 || uuid::Uuid::try_parse(id).is_err())
+    {
+        return None;
+    }
+    // 重试可能沿用 labels.request_id，封套使用实际轨迹步骤；会话按 AGY 的有符号 FNV-1a 值保持稳定
+    let step = labels.last_step_index.parse::<u32>().ok()?.checked_add(1)?;
+    let timestamp = chrono::Utc::now().timestamp_millis();
+    let hash = cascade.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    });
+    Some((
+        format!("agent/{cascade}/{timestamp}/{trajectory}/{step}"),
+        (hash as i64).to_string(),
+    ))
+}
+
 impl CloudCodeClient {
     pub(crate) fn new(
         origin: &Url,
@@ -266,6 +304,8 @@ impl CloudCodeClient {
         struct Envelope<'a> {
             project: &'a str,
             model: &'a str,
+            #[serde(rename = "requestId", skip_serializing_if = "Option::is_none")]
+            request_id: Option<String>,
             #[serde(rename = "requestType", skip_serializing_if = "Option::is_none")]
             request_type: Option<&'static str>,
             #[serde(rename = "enabledCreditTypes", skip_serializing_if = "Option::is_none")]
@@ -273,7 +313,7 @@ impl CloudCodeClient {
             request: RequestBody<'a>,
         }
         let web_search = mode == GenerateMode::WebSearch;
-        let mut request = self.request_body(body, web_search)?;
+        let (mut request, request_id) = self.request_body(body, Some(mode))?;
         if matches!(mode, GenerateMode::Json | GenerateMode::Stream)
             && let Some(contents) = request.fields.get_mut("contents")
         {
@@ -303,6 +343,7 @@ impl CloudCodeClient {
             send.json(&Envelope {
                 project,
                 model,
+                request_id,
                 request_type: web_search.then_some("web_search"),
                 enabled_credit_types: allow_credits.then_some([super::account::GOOGLE_ONE_AI]),
                 request,
@@ -320,7 +361,7 @@ impl CloudCodeClient {
         body: &[u8],
         headers: &[MiddlewareHeader],
     ) -> Result<Response, ProviderError> {
-        let mut request = self.request_body(body, false)?;
+        let (mut request, _) = self.request_body(body, None)?;
         // Desktop 的计数封套只接受 Vertex CountTokensRequest，没有项目和生成控制字段
         for field in [
             "model",
@@ -347,11 +388,16 @@ impl CloudCodeClient {
     fn request_body<'a>(
         &'a self,
         body: &'a [u8],
-        web_search: bool,
-    ) -> Result<RequestBody<'a>, ProviderError> {
+        mode: Option<GenerateMode>,
+    ) -> Result<(RequestBody<'a>, Option<String>), ProviderError> {
         let invalid = |error| unsent(Kind::InvalidRequest).with_source(error);
-        let mut fields: BTreeMap<String, &RawValue> =
-            serde_json::from_slice(body).map_err(invalid)?;
+        let web_search = mode == Some(GenerateMode::WebSearch);
+        let fields: super::json::Fields<'_> = serde_json::from_slice(body).map_err(invalid)?;
+        let (request_id, session) = match mode {
+            Some(GenerateMode::Json | GenerateMode::Stream) => agent_ids(&fields).unzip(),
+            _ => (None, None),
+        };
+        let mut fields: BTreeMap<_, _> = fields.0.into_iter().collect();
         let alias = fields.remove("system_instruction");
         let client = fields.remove("systemInstruction").or(alias);
         let prompt = if web_search {
@@ -370,13 +416,26 @@ impl CloudCodeClient {
                 );
             }
         }
-        Ok(RequestBody {
-            fields: fields
-                .into_iter()
-                .map(|(name, value)| (name, Cow::Borrowed(value)))
-                .collect(),
-            system_instruction: SystemInstruction { parts, metadata },
-        })
+        let mut fields: BTreeMap<_, _> = fields
+            .into_iter()
+            .map(|(name, value)| (name, Cow::Borrowed(value)))
+            .collect();
+        if let Some(session) = session
+            && !fields.contains_key("sessionId")
+            && !fields.contains_key("session_id")
+        {
+            fields.insert(
+                "sessionId".to_owned(),
+                Cow::Owned(serde_json::value::to_raw_value(&session).map_err(invalid)?),
+            );
+        }
+        Ok((
+            RequestBody {
+                fields,
+                system_instruction: SystemInstruction { parts, metadata },
+            },
+            request_id,
+        ))
     }
 
     async fn send(

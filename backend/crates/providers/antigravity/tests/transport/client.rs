@@ -448,6 +448,108 @@ async fn oauth_web_search_keeps_explicit_client_values_and_filters_account_heade
 }
 
 #[tokio::test]
+async fn native_agent_ids_follow_the_trajectory_without_overwriting_client_values() {
+    use crate::transport::GenerateMode;
+    let server = MockServer::start().await;
+    let profile =
+        profile::default_profile(&ReleaseService::new(crate::support::profile::cache()).unwrap());
+    let client = CloudCodeClient::new(&server.uri().parse().unwrap(), None, &profile).unwrap();
+    for (action, media) in [
+        ("generateContent", "application/json"),
+        ("streamGenerateContent", "text/event-stream"),
+    ] {
+        Mock::given(path(format!("/v1internal:{action}")))
+            .respond_with(ResponseTemplate::new(200).set_body_raw("{}", media))
+            .mount(&server)
+            .await;
+    }
+    let cascade = "00000000-0000-4000-8000-000000000001";
+    let trajectory = "00000000-0000-4000-8000-000000000002";
+    let mut labels = json!({"cascade_id":cascade,"trajectory_id":trajectory,"request_id":"unchanged",
+        "trajectory_source":"CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT", "last_step_index":"0"});
+    for (mode, index, field, expected) in [
+        (GenerateMode::Json, "0", None, Some(1)),
+        (GenerateMode::Stream, "3", None, Some(4)),
+        (GenerateMode::Json, "5", Some("sessionId"), Some(6)),
+        (GenerateMode::Json, "6", Some("session_id"), Some(7)),
+        (GenerateMode::Json, "4294967295", None, None),
+        (GenerateMode::TranslatedJson, "0", None, None),
+        (GenerateMode::TranslatedStream, "0", None, None),
+        (GenerateMode::WebSearch, "0", None, None),
+        (GenerateMode::Json, "8", None, Some(9)),
+    ] {
+        labels["last_step_index"] = json!(index);
+        if index == "8" {
+            labels["trajectory_source"] = json!("CORTEX_TRAJECTORY_SOURCE_CLI");
+        }
+        let mut body = json!({"labels":labels, "contents":[]});
+        if let Some(key) = field {
+            body[key] = json!("explicit");
+        }
+        client
+            .generate_with_credits(
+                "p",
+                "m",
+                "fixture",
+                &serde_json::to_vec(&body).unwrap(),
+                mode,
+                &[],
+                false,
+            )
+            .await
+            .unwrap();
+        let sent: serde_json::Value = server
+            .received_requests()
+            .await
+            .unwrap()
+            .last()
+            .unwrap()
+            .body_json()
+            .unwrap();
+        let inner = &sent["request"];
+        assert_eq!(inner["labels"], labels);
+        assert!(inner.get("requestId").is_none());
+        if let Some(step) = expected {
+            let id = sent["requestId"].as_str().unwrap();
+            assert!(id.starts_with(&format!("agent/{cascade}/")));
+            assert!(id.ends_with(&format!("/{trajectory}/{step}")));
+            if let Some(key) = field {
+                assert_eq!(inner[key], "explicit");
+                assert_eq!(inner.get("sessionId"), body.get("sessionId"));
+            } else {
+                assert_eq!(inner["sessionId"], "-2808184598273927518");
+            }
+        } else {
+            assert!(sent.get("requestId").is_none());
+            assert!(inner.get("sessionId").is_none());
+        }
+    }
+    let duplicate = format!(r#"{{"labels":{{}},"labels":{labels}}}"#);
+    client
+        .generate_with_credits(
+            "p",
+            "m",
+            "fixture",
+            duplicate.as_bytes(),
+            GenerateMode::Json,
+            &[],
+            false,
+        )
+        .await
+        .unwrap();
+    let sent: serde_json::Value = server
+        .received_requests()
+        .await
+        .unwrap()
+        .last()
+        .unwrap()
+        .body_json()
+        .unwrap();
+    assert!(sent.get("requestId").is_none());
+    assert!(sent["request"].get("sessionId").is_none());
+}
+
+#[tokio::test]
 async fn credit_setting_controls_outbound_envelope() {
     let server = MockServer::start().await;
     let origin = url::Url::parse(&server.uri()).unwrap();
