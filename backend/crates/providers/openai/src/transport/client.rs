@@ -3,10 +3,10 @@
 pub(crate) use super::client_json::{JsonEndpoint, VideoMcp};
 pub(crate) use super::client_transcription::Transcription;
 use std::{
-    collections::HashMap,
     fmt,
+    num::NonZeroUsize,
     pin::Pin,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, LazyLock, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -18,6 +18,7 @@ use gateway_protocol::openai::{
     WS_REQUEST_HEADER_RESPONSES_LITE_CLIENT_METADATA_KEY, events::retry_after_seconds_from_body,
     sse::SseError,
 };
+use lru::LruCache;
 use reqwest::{
     Client, Response as ReqwestResponse, StatusCode,
     header::{HeaderMap, RETRY_AFTER},
@@ -48,7 +49,6 @@ pub(super) const UPSTREAM_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(5 
 pub(super) const X_CODEX_WS_STREAM_REQUEST_START_MS_CLIENT_METADATA_KEY: &str =
     "x-codex-ws-stream-request-start-ms";
 type ReqwestClientCacheKey = (Option<String>, String, Duration);
-type ReqwestClientCache = Mutex<HashMap<ReqwestClientCacheKey, Client>>;
 
 /// 构建复用连接池的 Codex HTTP 客户端
 pub fn build_reqwest_client() -> Result<Client, CustomCaError> {
@@ -73,9 +73,9 @@ pub(super) fn build_account_http_client_with_timeout(
         egress_key(account_id, proxy),
         timeout,
     );
-    static CLIENTS: OnceLock<ReqwestClientCache> = OnceLock::new();
-    let cache = CLIENTS.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(client) = cache
+    static CLIENTS: LazyLock<Mutex<LruCache<ReqwestClientCacheKey, Client>>> =
+        LazyLock::new(|| Mutex::new(LruCache::new(NonZeroUsize::new(256).unwrap())));
+    if let Some(client) = CLIENTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&cache_key)
@@ -96,13 +96,10 @@ pub(super) fn build_account_http_client_with_timeout(
         );
     }
     let client = build_reqwest_client_with_custom_ca(builder)?;
-    let mut clients = cache
+    let mut clients = CLIENTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if clients.len() >= 256 {
-        clients.clear();
-    }
-    Ok(clients.entry(cache_key).or_insert(client).clone())
+    Ok(clients.get_or_insert(cache_key, || client).clone())
 }
 
 fn egress_key(account_id: &str, proxy: Option<&gateway_core::account::OutboundProxy>) -> String {

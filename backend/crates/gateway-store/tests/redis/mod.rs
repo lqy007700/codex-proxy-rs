@@ -13,4 +13,5 @@ mod oauth_pending;
 mod provider_history_exclusion;
 mod provider_session_affinity;
 mod provider_session_exclusion;
+mod runtime_change;
 mod worker_lease;
