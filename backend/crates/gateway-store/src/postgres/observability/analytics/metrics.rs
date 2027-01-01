@@ -30,6 +30,13 @@ pub(crate) struct MetricState {
 }
 
 impl MetricState {
+    pub(super) fn same_persisted_metrics(&self, other: &Self) -> bool {
+        self.last_used_at == other.last_used_at
+            && self.counts == other.counts
+            && self.costs == other.costs
+            && self.distributions == other.distributions
+    }
+
     pub fn decode(row: &PgRow) -> StoreResult<Self> {
         Ok(Self {
             // 直接解码为指标类型，避免每个汇总行先构造通用 JSON 树再遍历转换
@@ -389,6 +396,8 @@ impl MetricState {
             provider_reported_count: self.count("provider_reported_count"),
             calculated_count: self.count("calculated_count"),
             unavailable_count: self.count("unavailable_count"),
+            not_billable_count: self.count("not_billable_count"),
+            partial_count: 0,
         }
     }
     pub fn projected_cost(&self, name: &str) -> StoreResult<Option<DecimalAmount>> {

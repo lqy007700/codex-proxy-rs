@@ -29,6 +29,15 @@ pub(crate) fn completed_usage_fact_predicate(alias: &str) -> String {
     )
 }
 
+/// 仅在读取源记录或建立新投影时分类，撤销旧投影须沿用当时入桶的费用来源
+pub(super) fn usage_cost_source(alias: &str) -> String {
+    format!(
+        "case when {alias}.operation='count_tokens' and {alias}.cost_source='unavailable'
+              and {alias}.outcome='succeeded' then 'not_billable'
+         else {alias}.cost_source end"
+    )
+}
+
 fn usage_evidence_predicate(alias: &str) -> String {
     format!(
         "{alias}.requested_model_id is not null

@@ -436,21 +436,27 @@ async fn translated_messages_service_tiers_follow_the_selected_responses_upstrea
 }
 
 #[tokio::test]
-async fn custom_messages_and_responses_count_locally_without_billable_usage() {
+async fn custom_messages_responses_and_oauth_count_locally_without_billable_usage() {
     for (target, source) in [
-        (ApiKeyProtocol::Messages, "anthropic"),
-        (ApiKeyProtocol::Responses, "anthropic"),
-        (ApiKeyProtocol::Messages, "token-count"),
-        (ApiKeyProtocol::Responses, "token-count"),
+        (Some(ApiKeyProtocol::Messages), "anthropic"),
+        (Some(ApiKeyProtocol::Responses), "anthropic"),
+        (Some(ApiKeyProtocol::Messages), "token-count"),
+        (Some(ApiKeyProtocol::Responses), "token-count"),
+        (None, "anthropic"),
+        (None, "token-count"),
     ] {
         let server = MockServer::start().await;
         let store = Arc::new(MemoryAccountStore::default());
-        seed(&store, &server, target).await;
+        if let Some(protocol) = target {
+            seed(&store, &server, protocol).await;
+        } else {
+            create_account(&store, "acct_provider_contract").await;
+        }
         let body = Bytes::from_static(br#"{"messages":[{"role":"user","content":"hello world"}]}"#);
         let operation = Operation::CountTokens(TokenCountRequest::from_raw_json(
             RawJsonPayload::new(source, body).unwrap(),
         ));
-        let mut stream = provider(&store)
+        let mut stream = provider_with_base_url(&store, server.uri())
             .execute(
                 planned_request("openai", operation),
                 context("req_messages_count", CancellationToken::new()),

@@ -45,7 +45,9 @@ pub(super) fn state(row: &PgRow) -> StoreResult<MetricState> {
     {
         return Ok(state);
     }
-    if !get::<bool>(row, "is_completed_usage")? {
+    let source: String = get(row, "cost_source")?;
+    // 免费计数不是缺少 Token 或价格的推理样本
+    if !get::<bool>(row, "is_completed_usage")? || source == "not_billable" {
         state.increment("excluded_request_count", 1)?;
         return Ok(state);
     }
@@ -72,7 +74,6 @@ pub(super) fn state(row: &PgRow) -> StoreResult<MetricState> {
         "missing_token_count",
         u64::from(total.is_none() && (input.is_none() || output.is_none())),
     )?;
-    let source: String = get(row, "cost_source")?;
     let amount: Option<String> = get(row, "cost_amount_text")?;
     let known = matches!(source.as_str(), "calculated" | "provider_reported")
         && get::<Option<String>>(row, "cost_currency")?.as_deref() == Some("USD")
@@ -234,9 +235,19 @@ impl AnalyticsSnapshot<'_> {
         let mut query = QueryBuilder::<Postgres>::new(
             "with matching as (select mr.*,case when mr.completed_at is not null and mr.outcome <> 'running' then width_bucket(mr.completed_at-interval '1 microsecond',",
         );
-        query.push_bind(cutoffs).push("::timestamptz[]) else ").push_bind(cutoffs.len() as i32)
-            .push(" end as slot,coalesce((").push(completed_usage_fact_predicate("mr"))
-            .push("),false) and mr.completed_at is not null and mr.outcome <> 'running' as included from ");
+        query
+            .push_bind(cutoffs)
+            .push("::timestamptz[]) else ")
+            .push_bind(cutoffs.len() as i32)
+            .push(" end as slot,coalesce((")
+            .push(completed_usage_fact_predicate("mr"))
+            .push("),false) and mr.completed_at is not null and mr.outcome <> 'running' and ")
+            .push(if source {
+                usage_cost_source("mr")
+            } else {
+                "mr.cost_source".to_owned()
+            })
+            .push(" <> 'not_billable' as included from ");
         if let FactSelection::CompletionEdges { boundaries, .. } = selection {
             // 保留按完成时间小桶的参数化索引扫描，避免展开后扫描整段账号事实再逐桶匹配
             // OFFSET 0 不裁剪数据，只阻止此相关子查询被合并到外层连接

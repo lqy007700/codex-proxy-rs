@@ -190,6 +190,25 @@ async fn quota_forecast_excludes_openai_prewarm_but_preserves_inference_and_audi
     assert_eq!(history.usage.unavailable_cost_count, 1);
     assert_eq!(history.usage.usd, 1.0);
     assert_eq!(history.usage.excluded_request_count, 1);
+
+    // 免费计数仍有请求记录，但不能作为缺价推理参与预测，投影前后应一致
+    sqlx::query(
+        "update model_requests set operation='count_tokens', input_tokens=null, output_tokens=null,
+         cached_input_tokens=null, cache_write_input_tokens=null, reasoning_output_tokens=null,
+         total_tokens=null where id='review'",
+    )
+    .execute(&database.pool)
+    .await
+    .unwrap();
+    let pending = store.load_quota_forecast_history(&query).await.unwrap();
+    assert_eq!(pending.usage.request_count, 1);
+    assert_eq!(pending.usage.excluded_request_count, 2);
+    assert_eq!(pending.usage.unavailable_cost_count, 0);
+    assert_eq!(pending.usage.missing_token_count, 0);
+    assert_eq!(pending.usage.tokens, 100);
+    super::super::drain_analytics(&database.pool).await;
+    let projected = store.load_quota_forecast_history(&query).await.unwrap();
+    assert_eq!(pending.usage, projected.usage);
     database.close().await;
 }
 
